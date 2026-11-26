@@ -155,7 +155,7 @@ final class MenuMeterRow: NSView {
             } else {
                 baseTint = healthyTint
             }
-            bar.tint = stale ? baseTint.withAlphaComponent(0.45) : baseTint
+            bar.tint = stale ? Design.dynamicAlpha(baseTint, 0.45) : baseTint
             bar.fraction = CGFloat(value) / 100
             valueLabel.textColor = value <= 10 ? accessibleDangerColor() : value <= 20 ? accessibleWarningColor() : .labelColor
             resetLabel.textColor = stale ? accessibleWarningColor() : .secondaryLabelColor
@@ -238,6 +238,11 @@ final class MenuSegmentedTabsView: NSView {
             } else {
                 super.keyDown(with: event)
             }
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            needsDisplay = true
         }
 
         override func draw(_ dirtyRect: NSRect) {
@@ -389,6 +394,11 @@ final class MenuSegmentedTabsView: NSView {
             width: r1.width + (r2.width - r1.width) * frac,
             height: r1.height + (r2.height - r1.height) * frac
         )
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -563,6 +573,11 @@ final class MenuMetricTileView: NSView {
         setAccessibilityLabel("\(titleLabel.stringValue)\(badgePart)\(sep)\(valueLabel.stringValue)")
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
@@ -629,6 +644,11 @@ final class MenuTrendChartView: NSView {
     deinit {
         revealMotion.cancel()
         hoverMotion.cancel()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     func resetHoverState() {
@@ -1119,6 +1139,11 @@ final class MenuExpandableAccountCardView: NSBox {
         }
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -1145,7 +1170,10 @@ final class MenuExpandableAccountCardView: NSBox {
 
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        nameLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(600), for: .horizontal)
+        nameLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(650), for: .horizontal)
+        let nameMinW = nameLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 76)
+        nameMinW.priority = NSLayoutConstraint.Priority(640)
+        nameMinW.isActive = true
         tierBadge.setContentHuggingPriority(.required, for: .horizontal)
         tierBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         statusBadge.label.font = .systemFont(ofSize: 9.5, weight: .semibold)
@@ -1153,7 +1181,7 @@ final class MenuExpandableAccountCardView: NSBox {
         statusBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         sshPresenceBadge.setContentHuggingPriority(.required, for: .horizontal)
         sshPresenceBadge.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(550), for: .horizontal)
-        let sshMaxW = sshPresenceBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 98)
+        let sshMaxW = sshPresenceBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 84)
         sshMaxW.priority = NSLayoutConstraint.Priority(999)
         sshMaxW.isActive = true
         sshPresenceBadge.isHidden = true
@@ -1252,11 +1280,21 @@ final class MenuExpandableAccountCardView: NSBox {
     required init?(coder: NSCoder) { fatalError() }
 
     func apply(account: [String: Any], isCurrent: Bool, isLiveVerified: Bool, isRecommended: Bool, isExpanded: Bool, reachable: Bool, switchInFlight: Bool, globalBusy: Bool, singleBusy: Bool, singleError: String?, singleNotice: String? = nil, matchingSshHosts: [CanonicalHostEnvironment] = [], hasSshHosts: Bool = false, staleThresholdSeconds: TimeInterval = 300, masked: Bool = AccountIdentity.isPrivacyMaskEnabled) {
-        let email = account["email"] as? String ?? L10n.t("menu_panel.account_card.unnamed", fallback: "未命名账号")
-        fullEmail = email
+        let rawEmail = (account["email"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        fullEmail = rawEmail
+        let unnamedFallback = L10n.t("menu_panel.account_card.unnamed", fallback: "未命名账号")
         let rawName = account["name"] as? String
-        let display = AccountIdentity.displayName(name: rawName, email: email, masked: masked)
-        let shownEmail = AccountIdentity.displayEmail(email, masked: masked)
+        let display: String
+        let resolvedEmail: String
+        if rawEmail.isEmpty {
+            let nameCandidate = AccountIdentity.displayName(name: rawName, email: "", masked: masked)
+            display = nameCandidate.isEmpty ? unnamedFallback : nameCandidate
+            resolvedEmail = unnamedFallback
+        } else {
+            display = AccountIdentity.displayName(name: rawName, email: rawEmail, masked: masked)
+            let shownEmail = AccountIdentity.displayEmail(rawEmail, masked: masked)
+            resolvedEmail = shownEmail.isEmpty ? rawEmail : shownEmail
+        }
         let tier = AccountIdentity.normalizeTier(account["subscription_tier"] as? String)
         let summary = QuotaPresentation.menuAccountSummary(account).replacingOccurrences(of: "\n", with: " · ")
 
@@ -1267,11 +1305,10 @@ final class MenuExpandableAccountCardView: NSBox {
         let roleCurrentTitle = L10n.t("menu_panel.quota.current_account", fallback: "当前账号")
         let switchToTitle = L10n.t("menu_panel.account_card.switch_to", fallback: "切换至该账号")
         stateIcon.image = NSImage(systemSymbolName: isCurrent ? "checkmark.circle.fill" : "circle", accessibilityDescription: isCurrent ? roleCurrentTitle : switchToTitle)
-        stateIcon.contentTintColor = isCurrent ? Design.blue : Design.secondary.withAlphaComponent(0.45)
+        stateIcon.contentTintColor = isCurrent ? Design.blue : Design.dynamicAlpha(Design.secondary, 0.45)
         stateButton.toolTip = nil
         stateButton.setAccessibilityLabel(isCurrent ? roleCurrentTitle : switchToTitle)
         stateButton.setAccessibilityRole(.button)
-        let resolvedEmail = shownEmail.isEmpty ? email : shownEmail
         nameLabel.stringValue = display
         emailLabel.stringValue = resolvedEmail
         emailLabel.toolTip = nil
@@ -1438,7 +1475,7 @@ final class MenuExpandableAccountCardView: NSBox {
             warningLabel.textColor = accessibleWarningColor()
             warningLabel.isHidden = false
         } else if let singleNotice = singleNotice?.trimmingCharacters(in: .whitespacesAndNewlines), !singleNotice.isEmpty {
-            warningLabel.stringValue = singleNotice
+            warningLabel.stringValue = AccountIdentity.maskEmailsInText(singleNotice, knownEmails: rawEmail.isEmpty ? [] : [rawEmail], masked: masked)
             warningLabel.textColor = .secondaryLabelColor
             warningLabel.isHidden = false
         } else {
@@ -1449,7 +1486,6 @@ final class MenuExpandableAccountCardView: NSBox {
         if let standbyMode, standbyMode == "snapshot_cooldown_elapsed" {
             timestampLabel.stringValue = L10n.t("accounts.standby.reset_passed", fallback: "已到重置时间 · 切换后更新")
             timestampLabel.textColor = Design.blue
-            timestampLabel.toolTip = nil
             timestampLabel.setAccessibilityHelp(L10n.t("accounts.standby.multi_device_hint"))
             timestampLabel.isHidden = false
         } else if let standbyMode, standbyMode == "snapshot_cooling", stamp > 0 {
@@ -1457,7 +1493,6 @@ final class MenuExpandableAccountCardView: NSBox {
             let fmt = Calendar.current.isDateInToday(date) ? Self.todayFormatter : Self.dateFormatter
             timestampLabel.stringValue = L10n.t("accounts.standby.recorded_at", ["time": fmt.string(from: date)], fallback: "记录于 \(fmt.string(from: date)) · 切换后更新")
             timestampLabel.textColor = .secondaryLabelColor
-            timestampLabel.toolTip = nil
             timestampLabel.setAccessibilityHelp(L10n.t("accounts.standby.multi_device_hint"))
             timestampLabel.isHidden = false
         } else if stamp > 0 {
@@ -1473,16 +1508,18 @@ final class MenuExpandableAccountCardView: NSBox {
                 timestampLabel.stringValue = L10n.t("common.updated_at", ["time": timeStr], fallback: "更新于 \(timeStr)")
             }
             timestampLabel.textColor = isStale ? accessibleWarningColor() : Design.secondary
-            timestampLabel.toolTip = nil
             timestampLabel.setAccessibilityHelp(nil)
             timestampLabel.isHidden = false
         } else {
             timestampLabel.stringValue = ""
             timestampLabel.textColor = Design.secondary
-            timestampLabel.toolTip = nil
             timestampLabel.setAccessibilityHelp(nil)
             timestampLabel.isHidden = true
         }
+        let tsText = timestampLabel.stringValue
+        let tsFont = timestampLabel.font ?? .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        let tsWidth = tsText.isEmpty ? 0 : ceil((tsText as NSString).size(withAttributes: [.font: tsFont]).width)
+        timestampLabel.toolTip = tsWidth > 180 ? tsText : nil
 
         let canSwitch = !isCurrent && account["disabled"] as? Bool != true && account["validation_blocked"] as? Bool != true
         self.canSwitchAccount = canSwitch
@@ -1687,6 +1724,11 @@ final class MenuRemoteHostJumpRow: NSBox {
         isHovered = false
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -1740,8 +1782,10 @@ final class MenuRemoteHostJumpRow: NSBox {
             quotaLabel.textColor = Design.secondary
         }
 
+        let safeTip = "\(fallbackHost) · \(emailPart)"
         toolTip = nil
-        clickButton.toolTip = nil
+        clickButton.toolTip = fallbackHost.count > 14 ? safeTip : nil
+        clickButton.setAccessibilityHelp(safeTip)
         clickButton.setAccessibilityLabel("\(fallbackHost), \(emailPart), \(quotaLabel.stringValue)")
     }
 
@@ -1950,6 +1994,10 @@ final class MenuPanelRootView: NSVisualEffectView {
 final class MenuPanelFooterHostView: NSView {
     override var allowsVibrancy: Bool { false }
     override var isOpaque: Bool { false }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
     override func draw(_ dirtyRect: NSRect) {
         guard bounds.width > 0, bounds.height > 0 else { return }
         NSGraphicsContext.saveGraphicsState()

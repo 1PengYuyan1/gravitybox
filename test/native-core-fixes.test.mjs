@@ -1,0 +1,598 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NATIVE_TEST_TIMEOUT_MS, nativeTargetTriple } from '../tools/native-target.mjs';
+
+const run = promisify(execFile);
+const root = fileURLToPath(new URL('../', import.meta.url));
+
+test('macOS 原生核心 22 项修复全量行为回归（Backend/L10n/Presentation/Updater/Assistant/MenuPanel/Design）', { timeout: NATIVE_TEST_TIMEOUT_MS }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), 'gb-native-core-fixes-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+
+  const driverPath = join(temp, 'NativeCoreFixesDriver.swift');
+  const binaryPath = join(temp, 'NativeCoreFixesDriver');
+
+  const swiftDriver = `
+import Cocoa
+import CFNetwork
+import CryptoKit
+import Darwin
+import Foundation
+
+@main
+struct NativeCoreFixesDriver {
+    static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        if !condition() {
+            fputs("FAIL: \\(message)\\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func pump(_ seconds: TimeInterval = 0.05) {
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    }
+
+    static func makeMachOHeader(magic: UInt32, word2: UInt32, entries: [(UInt32, Int)] = []) -> Data {
+        var data = Data()
+        func appendLE(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        func appendBE(_ v: UInt32) {
+            var be = v.bigEndian
+            withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+        }
+        if magic == 0xFEEDFACF {
+            appendLE(magic)
+            appendLE(word2)
+            data.append(Data(repeating: 0, count: 32))
+        } else {
+            appendLE(magic)
+            appendBE(word2)
+            for (cpu, entrySize) in entries {
+                appendBE(cpu)
+                data.append(Data(repeating: 0, count: max(0, entrySize - 4)))
+            }
+        }
+        return data
+    }
+
+    static func makeFakeUdsServer(stateDir: URL, responsePayload: Data) -> (Thread, Int32) {
+        let sockPath = stateDir.appendingPathComponent("control.sock").path
+        unlink(sockPath)
+        let serverFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        precondition(serverFd >= 0, "socket create failed")
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        _ = withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: capacity) { strncpy($0, sockPath, capacity) }
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(serverFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        precondition(bindRes == 0, "bind failed errno=\\(errno)")
+        precondition(Darwin.listen(serverFd, 4) == 0, "listen failed")
+        let thread = Thread {
+            let clientFd = Darwin.accept(serverFd, nil, nil)
+            if clientFd >= 0 {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                _ = Darwin.recv(clientFd, &buf, buf.count, 0)
+                responsePayload.withUnsafeBytes { raw in
+                    _ = Darwin.send(clientFd, raw.baseAddress!, responsePayload.count, 0)
+                }
+                Darwin.close(clientFd)
+            }
+            Darwin.close(serverFd)
+        }
+        thread.start()
+        return (thread, serverFd)
+    }
+
+    static func main() throws {
+        let fm = FileManager.default
+        let workRoot = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let i18nDir = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        try fm.createDirectory(at: workRoot, withIntermediateDirectories: true)
+
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+
+        L10n.shared.reloadPacks(directory: i18nDir)
+
+        // 1. VC-P1-01: cleanupStaleBackendIfNeeded --state-dir 精确匹配
+        let expectedState = workRoot.appendingPathComponent("state-a", isDirectory: true)
+        let otherState = workRoot.appendingPathComponent("state-b", isDirectory: true)
+        try fm.createDirectory(at: expectedState, withIntermediateDirectories: true)
+        try fm.createDirectory(at: otherState, withIntermediateDirectories: true)
+        check(!BackendBridge.isStaleGravityBoxBackend(args: ["node", "/app/dist/main.js"], stateDir: expectedState), "VC-P1-01: missing --state-dir must be rejected")
+        check(!BackendBridge.isStaleGravityBoxBackend(args: ["node", "/app/dist/main.js", "--state-dir", otherState.path], stateDir: expectedState), "VC-P1-01: mismatched --state-dir must be rejected")
+        check(BackendBridge.isStaleGravityBoxBackend(args: ["node", "/app/core/dist/main.js", "--state-dir", expectedState.path], stateDir: expectedState), "VC-P1-01: exact --state-dir match must succeed")
+
+        // 2. VC-P1-02: urgentControlCommands 与 weekly_quota_usage 路由分离
+        for cmd in ["stop", "ping", "task_cancel", "usage_cancel"] {
+            check(BackendBridge.commandChannel(for: ["command": cmd]) == .urgentControl, "VC-P1-02: \\(cmd) must route to urgentControl")
+        }
+        check(BackendBridge.commandChannel(for: ["command": "weekly_quota_usage"]) == .throttledReadOnly, "VC-P1-02: weekly_quota_usage must route to throttledReadOnly")
+        check(BackendBridge.commandChannel(for: ["command": "auto_switch_best", "execute": false]) == .throttledReadOnly, "VC-P1-02: preview auto_switch_best is readOnly")
+        check(BackendBridge.commandChannel(for: ["command": "auto_switch_best", "execute": true]) == .serialWrite, "VC-P1-02: execute auto_switch_best is serialWrite")
+        check(BackendBridge.commandChannel(for: ["command": "language_set"]) == .serialWrite, "VC-P1-02: language_set is serialWrite")
+
+        // 3. VC-P2-01 (3): BackendBridge.readReply 首个 0x0A 防粘包
+        do {
+            let udsDir = workRoot.appendingPathComponent("uds", isDirectory: true)
+            try fm.createDirectory(at: udsDir, withIntermediateDirectories: true)
+            let stickyData = Data("{\\"ok\\":true,\\"value\\":42}\\nTRAILING_STICKY_FRAME".utf8)
+            let (_, _) = makeFakeUdsServer(stateDir: udsDir, responsePayload: stickyData)
+            let bridge = BackendBridge(resources: workRoot, state: udsDir)
+            let reply = try bridge.request(["command": "ping"])
+            check((reply["value"] as? Int) == 42, "VC-P2-01: readReply must slice at first newline to survive sticky frames")
+        }
+
+        // 4. VC-P2-01 (2): ConfigurationStore.save 更新 retainedDocument
+        do {
+            let cfgDir = workRoot.appendingPathComponent("cfg-store", isDirectory: true)
+            try fm.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+            let cfgFile = cfgDir.appendingPathComponent("config.json")
+            try Data("{\\"schema\\":2,\\"externalKeep\\":\\"initial\\",\\"lastPage\\":1}".utf8).write(to: cfgFile)
+            let store = try ConfigurationStore(state: cfgDir)
+            // Simulate external tool updating disk file before save
+            try Data("{\\"schema\\":2,\\"externalKeep\\":\\"updated-by-disk\\",\\"lastPage\\":1}".utf8).write(to: cfgFile)
+            store.value.lastPage = 2
+            try store.save()
+            // Remove disk file temporarily so next save falls back to retainedDocument
+            try fm.removeItem(at: cfgFile)
+            store.value.lastPage = 3
+            try store.save()
+            let reloaded = try JSONSerialization.jsonObject(with: Data(contentsOf: cfgFile)) as? [String: Any]
+            check(reloaded?["externalKeep"] as? String == "updated-by-disk" && (reloaded?["lastPage"] as? Int) == 3, "VC-P2-01: ConfigurationStore.save must refresh retainedDocument")
+        }
+
+        // 5. VC-P2-01 (1) & IT-07: L10n 单遍正则占位符防二次注入 + 非中英回退 en + 线程安全属性读取
+        do {
+            let injected = L10n.t("nonexistent.placeholder.test", ["a": "{b}", "b": "INJECTED"], fallback: "{a}-{b}")
+            check(injected == "{b}-INJECTED", "IT-07: single-pass placeholder replacement must not expand secondary placeholders (got \\(injected))")
+            check(L10n.shared.resolveLocale("system", systemLanguages: ["fr-FR"]) == "en", "IT-07: fr-FR must fallback to en")
+            check(L10n.shared.resolveLocale("system", systemLanguages: ["ja-JP"]) == "en", "IT-07: ja-JP must fallback to en")
+            DispatchQueue.concurrentPerform(iterations: 40) { i in
+                _ = L10n.shared.setLanguage(i % 2 == 0 ? "en" : "zh-Hans", notify: false)
+                _ = L10n.shared.configuredLanguage
+                _ = L10n.shared.currentLocale
+            }
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+        }
+
+        // 6. VC-P1-07, VC-P2-01 (4), VC-P2-41: Presentation.swift
+        do {
+            let hint1: [String: Any] = [
+                "weeklyOtherClientHint": [
+                    "hasConfirmedOther": true,
+                    "confirmedOtherPct": 15.0,
+                    "pools": [["poolKey": "gemini", "confirmedOtherUsedPct": 15.0]]
+                ]
+            ]
+            let hint2: [String: Any] = [
+                "weeklyOtherClientHint": [
+                    "hasConfirmedOther": true,
+                    "confirmedOtherPct": 15.0,
+                    "pools": [
+                        ["poolKey": "gemini", "confirmedOtherUsedPct": 15.0],
+                        ["poolKey": "claude", "confirmedOtherUsedPct": 8.0]
+                    ]
+                ]
+            ]
+            let sig1 = UsageMetricsPresentation.weeklyHintSignature(from: hint1)
+            let sig2 = UsageMetricsPresentation.weeklyHintSignature(from: hint2)
+            check(sig1 != sig2 && sig2.contains("claude=8") && sig2.contains("gemini=15"), "VC-P1-07: weeklyHintSignature must encode per-pool deltas (\\(sig1) vs \\(sig2))")
+
+            // Multi-row missing priced field consistency
+            let unpricedRows: [[String: Any]] = [
+                ["model": "custom-model-high", "totalTokens": 1000, "estimatedUsd": 0.0, "unpricedTokens": 0],
+                ["model": "custom-model-low", "totalTokens": 500, "estimatedUsd": 0.0, "unpricedTokens": 0]
+            ]
+            let foldedUnpriced = ModelUsageFold.foldThinkingVariants(unpricedRows)
+            check(foldedUnpriced.count == 1 && (foldedUnpriced[0]["priced"] as? Bool) == false, "VC-P2-01: foldThinkingVariants must match isModelRowPriced when priced is absent")
+
+            // VC-P2-41: First row missing speed, second row has speed
+            let speedRecoverRows: [[String: Any]] = [
+                ["model": "claude-opus-4-6-high", "totalTokens": 100, "estimatedUsd": 0.1, "priced": true],
+                ["model": "claude-opus-4-6-low", "totalTokens": 100, "estimatedUsd": 0.1, "priced": true, "medianOutputTps": 44.5, "speedSampleCount": 3]
+            ]
+            let foldedRecover = ModelUsageFold.foldThinkingVariants(speedRecoverRows)
+            check(abs((foldedRecover[0]["medianOutputTps"] as? Double ?? 0) - 44.5) < 0.01, "VC-P2-41: foldThinkingVariants must adopt speed when first row lacks speed")
+
+            // VC-P2-41: 3 variants with samples 4, 5, 6 -> 3rd variant (6 > best=5, even though 6 < sum=9) must win!
+            let threeVariants: [[String: Any]] = [
+                ["model": "gemini-3-pro-low", "totalTokens": 100, "estimatedUsd": 0.1, "priced": true, "medianOutputTps": 40.0, "speedSampleCount": 4],
+                ["model": "gemini-3-pro-medium", "totalTokens": 100, "estimatedUsd": 0.1, "priced": true, "medianOutputTps": 50.0, "speedSampleCount": 5],
+                ["model": "gemini-3-pro-high", "totalTokens": 100, "estimatedUsd": 0.1, "priced": true, "medianOutputTps": 60.0, "speedSampleCount": 6]
+            ]
+            let foldedThree = ModelUsageFold.foldThinkingVariants(threeVariants)
+            check(abs((foldedThree[0]["medianOutputTps"] as? Double ?? 0) - 60.0) < 0.01, "VC-P2-41: 3rd variant with highest single sampleCount must win")
+            check((foldedThree[0]["speedSampleCount"] as? Int) == 15, "VC-P2-41: total speedSampleCount must sum to 15")
+        }
+
+        // 7. VC-P1-04 (PE-09) & VC-P1-05 (PE-10) & VC-P2-07: AppUpdateManager & UpdateInstaller
+        do {
+            // Proxy dictionary population
+            let cfg = URLSessionConfiguration.ephemeral
+            AppUpdateManager.applyProxy(.active(httpUrl: "http://127.0.0.1:7890", httpsUrl: "http://127.0.0.1:7891", noProxy: "127.0.0.1", displayUrl: "http://127.0.0.1:7890"), to: cfg)
+            let proxyDict = cfg.connectionProxyDictionary ?? [:]
+            check((proxyDict[kCFNetworkProxiesHTTPEnable as String] as? Int) == 1, "VC-P1-04: HTTP proxy enabled")
+            check((proxyDict[kCFNetworkProxiesHTTPProxy as String] as? String) == "127.0.0.1", "VC-P1-04: HTTP proxy host")
+            check((proxyDict[kCFNetworkProxiesHTTPPort as String] as? Int) == 7890, "VC-P1-04: HTTP proxy port")
+            check((proxyDict[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1, "VC-P1-04: HTTPS proxy enabled")
+            check((proxyDict[kCFNetworkProxiesHTTPSPort as String] as? Int) == 7891, "VC-P1-04: HTTPS proxy port")
+
+            // HTTPS-only redirect delegate
+            let redirectDelegate = AppUpdateManager.HttpsOnlyRedirectDelegate()
+            let dummySession = URLSession(configuration: .ephemeral)
+            defer { dummySession.invalidateAndCancel() }
+            let dummyTask = dummySession.dataTask(with: URL(string: "https://example.invalid")!)
+            let dummyResp = HTTPURLResponse(url: URL(string: "https://example.invalid")!, statusCode: 302, httpVersion: nil, headerFields: nil)!
+            var downgradedReq: URLRequest? = URLRequest(url: URL(string: "https://sentinel.invalid")!)
+            redirectDelegate.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: dummyResp, newRequest: URLRequest(url: URL(string: "http://evil.invalid/a.dmg")!)) { downgradedReq = $0 }
+            check(downgradedReq == nil, "VC-P1-04: HTTP downgrade redirect must be blocked")
+            var httpsReq: URLRequest? = nil
+            redirectDelegate.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: dummyResp, newRequest: URLRequest(url: URL(string: "https://ok.invalid/a.dmg")!)) { httpsReq = $0 }
+            check(httpsReq?.url?.scheme == "https", "VC-P1-04: HTTPS redirect must be allowed")
+
+            // Team ID propagation in updater script (outer shellQuote escapes single quotes)
+            let scriptWithTeam = AppUpdateManager.buildDetachedUpdaterScript(myPid: 1234, workDirPath: "/tmp/gb-work", i18nDirPath: "/tmp/gb-work/i18n", appLanguage: "en", expectedTeamID: "TEAM123456")
+            let expectedTeamToken = ("GRAVITYBOX_EXPECTED_TEAM_ID=" + AppUpdateManager.shellQuote("TEAM123456")).replacingOccurrences(of: "'", with: "'\\"'\\"'")
+            check(scriptWithTeam.contains(expectedTeamToken), "VC-P1-05: buildDetachedUpdaterScript must export GRAVITYBOX_EXPECTED_TEAM_ID (got \\(scriptWithTeam))")
+
+            // Mach-O architecture checks (PE-10: MH_MAGIC_64, FAT_CIGAM, FAT_CIGAM_64)
+            #if arch(x86_64)
+            let goodCpu: UInt32 = 0x01000007
+            let badCpu: UInt32 = 0x0100000C
+            #else
+            let goodCpu: UInt32 = 0x0100000C
+            let badCpu: UInt32 = 0x01000007
+            #endif
+            let machDir = workRoot.appendingPathComponent("macho", isDirectory: true)
+            try fm.createDirectory(at: machDir, withIntermediateDirectories: true)
+            let thinGood = machDir.appendingPathComponent("thin-good")
+            let thinBad = machDir.appendingPathComponent("thin-bad")
+            let fat32Good = machDir.appendingPathComponent("fat32-good")
+            let fat64Good = machDir.appendingPathComponent("fat64-good")
+            let fat64Bad = machDir.appendingPathComponent("fat64-bad")
+            try makeMachOHeader(magic: 0xFEEDFACF, word2: goodCpu).write(to: thinGood)
+            try makeMachOHeader(magic: 0xFEEDFACF, word2: badCpu).write(to: thinBad)
+            try makeMachOHeader(magic: 0xBEBAFECA, word2: 2, entries: [(badCpu, 20), (goodCpu, 20)]).write(to: fat32Good)
+            try makeMachOHeader(magic: 0xBFBAFECA, word2: 2, entries: [(badCpu, 32), (goodCpu, 32)]).write(to: fat64Good)
+            try makeMachOHeader(magic: 0xBFBAFECA, word2: 1, entries: [(badCpu, 32)]).write(to: fat64Bad)
+            check(UpdateInstaller.matchesCurrentArchitecture(thinGood), "PE-10: thin current arch must match")
+            check(!UpdateInstaller.matchesCurrentArchitecture(thinBad), "PE-10: thin wrong arch must be rejected")
+            check(UpdateInstaller.matchesCurrentArchitecture(fat32Good), "PE-10: FAT_CIGAM universal binary must match")
+            check(UpdateInstaller.matchesCurrentArchitecture(fat64Good), "PE-10: FAT_CIGAM_64 universal binary must match")
+            check(!UpdateInstaller.matchesCurrentArchitecture(fat64Bad), "PE-10: FAT_CIGAM_64 wrong arch must be rejected")
+
+            // Anti-downgrade & symlink receipt rejection
+            check(!UpdateInstaller.isNewerVersion("1.3.0", than: "1.3.0"), "PE-10: same version must not be newer")
+            check(!UpdateInstaller.isNewerVersion("1.2.9", than: "1.3.0"), "PE-10: older version must not be newer")
+            check(UpdateInstaller.isNewerVersion("1.3.1", than: "1.3.0"), "PE-10: newer version must pass")
+
+            let updTestDir = workRoot.appendingPathComponent("upd-guard", isDirectory: true)
+            let appsDir = updTestDir.appendingPathComponent("Apps", isDirectory: true)
+            let targetApp = appsDir.appendingPathComponent("GravityBox.app")
+            let olderStage = updTestDir.appendingPathComponent("older.app")
+            let txWork = updTestDir.appendingPathComponent("work", isDirectory: true)
+            let dmgDummy = updTestDir.appendingPathComponent("pkg.dmg")
+            try fm.createDirectory(at: appsDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: txWork, withIntermediateDirectories: true)
+            try Data("dmg".utf8).write(to: dmgDummy)
+            func makeMiniApp(_ url: URL, version: String) throws {
+                try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+                try fm.createDirectory(at: url.appendingPathComponent("Contents/_CodeSignature"), withIntermediateDirectories: true)
+                try Data("bin".utf8).write(to: UpdateInstaller.executable(url))
+                try Data("sig".utf8).write(to: url.appendingPathComponent("Contents/_CodeSignature/CodeResources"))
+                let plist = ["CFBundleIdentifier": "local.gravitybox.app", "CFBundleShortVersionString": version]
+                try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: url.appendingPathComponent("Contents/Info.plist"))
+            }
+            try makeMiniApp(targetApp, version: "1.3.0")
+            try makeMiniApp(olderStage, version: "1.2.0")
+            var downgradeRejected = false
+            do {
+                _ = try UpdateInstaller.prepare(stagedApp: olderStage, target: targetApp, work: txWork, version: "1.2.0", dmg: dmgDummy, validate: { _, _, _ in })
+            } catch {
+                downgradeRejected = true
+            }
+            check(downgradeRejected, "VC-P1-05: UpdateInstaller.prepare must reject downgrade")
+
+            // Symlink receiptURL rejection
+            let realReceipt = txWork.appendingPathComponent("real-receipt.json")
+            try Data("{}".utf8).write(to: realReceipt)
+            let symlinkReceipt = txWork.appendingPathComponent("link-receipt.json")
+            try fm.createSymbolicLink(at: symlinkReceipt, withDestinationURL: realReceipt)
+            var symlinkRejected = false
+            do {
+                try UpdateInstaller.run(receiptURL: symlinkReceipt, validate: { _, _, _ in }, openApp: { _, _, _ in }, awaitReady: { _, _ in true }, stopApp: { _ in })
+            } catch {
+                symlinkRejected = true
+            }
+            check(symlinkRejected, "VC-P1-05: UpdateInstaller.run must reject symlink receiptURL")
+
+            // Prepared backup cleanup on failed helper launch
+            let newerStage = updTestDir.appendingPathComponent("newer.app")
+            try makeMiniApp(newerStage, version: "1.4.0")
+            let prepWork = updTestDir.appendingPathComponent("prep-fail-work", isDirectory: true)
+            try fm.createDirectory(at: prepWork, withIntermediateDirectories: true)
+            let prepReceiptURL = try UpdateInstaller.prepare(stagedApp: newerStage, target: targetApp, work: prepWork, version: "1.4.0", dmg: dmgDummy, validate: { _, _, _ in })
+            let prepReceipt = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: prepReceiptURL))
+            check(fm.fileExists(atPath: prepReceipt.backupPath), "VC-P1-05: prepared backup exists before cleanup")
+            AppUpdateManager.cleanupPreparedInstallArtifactsIfUnexchanged(workDir: prepWork)
+            check(!fm.fileExists(atPath: prepReceipt.backupPath) && !fm.fileExists(atPath: prepWork.path), "VC-P1-05: prepared backup & workDir must be cleaned when helper launch fails")
+        }
+
+        // 8. Assistant PE-08, PE-11, VC-P1-08, VC-P2-02, VC-P2-07 cleanup retention
+        do {
+            let assistantState = workRoot.appendingPathComponent("assistant-state", isDirectory: true)
+            try fm.createDirectory(at: assistantState, withIntermediateDirectories: true)
+            let assistant = Assistant(state: assistantState)
+            assistant.configuration = try ConfigurationStore(state: assistantState)
+            assistant.bridge = BackendBridge(resources: workRoot, state: assistantState)
+            assistant.reachable = true
+            assistant.cachedAccounts = [["id": "a1", "email": "alice@example.invalid", "name": "Alice"]]
+            assistant.remoteSessions = [["remoteKey": "rk1", "email": "remote@example.invalid", "hostLabel": "gpu-1"]]
+
+            // PE-08: quitting in-flight must return .terminateLater, never .terminateNow or .terminateCancel
+            assistant.quitting = true
+            assistant.backendStopCompleted = false
+            let replyInFlight = assistant.applicationShouldTerminate(NSApp)
+            check(replyInFlight == .terminateLater && assistant.pendingTerminateReply == true, "PE-08: quitting in-flight must return .terminateLater")
+            assistant.backendStopCompleted = true
+            let replyDone = assistant.applicationShouldTerminate(NSApp)
+            check(replyDone == .terminateNow, "PE-08: completed stop must return .terminateNow")
+            assistant.quitting = false
+            assistant.backendStopCompleted = false
+            assistant.pendingTerminateReply = false
+
+            // PE-11: rawLastOperationError survives mask toggle round-trip + remoteSessions email masking
+            assistant.setPrivacyMaskAccounts(false)
+            assistant.showMessage("Error for alice@example.invalid and remote@example.invalid", error: true)
+            check(assistant.lastOperationError == "Error for alice@example.invalid and remote@example.invalid", "PE-11: unmasked raw error preserved")
+            assistant.setPrivacyMaskAccounts(true)
+            let maskedErr = assistant.lastOperationError ?? ""
+            check(!maskedErr.contains("alice@example.invalid") && !maskedErr.contains("remote@example.invalid"), "PE-11: toggling mask ON must mask lastOperationError including remote emails (got \\(maskedErr))")
+            check(assistant.pageHost.accessibilityHelp() == maskedErr, "PE-11: pageHost accessibilityHelp must update on mask ON")
+            assistant.setPrivacyMaskAccounts(false)
+            check(assistant.lastOperationError == "Error for alice@example.invalid and remote@example.invalid", "PE-11: toggling mask OFF must restore original unmasked error text")
+            check(assistant.pageHost.accessibilityHelp() == "Error for alice@example.invalid and remote@example.invalid", "PE-11: pageHost accessibilityHelp must restore on mask OFF")
+
+            // VC-P1-08 (2): mergeStatusSnapshot protects pendingLanguageTarget
+            assistant.pendingLanguageTarget = "en"
+            let mergedStatus = assistant.mergeStatusSnapshot(["locale": "zh-Hans", "configuredLanguage": "zh-Hans", "translationEnabled": true], previous: assistant.statusValue)
+            check(mergedStatus.configuredLanguage == "en" && mergedStatus.locale == "en" && mergedStatus.translationEnabled == false, "VC-P1-08: mergeStatusSnapshot must protect pendingLanguageTarget")
+            assistant.pendingLanguageTarget = nil
+
+            // VC-P1-08 (3): syncUsageEnvironmentsFromReport ignores stale environmentsRevision
+            assistant.syncEnvironmentsFromPayload([
+                "environmentsRevision": 5,
+                "environments": [["environmentId": "ssh:new-host", "hostLabel": "new-host", "lifecycleState": "online"]]
+            ], notifyUI: false)
+            assistant.syncUsageEnvironmentsFromReport([
+                "environmentsRevision": 3,
+                "environments": [["environmentId": "ssh:stale-host", "hostLabel": "stale-host", "lifecycleState": "online"]]
+            ])
+            check(assistant.backendEnvironmentNodes.contains(where: { $0.environmentId == "ssh:new-host" }) && !assistant.backendEnvironmentNodes.contains(where: { $0.environmentId == "ssh:stale-host" }), "VC-P1-08: stale environmentsRevision must not overwrite newer nodes")
+
+            // VC-P1-08 (4): fetchAccountList pending waiter receives fresh refetch snapshot
+            var fetchRound = 0
+            assistant.bridge.fixtureReply = { payload in
+                if (payload["command"] as? String) == "account_list" {
+                    fetchRound += 1
+                    return ["ok": true, "accounts": [["id": "acc-\\(fetchRound)", "email": "r\\(fetchRound)@example.invalid"]], "activeId": "acc-\\(fetchRound)"]
+                }
+                return ["ok": true]
+            }
+            var firstResultId = ""
+            var secondResultId = ""
+            assistant.fetchAccountList(notifyPage: false) { res in
+                if case .success(let val) = res { firstResultId = val["activeId"] as? String ?? "" }
+            }
+            assistant.fetchAccountList(notifyPage: false) { res in
+                if case .success(let val) = res { secondResultId = val["activeId"] as? String ?? "" }
+            }
+            pump(0.1)
+            check(firstResultId == "acc-1" && secondResultId == "acc-2", "VC-P1-08: second waiter queued during in-flight fetch must receive second round snapshot (got \\(firstResultId), \\(secondResultId))")
+
+            // VC-P2-02: custom usage cache pruning keeps 4 core keys + 16 newest extra keys
+            let baseDate = Date()
+            for core in ["today", "7d", "30d", "all"] {
+                assistant.cachedUsageReportsByPeriod[core] = ["period": core]
+                assistant.usageLastFetchTimeByPeriod[core] = baseDate.addingTimeInterval(-9999)
+            }
+            for i in 1...25 {
+                let k = "custom:2026-01-\\(String(format: "%02d", i))..2026-01-\\(String(format: "%02d", i))"
+                assistant.cachedUsageReportsByPeriod[k] = ["period": "custom"]
+                assistant.usageLastFetchTimeByPeriod[k] = baseDate.addingTimeInterval(Double(i))
+            }
+            assistant.pruneNonDefaultUsageCacheIfNeeded(keeping: 16)
+            check(assistant.cachedUsageReportsByPeriod.count == 20, "VC-P2-02: cache must prune to 4 core + 16 extra = 20 (got \\(assistant.cachedUsageReportsByPeriod.count))")
+            for core in ["today", "7d", "30d", "all"] {
+                check(assistant.cachedUsageReportsByPeriod[core] != nil, "VC-P2-02: core key \\(core) must never be evicted")
+            }
+            check(assistant.cachedUsageReportsByPeriod["custom:2026-01-01..2026-01-01"] == nil && assistant.cachedUsageReportsByPeriod["custom:2026-01-25..2026-01-25"] != nil, "VC-P2-02: oldest extra keys must be evicted first")
+
+            // VC-P2-07: cleanupObsoleteUpdateArtifacts cleans i18n and keeps only latest 1 confirmed backup
+            let txRoot = assistantState.appendingPathComponent("updates/transactions", isDirectory: true)
+            let fakeApps = workRoot.appendingPathComponent("FakeApps", isDirectory: true)
+            try fm.createDirectory(at: txRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: fakeApps, withIntermediateDirectories: true)
+            let fakeTarget = fakeApps.appendingPathComponent("GravityBox.app")
+            try fm.createDirectory(at: fakeTarget, withIntermediateDirectories: true)
+            let oldBackup = fakeApps.appendingPathComponent(".GravityBox-backup-old.app")
+            let newBackup = fakeApps.appendingPathComponent(".GravityBox-backup-new.app")
+            try fm.createDirectory(at: oldBackup, withIntermediateDirectories: true)
+            try fm.createDirectory(at: newBackup, withIntermediateDirectories: true)
+            let oldTx = txRoot.appendingPathComponent("install-1", isDirectory: true)
+            let newTx = txRoot.appendingPathComponent("install-2", isDirectory: true)
+            try fm.createDirectory(at: oldTx.appendingPathComponent("i18n"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: newTx.appendingPathComponent("i18n"), withIntermediateDirectories: true)
+            let rOld = UpdateInstallReceipt(phase: "confirmed", token: "t1", targetPath: fakeTarget.path, backupPath: oldBackup.path, expectedVersion: "1.2.0", newAppHash: "h1", oldAppHash: "h0", dmgPath: "/tmp/a.dmg")
+            let rNew = UpdateInstallReceipt(phase: "confirmed", token: "t2", targetPath: fakeTarget.path, backupPath: newBackup.path, expectedVersion: "1.3.0", newAppHash: "h2", oldAppHash: "h1", dmgPath: "/tmp/b.dmg")
+            let oldReceiptURL = oldTx.appendingPathComponent(UpdateInstaller.receiptName)
+            let newReceiptURL = newTx.appendingPathComponent(UpdateInstaller.receiptName)
+            try rOld.save(to: oldReceiptURL)
+            try rNew.save(to: newReceiptURL)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: oldReceiptURL.path)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 2000)], ofItemAtPath: newReceiptURL.path)
+            _ = assistant.updateManager.cleanupObsoleteUpdateArtifacts(successfulLaunchConfirmed: true, currentVersionOverride: "1.3.0")
+            check(!fm.fileExists(atPath: newTx.appendingPathComponent("i18n").path), "VC-P1-05/P2-07: confirmed transaction i18n dir must be cleaned")
+            check(!fm.fileExists(atPath: oldBackup.path) && !fm.fileExists(atPath: oldTx.path), "VC-P2-07: older confirmed backup must be evicted")
+            check(fm.fileExists(atPath: newBackup.path), "VC-P2-07: latest confirmed backup must be retained")
+
+            // 9. UI Controls & MenuPanel checks
+            // VC-P1-09: scrollPage recursive page-title detection
+            let headerStack = pageStack(title: "Accounts", titleAccessory: NSView(), actions: NSView())
+            let scrolled = scrollPage(headerStack)
+            check(scrolled is StickyHeaderScrollView, "VC-P1-09: scrollPage with titleAccessory + actions must wrap in StickyHeaderScrollView")
+
+            // VC-P2-05 & VC-P1-06: QuotaRefreshButton .small height 24 & privacy masking accessibilityHelp
+            let smallRefresh = QuotaRefreshButton(target: nil, action: #selector(NSApplication.terminate(_:)))
+            smallRefresh.controlSize = .small
+            check(smallRefresh.intrinsicContentSize.height == 24, "VC-P2-05: small QuotaRefreshButton height must be 24")
+            let regRefresh = QuotaRefreshButton(target: nil, action: #selector(NSApplication.terminate(_:)))
+            check(regRefresh.intrinsicContentSize.height == 28, "VC-P2-05: regular QuotaRefreshButton height must be 28")
+            AccountIdentity.isPrivacyMaskEnabled = true
+            smallRefresh.setRefreshState(busy: false, available: true, error: "OAuth expired for secret@example.invalid")
+            check(!(smallRefresh.accessibilityHelp() ?? "").contains("secret@example.invalid"), "VC-P1-06: QuotaRefreshButton accessibilityHelp must mask email")
+            let inlineBtn = InlineRefreshButton("Refresh", iconOnly: false, target: nil, action: #selector(NSApplication.terminate(_:)))
+            inlineBtn.setBusy(false, available: true, error: "Token failed for inline@example.invalid")
+            check(!(inlineBtn.accessibilityHelp() ?? "").contains("inline@example.invalid"), "VC-P1-06: InlineRefreshButton accessibilityHelp must mask email")
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // VC-P2-06: DesignSegmentedControl VoiceOver children exposure
+            let seg = DesignSegmentedControl(labels: ["A", "B", "C"])
+            check(seg.isAccessibilityElement() == false && (seg.accessibilityChildren()?.count == 3), "VC-P2-06: DesignSegmentedControl must expose segment buttons to VoiceOver")
+
+            // VC-P3-01 (1): DesignMotion single terminal apply & reentrant animate safety
+            var nowVal: CFTimeInterval = 0
+            let motion = DesignMotion(shouldAnimate: { _ in true }, makeDisplayLink: { _, _, _ in nil }, timeSource: { nowVal })
+            var applyCount = 0
+            var compCount = 0
+            var reentrantFired = false
+            motion.animate(in: nil, from: 0, to: 1, curve: .hover, threshold: 0.01, apply: { val in
+                applyCount += 1
+                if val == 1.0 {
+                    // Reentrant start must not be cancelled by outer stepAnimation
+                    nowVal = 10.0
+                    motion.animate(in: nil, from: 0, to: 2, curve: .hover, threshold: 0.01, apply: { v in
+                        if v == 2.0 { reentrantFired = true }
+                    })
+                }
+            }, completion: {
+                compCount += 1
+            })
+            nowVal = 5.0
+            pump(0.03)
+            check(applyCount == 1 && compCount == 1, "VC-P3-01: terminal frame must invoke apply and completion once (apply=\\(applyCount), comp=\\(compCount))")
+            nowVal = 20.0
+            pump(0.03)
+            check(reentrantFired, "VC-P3-01: reentrant animate inside terminal apply must survive and complete")
+
+            // VC-P1-06 & VC-P2-08: MenuExpandableAccountCardView unnamed fallback & singleNotice mask & truncated timestamp toolTip
+            let longSshHost = CanonicalHostEnvironment(
+                environmentId: "ssh:prod-gpu-cluster-east-01",
+                hostLabel: "prod-gpu-cluster-east-01.internal.invalid",
+                primaryRemoteKey: "rk1",
+                windowCount: 1,
+                state: .online,
+                email: "sshuser@example.invalid",
+                name: "",
+                tier: "",
+                matchedLocalAccountId: nil,
+                lastError: "",
+                quotaLastUpdated: 0,
+                observedAt: 0,
+                lastFocusedAt: 0,
+                rawSession: [:]
+            )
+            let card = MenuExpandableAccountCardView(accountId: "u1")
+            card.apply(
+                account: ["id": "u1", "email": "", "quotaSourceEnvironmentId": "ssh:prod-gpu-cluster-east-01", "quota": ["last_updated": Date().timeIntervalSince1970]],
+                isCurrent: false, isLiveVerified: false, isRecommended: false, isExpanded: true,
+                reachable: true, switchInFlight: false, globalBusy: false, singleBusy: false,
+                singleError: nil, singleNotice: "Deferred for notice@example.invalid",
+                matchingSshHosts: [longSshHost],
+                masked: true
+            )
+            check(card.emailLabel.stringValue == L10n.t("menu_panel.account_card.unnamed", fallback: "未命名账号"), "VC-P1-06: empty email must not be masked into placeholder dots (got \\(card.emailLabel.stringValue))")
+            check(!card.warningLabel.stringValue.contains("notice@example.invalid"), "VC-P1-06: singleNotice must mask email")
+            check((card.timestampLabel.toolTip ?? "").contains("prod-gpu-cluster-east-01.internal.invalid"), "VC-P2-08: truncated timestampLabel must expose safe toolTip (got \\(card.timestampLabel.toolTip ?? "nil"))")
+
+            // VC-P2-08: MenuRemoteHostJumpRow safe toolTip
+            let jumpRow = MenuRemoteHostJumpRow()
+            let longHost = longSshHost
+            jumpRow.apply(host: longHost, masked: true)
+            func firstButton(in view: NSView) -> NSButton? {
+                if let btn = view as? NSButton { return btn }
+                for sub in view.subviews {
+                    if let found = firstButton(in: sub) { return found }
+                }
+                return nil
+            }
+            let tip = firstButton(in: jumpRow)?.toolTip ?? ""
+            check(tip.contains("prod-gpu-cluster-east-01.internal.invalid") && !tip.contains("sshuser@example.invalid"), "VC-P2-08: remote host row toolTip must contain full host and masked email (got \\(tip))")
+
+            // VC-P2-04: DesignButton .imageTrailing renders cleanly
+            let trailingBtn = MenuRemoteMoreHostsButton()
+            trailingBtn.frame = NSRect(x: 0, y: 0, width: 90, height: 24)
+            trailingBtn.update(extraHosts: [longHost])
+            check(trailingBtn.imagePosition == .imageTrailing && !trailingBtn.isHidden, "VC-P2-04: MenuRemoteMoreHostsButton keeps .imageTrailing")
+            trailingBtn.displayIfNeeded()
+
+            // VC-P2-02: setAccountSwitchInFlight toggles state cleanly
+            assistant.setAccountSwitchInFlight(true)
+            check(assistant.accountSwitchInFlight == true, "VC-P2-02: setAccountSwitchInFlight(true) updates flag")
+            assistant.setAccountSwitchInFlight(false)
+            check(assistant.accountSwitchInFlight == false, "VC-P2-02: setAccountSwitchInFlight(false) resets flag")
+
+            // VC-P2-03 & VC-P3-02: MenuPanelController debugPortBodyLabel 3 lines & offline reconnect enabled
+            let mpc = MenuPanelController(app: assistant)
+            _ = mpc.view
+            check(mpc.debugPortBodyLabel.maximumNumberOfLines == 3, "VC-P2-03: debugPortBodyLabel must allow 3 lines")
+            assistant.reachable = false
+            mpc.syncHeaderRefreshState()
+            check(mpc.headerRefreshButton.isEnabled, "VC-P3-02: offline headerRefreshButton must remain enabled for manual reconnect")
+        }
+
+        print("NATIVE_CORE_FIXES_ALL_PASSED")
+    }
+}
+`;
+
+  await writeFile(driverPath, swiftDriver, 'utf8');
+
+  const nativeSources = (await readdir(join(root, 'native')))
+    .filter((name) => name.endsWith('.swift'))
+    .sort()
+    .map((name) => join(root, 'native', name));
+
+  await run('/usr/bin/swiftc', [
+    '-Onone',
+    '-D', 'NATIVE_UI_TEST',
+    '-parse-as-library',
+    '-target', nativeTargetTriple(),
+    ...['Cocoa', 'ServiceManagement', 'Security', 'ApplicationServices', 'CFNetwork', 'CryptoKit'].flatMap((name) => ['-framework', name]),
+    ...nativeSources,
+    driverPath,
+    '-o', binaryPath,
+  ], { cwd: root, maxBuffer: 8e6 });
+
+  const { stdout } = await run(binaryPath, [join(temp, 'work'), join(root, 'assets/i18n')], {
+    cwd: root,
+    maxBuffer: 4e6,
+    env: { ...process.env, GRAVITYBOX_UI_RESOURCES: join(root, 'assets') },
+  });
+  assert.match(stdout, /NATIVE_CORE_FIXES_ALL_PASSED/);
+});

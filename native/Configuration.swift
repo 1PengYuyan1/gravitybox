@@ -178,5 +178,6 @@ final class ConfigurationStore {
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw BackendFailure(message: L10n.t("config.error.unwritable")) }
         defer { try? FileManager.default.removeItem(at: temp) }
         if rename(temp.path, file.path) != 0 { throw BackendFailure(message: L10n.t("config.error.save_failed", ["errno": errno])) }
+        retainedDocument = document
     }
 }

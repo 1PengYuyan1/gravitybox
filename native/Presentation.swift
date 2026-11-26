@@ -361,7 +361,11 @@ enum UsageMetricsPresentation {
         if let n = hint["confirmedOtherPct"] as? NSNumber { pct = n.doubleValue }
         else if let d = hint["confirmedOtherPct"] as? Double { pct = d }
         else { pct = 0 }
-        return "1:\(formatQuotaPct(pct))"
+        let poolsSig = weeklyHintByPool(from: accountPayload)
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\(formatQuotaPct($0.value))" }
+            .joined(separator: ",")
+        return "1:\(formatQuotaPct(pct))|\(poolsSig)"
     }
 
     /// 统一菜单栏与主应用用量页的费用未计价/部分计价口径（基于折叠后的模型列表）。
@@ -434,6 +438,19 @@ enum ModelUsageFold {
         return stripped.isEmpty ? trimmed : stripped
     }
 
+    private static func optionalPositiveDoubleField(_ dict: [String: Any], _ keys: [String]) -> Double? {
+        for key in keys {
+            guard let raw = dict[key], !(raw is NSNull) else { continue }
+            let value: Double?
+            if let n = raw as? NSNumber { value = n.doubleValue }
+            else if let d = raw as? Double { value = d }
+            else if let s = raw as? String { value = Double(s) }
+            else { value = nil }
+            if let value, value.isFinite, value > 0 { return value }
+        }
+        return nil
+    }
+
     static func foldThinkingVariants(_ rows: [[String: Any]]) -> [[String: Any]] {
         guard rows.count > 1 else {
             return rows.map { item in
@@ -446,7 +463,7 @@ enum ModelUsageFold {
             }
         }
         var order: [String] = []
-        var buckets: [String: (row: [String: Any], total: Int, input: Int, output: Int, cached: Int, cacheWrite: Int, req: Int, usd: Double, unpriced: Int, anyPriced: Bool, allPriced: Bool, anyExpired: Bool)] = [:]
+        var buckets: [String: (row: [String: Any], total: Int, input: Int, output: Int, cached: Int, cacheWrite: Int, req: Int, usd: Double, unpriced: Int, anyPriced: Bool, allPriced: Bool, anyExpired: Bool, medianTps: Double?, bestSpeedSampleCount: Int, totalSpeedSamples: Int)] = [:]
         for item in rows {
             let raw = (item["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let folded = baseModelKey(for: raw)
@@ -460,9 +477,11 @@ enum ModelUsageFold {
             let usd = doubleField(item, "estimatedUsd", fallback: doubleField(item, "estimated_usd"))
             let unpriced = intField(item, "unpricedTokens", fallback: intField(item, "unpriced_tokens"))
             let itemPartial = (item["partiallyPriced"] as? Bool) ?? false
-            let itemPriced = (item["priced"] as? Bool) ?? (usd > 0 || (unpriced == 0 && t > 0 && item["priced"] == nil))
+            let itemPriced = (item["priced"] as? Bool) ?? (usd > 0)
             let effectivePriced = itemPriced || itemPartial
             let itemExpired = (item["pricingStatus"] as? String ?? "") == "expired"
+            let itemTps = optionalPositiveDoubleField(item, ["medianOutputTps", "median_output_tps", "outputTps", "output_tps"])
+            let itemSpeedSamples = max(0, intField(item, "speedSampleCount", fallback: intField(item, "speed_sample_count")))
 
             if var existing = buckets[key] {
                 existing.total += t
@@ -476,6 +495,11 @@ enum ModelUsageFold {
                 existing.anyPriced = existing.anyPriced || effectivePriced
                 existing.allPriced = existing.allPriced && itemPriced && !itemPartial
                 existing.anyExpired = existing.anyExpired || itemExpired
+                existing.totalSpeedSamples += itemSpeedSamples
+                if let tps = itemTps, (existing.medianTps == nil || itemSpeedSamples > existing.bestSpeedSampleCount) {
+                    existing.medianTps = tps
+                    existing.bestSpeedSampleCount = itemSpeedSamples
+                }
                 if raw.caseInsensitiveCompare(folded) == .orderedSame {
                     existing.row["model"] = raw
                 }
@@ -508,7 +532,10 @@ enum ModelUsageFold {
                     unpriced: unpriced,
                     anyPriced: effectivePriced,
                     allPriced: itemPriced && !itemPartial,
-                    anyExpired: itemExpired
+                    anyExpired: itemExpired,
+                    medianTps: itemTps,
+                    bestSpeedSampleCount: itemTps != nil ? itemSpeedSamples : -1,
+                    totalSpeedSamples: itemSpeedSamples
                 )
             }
         }
@@ -532,6 +559,19 @@ enum ModelUsageFold {
             out["estimated_usd"] = b.usd
             out["unpricedTokens"] = b.unpriced
             out["unpriced_tokens"] = b.unpriced
+            if let tps = b.medianTps {
+                out["medianOutputTps"] = tps
+                out["median_output_tps"] = tps
+            } else {
+                out.removeValue(forKey: "medianOutputTps")
+                out.removeValue(forKey: "median_output_tps")
+                out.removeValue(forKey: "outputTps")
+                out.removeValue(forKey: "output_tps")
+            }
+            if b.totalSpeedSamples > 0 {
+                out["speedSampleCount"] = b.totalSpeedSamples
+                out["speed_sample_count"] = b.totalSpeedSamples
+            }
             let isPartial = b.anyPriced && (!b.allPriced || b.unpriced > 0)
             let isFullPriced = b.allPriced && b.unpriced == 0
             out["priced"] = isFullPriced

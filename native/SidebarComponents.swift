@@ -203,16 +203,17 @@ final class SidebarLaunchButton: NSButton {
         if isUpdatePrompt {
             iconView.contentTintColor = accentTint
             titleField.textColor = isDark ? .white : Design.blue
-            badgeLabel.textColor = accentTint.withAlphaComponent(isDark ? 0.88 : 0.82)
+            badgeLabel.textColor = Design.dynamicAlpha(accentTint, 0.82, 0.88)
         } else {
             iconView.contentTintColor = active ? accentTint : Design.secondary
-            titleField.textColor = active ? (isDark ? .white : Design.blue) : Design.primary.withAlphaComponent(0.84)
+            titleField.textColor = active ? (isDark ? .white : Design.blue) : Design.dynamicAlpha(Design.primary, 0.84)
         }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         syncForegroundColors()
+        needsDisplay = true
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

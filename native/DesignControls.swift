@@ -377,9 +377,14 @@ class DesignButton: NSButton {
                 iconH = maxBox
             }
             let gap: CGFloat = title.isEmpty ? 0 : 5
-            let totalW = iconW + gap + textSize.width
+            let isTrailingIcon = !title.isEmpty && (imagePosition == .imageTrailing || imagePosition == .imageRight)
+            let maxTextW = max(0, bounds.width - 16 - iconW - gap)
+            let clampedTextW = min(textSize.width, maxTextW)
+            let totalW = iconW + gap + clampedTextW
             let startX = title.isEmpty ? (bounds.width - iconW) / 2 : max(8, (bounds.width - totalW) / 2)
-            let iconRect = NSRect(x: startX, y: (bounds.height - iconH) / 2, width: iconW, height: iconH)
+            let textX = isTrailingIcon ? startX : (startX + iconW + gap)
+            let iconX = isTrailingIcon ? (textX + clampedTextW + gap) : startX
+            let iconRect = NSRect(x: iconX, y: (bounds.height - iconH) / 2, width: iconW, height: iconH)
             let signedRotation = isFlipped ? iconRotationRadians : -iconRotationRadians
             let rotatedCG = (abs(signedRotation) > 0.0001) ? gctx?.cgContext : nil
             if let cg = rotatedCG {
@@ -435,8 +440,6 @@ class DesignButton: NSButton {
                 cg.restoreGState()
             }
             if !title.isEmpty {
-                let textX = startX + iconW + gap
-                let maxTextW = max(0, bounds.width - textX - 8)
                 let style = NSMutableParagraphStyle(); style.alignment = .left; style.lineBreakMode = .byTruncatingTail
                 var imageTextAttrs = attrs; imageTextAttrs[.paragraphStyle] = style
                 (title as NSString).draw(
@@ -839,13 +842,14 @@ final class DesignTextCell: NSTextFieldCell {
     override func draw(withFrame rect: NSRect, in view: NSView) {
         let focused = (view as? NSTextField)?.currentEditor() != nil
         drawInput(rect, focused: focused)
-        guard !focused else { return }
+        let currentText = ((view as? NSTextField)?.currentEditor()?.string) ?? stringValue
+        if focused && !currentText.isEmpty { return }
         let style = NSMutableParagraphStyle()
         style.alignment = alignment
         style.lineBreakMode = .byTruncatingTail
-        let display = stringValue.isEmpty ? (placeholderString ?? "") : stringValue
+        let display = currentText.isEmpty ? (placeholderString ?? "") : currentText
         guard !display.isEmpty else { return }
-        let color: NSColor = stringValue.isEmpty ? Design.secondary : (isEnabled ? NSColor.labelColor : Design.secondary)
+        let color: NSColor = currentText.isEmpty ? Design.secondary : (isEnabled ? NSColor.labelColor : Design.secondary)
         (display as NSString).draw(in: drawingRect(forBounds: rect), withAttributes: [
             .font: font ?? .systemFont(ofSize: 12),
             .foregroundColor: color,
@@ -891,10 +895,12 @@ final class QuotaRefreshButton: DesignButton {
         }
     }
     override var intrinsicContentSize: NSSize {
-        let textW = ceil((title as NSString).size(withAttributes: [
-            .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
-        ]).width)
-        return NSSize(width: max(84, textW + 42), height: 28)
+        let isSmall = controlSize == .small
+        let resolvedFont = font ?? NSFont.systemFont(ofSize: isSmall ? 11.5 : 12, weight: .medium)
+        let textW = ceil((title as NSString).size(withAttributes: [.font: resolvedFont]).width)
+        let pad: CGFloat = isSmall ? 32 : 42
+        let minW: CGFloat = isSmall ? 86 : 84
+        return NSSize(width: max(minW, textW + pad), height: isSmall ? 24 : 28)
     }
     init(target: AnyObject?, action: Selector) {
         super.init(frame: .zero); title = L10n.t("common.refresh_quota", fallback: "刷新配额"); self.target = target; self.action = action
@@ -945,10 +951,11 @@ final class QuotaRefreshButton: DesignButton {
     }
     private func applyDisplayState(busy: Bool, available: Bool, error: String?) {
         let normalizedError = error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let prev = appliedDisplayState, prev.busy == busy && prev.available == available && prev.error == normalizedError {
+        let safeError = AccountIdentity.maskEmailsInText(normalizedError, masked: AccountIdentity.isPrivacyMaskEnabled)
+        if let prev = appliedDisplayState, prev.busy == busy && prev.available == available && prev.error == safeError {
             return
         }
-        appliedDisplayState = (busy: busy, available: available, error: normalizedError)
+        appliedDisplayState = (busy: busy, available: available, error: safeError)
         isEnabled = available && !busy
         if spinner.isHidden != !busy {
             spinner.isHidden = !busy
@@ -956,7 +963,7 @@ final class QuotaRefreshButton: DesignButton {
             needsLayout = true
         }
         toolTip = nil
-        setAccessibilityHelp(!normalizedError.isEmpty ? L10n.t("design.quota_refresh.incomplete", ["error": normalizedError], fallback: "刷新未完成：\(normalizedError)") : (busy ? L10n.t("design.quota_refresh.busy", fallback: "正在刷新配额") : L10n.t("design.quota_refresh.idle", fallback: "刷新账号配额")))
+        setAccessibilityHelp(!safeError.isEmpty ? L10n.t("design.quota_refresh.incomplete", ["error": safeError], fallback: "刷新未完成：\(safeError)") : (busy ? L10n.t("design.quota_refresh.busy", fallback: "正在刷新配额") : L10n.t("design.quota_refresh.idle", fallback: "刷新账号配额")))
         needsDisplay = true
     }
 }
@@ -1099,15 +1106,16 @@ final class InlineRefreshButton: DesignButton {
 
     func setBusy(_ busy: Bool, available: Bool = true, error: String? = nil) {
         let normalizedError = error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeError = AccountIdentity.maskEmailsInText(normalizedError, masked: AccountIdentity.isPrivacyMaskEnabled)
         let targetEnabled = available && !busy
-        if let prev = appliedBusyState, prev.busy == busy && prev.available == available && prev.error == normalizedError {
+        if let prev = appliedBusyState, prev.busy == busy && prev.available == available && prev.error == safeError {
             if isEnabled != targetEnabled {
                 isEnabled = targetEnabled
                 needsDisplay = true
             }
             return
         }
-        appliedBusyState = (busy: busy, available: available, error: normalizedError)
+        appliedBusyState = (busy: busy, available: available, error: safeError)
         isBusy = busy
         isEnabled = targetEnabled
         if iconOnly {
@@ -1127,8 +1135,8 @@ final class InlineRefreshButton: DesignButton {
         isUpdatingA11yLabel = true
         super.setAccessibilityLabel(busy ? L10n.t("design.inline_refresh.busy", ["title": labelSource], fallback: "\(labelSource)，刷新中") : labelSource)
         isUpdatingA11yLabel = false
-        if !normalizedError.isEmpty {
-            setAccessibilityHelp(L10n.t("design.quota_refresh.incomplete", ["error": normalizedError], fallback: "刷新未完成：\(normalizedError)"))
+        if !safeError.isEmpty {
+            setAccessibilityHelp(L10n.t("design.quota_refresh.incomplete", ["error": safeError], fallback: "刷新未完成：\(safeError)"))
         } else if iconOnly {
             setAccessibilityHelp(busy ? L10n.t("design.inline_refresh.busy", ["title": labelSource], fallback: "\(labelSource)，刷新中") : labelSource)
         } else {
@@ -1414,10 +1422,14 @@ final class DesignSegmentedControl: NSControl {
             segmentStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
         ])
         rebuildSegments(tooltips: nil, selectedIndex: 0)
-        setAccessibilityElement(true)
+        setAccessibilityElement(false)
         setAccessibilityRole(.tabGroup)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func accessibilityChildren() -> [Any]? {
+        segmentButtons
+    }
 
     private func rebuildSegments(tooltips: [String?]?, selectedIndex: Int) {
         slideMotion.cancel()

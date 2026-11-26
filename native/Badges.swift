@@ -431,7 +431,11 @@ func tintedIconBox(
         if neutral {
             return isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(lightNeutralAlpha)
         }
-        return tint.withAlphaComponent(isDark ? darkFillAlpha : lightFillAlpha)
+        var resolved = tint
+        app.performAsCurrentDrawingAppearance {
+            resolved = tint.withAlphaComponent(isDark ? darkFillAlpha : lightFillAlpha)
+        }
+        return resolved
     }
     box.borderWidth = 0.5
     box.borderColor = NSColor(name: nil) { app in
@@ -439,7 +443,11 @@ func tintedIconBox(
         if neutral {
             return isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)
         }
-        return tint.withAlphaComponent(isDark ? darkBorderAlpha : lightBorderAlpha)
+        var resolved = tint
+        app.performAsCurrentDrawingAppearance {
+            resolved = tint.withAlphaComponent(isDark ? darkBorderAlpha : lightBorderAlpha)
+        }
+        return resolved
     }
     box.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([

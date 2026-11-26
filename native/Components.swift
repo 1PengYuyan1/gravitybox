@@ -210,6 +210,10 @@ final class SheetVisualEffectView: NSVisualEffectView {
         layer?.masksToBounds = true
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -265,6 +269,11 @@ final class PillSelectionView: NSView {
             self?.frame = targetRect
             self?.needsDisplay = true
         }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -449,9 +458,14 @@ final class StickyHeaderScrollView: NSScrollView {
     }
 }
 
+private func containsSubview(withIdentifier target: String, in root: NSView) -> Bool {
+    if root.identifier?.rawValue == target { return true }
+    return root.subviews.contains { containsSubview(withIdentifier: target, in: $0) }
+}
+
 func scrollPage(_ stack: NSStackView) -> NSView {
     if let first = stack.arrangedSubviews.first,
-       (first.identifier?.rawValue == "page-title" || first.subviews.contains(where: { $0.identifier?.rawValue == "page-title" })) {
+       containsSubview(withIdentifier: "page-title", in: first) {
         stack.removeArrangedSubview(first)
         first.removeFromSuperview()
         let scroll = StickyHeaderScrollView(headerView: first)

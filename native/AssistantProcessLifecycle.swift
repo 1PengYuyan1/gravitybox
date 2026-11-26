@@ -1065,7 +1065,10 @@ extension Assistant {
                         try? self.configuration.save()
                         self.bridge?.preferredLocale = previousLocale
                         _ = L10n.shared.setLanguage(previousConfigured, notify: true)
-                        self.statusValue = previousStatus
+                        self.statusValue.configuredLanguage = previousStatus.configuredLanguage
+                        self.statusValue.locale = previousStatus.locale
+                        self.statusValue.translationEnabled = previousStatus.translationEnabled
+                        self.statusValue.mode = previousStatus.mode
                         self.applyLocalizedChrome()
                         self.showMessage(error.localizedDescription, error: true)
                         self.refresh()
@@ -1792,6 +1795,9 @@ extension Assistant {
         return
         #else
         bridge.forceStop(timeout: 2.0) { [weak self] in
+            self?.backendStopCompleted = true
+            self?.stateWatchWorkItem?.cancel()
+            self?.stateWatchWorkItem = nil
             self?.directorySource?.cancel()
             self?.directorySource = nil
             NSApp.terminate(nil)
@@ -1802,13 +1808,37 @@ extension Assistant {
         #endif
     }
 
+    private func finishTerminate(allow: Bool) {
+        if allow {
+            backendStopCompleted = true
+            stateWatchWorkItem?.cancel()
+            stateWatchWorkItem = nil
+            directorySource?.cancel()
+            directorySource = nil
+        } else {
+            backendStopCompleted = false
+            quitting = false
+        }
+        if pendingTerminateReply {
+            pendingTerminateReply = false
+            NSApp.reply(toApplicationShouldTerminate: allow)
+        } else if allow {
+            NSApp.terminate(nil)
+        }
+    }
+
     private func performQuit() {
         guard !quitting else { return }
         stopBackendAndQuit()
     }
     private func stopBackendAndQuit() {
-        guard !quitting else { return }; quitting = true
-        timer?.invalidate(); quotaRefreshTimer?.invalidate(); quotaRefreshPollTimer?.invalidate(); autoUpdateTimer?.invalidate()
+        guard !quitting else { return }
+        quitting = true
+        backendStopCompleted = false
+        timer?.invalidate(); timer = nil
+        quotaRefreshTimer?.invalidate(); quotaRefreshTimer = nil
+        quotaRefreshPollTimer?.invalidate(); quotaRefreshPollTimer = nil
+        autoUpdateTimer?.invalidate(); autoUpdateTimer = nil
         removeQuotaScheduleObservers()
         if configSaveWorkItem != nil {
             configSaveWorkItem?.cancel()
@@ -1816,14 +1846,39 @@ extension Assistant {
             try? configuration?.save()
         }
         dismissAllSheetsAndPopovers()
+        guard bridge != nil else {
+            finishTerminate(allow: true)
+            return
+        }
         bridge.send(["command":"stop"]) { [weak self] result in
             guard let self else { return }
-            if case .success = result { self.directorySource?.cancel(); NSApp.terminate(nil) }
-            else if !self.bridge.isOwnedProcessRunning { self.directorySource?.cancel(); NSApp.terminate(nil) }
-            else { self.quitting = false; self.installQuotaScheduleObservers(); self.configureRefreshTimer(); self.configureQuotaRefreshTimer(); self.configureAutoUpdateTimer(); self.showPanel(); self.showMessage(L10n.t("assistant.quit_pending_restore"), error:true) }
+            if case .success = result {
+                self.finishTerminate(allow: true)
+            } else if !self.bridge.isOwnedProcessRunning {
+                self.finishTerminate(allow: true)
+            } else {
+                self.backendStopCompleted = false
+                self.quitting = false
+                self.installQuotaScheduleObservers()
+                self.configureRefreshTimer()
+                self.configureQuotaRefreshTimer()
+                self.configureAutoUpdateTimer()
+                self.showPanel()
+                self.showMessage(L10n.t("assistant.quit_pending_restore"), error: true)
+                self.finishTerminate(allow: false)
+            }
         }
     }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { if quitting { return .terminateNow }; quit(); return .terminateCancel }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if backendStopCompleted { return .terminateNow }
+        if quitting {
+            pendingTerminateReply = true
+            return .terminateLater
+        }
+        pendingTerminateReply = true
+        stopBackendAndQuit()
+        return .terminateLater
+    }
 }
 
 #if !NATIVE_UI_TEST

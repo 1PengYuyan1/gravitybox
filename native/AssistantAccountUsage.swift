@@ -182,6 +182,7 @@ extension Assistant {
                 var cleanValue = value
                 cleanValue.removeValue(forKey: "periods")
                 self.cachedUsageReportsByPeriod[cacheKey] = cleanValue
+                self.pruneNonDefaultUsageCacheIfNeeded()
                 self.syncUsageEnvironmentsFromReport(cleanValue)
                 resolvedResponse = .success(cleanValue)
                 if isDefaultAllFilter {
@@ -217,6 +218,33 @@ extension Assistant {
                 self.menuPanelController?.syncHeaderRefreshState()
             }
             for waiter in waiters { waiter(resolvedResponse) }
+        }
+    }
+
+    func pruneNonDefaultUsageCacheIfNeeded(keeping maxExtraKeys: Int = 16) {
+        let coreKeys: Set<String> = ["today", "7d", "30d", "all"]
+        let extraKeys = cachedUsageReportsByPeriod.keys.filter { !coreKeys.contains($0) && usageInFlightByPeriod[$0] != true }
+        guard extraKeys.count > maxExtraKeys else { return }
+        let sortedOldest = extraKeys.sorted {
+            (usageLastFetchTimeByPeriod[$0] ?? .distantPast) < (usageLastFetchTimeByPeriod[$1] ?? .distantPast)
+        }
+        for key in sortedOldest.prefix(extraKeys.count - maxExtraKeys) {
+            cachedUsageReportsByPeriod.removeValue(forKey: key)
+            usageLastFetchTimeByPeriod.removeValue(forKey: key)
+            usageLastSuccessAtByPeriod.removeValue(forKey: key)
+            usageNextRetryAtByPeriod.removeValue(forKey: key)
+            usageRemoteSyncRevisionByPeriod.removeValue(forKey: key)
+            usageFetchErrorsByPeriod.removeValue(forKey: key)
+            usageAutoHealAttemptsByPeriod.removeValue(forKey: key)
+        }
+    }
+
+    func setAccountSwitchInFlight(_ inFlight: Bool) {
+        guard accountSwitchInFlight != inFlight else { return }
+        accountSwitchInFlight = inFlight
+        updateViews()
+        if contentVisible && currentPage == 1 {
+            accountsPage?.update()
         }
     }
 
@@ -381,11 +409,11 @@ extension Assistant {
     }
     func requestInteractiveAccountSwitch(id: String, email: String, name: String, completion: (() -> Void)? = nil) {
         guard !id.isEmpty, !accountSwitchInFlight, reachable else { return }
-        accountSwitchInFlight = true
+        setAccountSwitchInFlight(true)
         bridge.send(["command": "account_switch_preflight", "id": id]) { [weak self] result in
             guard let self else { return }
             guard case .success(let payload) = result else {
-                self.accountSwitchInFlight = false
+                self.setAccountSwitchInFlight(false)
                 if case .failure(let error) = result {
                     self.showMessage(L10n.t("assistant_account.preflight_failed", ["error": error.localizedDescription]), error: true)
                 }
@@ -405,7 +433,7 @@ extension Assistant {
             let targetDisplay = AccountIdentity.displayTarget(name: name, email: email, masked: masked, isEnglish: L10n.shared.isEnglish)
             let display = targetDisplay.isEmpty ? L10n.t("assistant_account.target_fallback") : targetDisplay
             if insidersRunning {
-                self.accountSwitchInFlight = false
+                self.setAccountSwitchInFlight(false)
                 self.showMessage(L10n.t("assistant_account.insiders_running"), error: true)
                 return
             }
@@ -413,7 +441,7 @@ extension Assistant {
                 guard let self else { return }
                 self.suppressLifecycleAutoQuit(seconds: 75.0)
                 self.bridge.send(["command": "account_switch", "id": id, "target": "all", "autoRefreshToken": true]) { [weak self] response in
-                    guard let self else { return }; self.accountSwitchInFlight = false
+                    guard let self else { return }; self.setAccountSwitchInFlight(false)
                     switch response {
                     case .failure(let error):
                         if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
@@ -440,10 +468,10 @@ extension Assistant {
                 case .exited:
                     performSwitch()
                 case .uiStillRunning:
-                    self.accountSwitchInFlight = false
+                    self.setAccountSwitchInFlight(false)
                     self.showMessage(L10n.t("assistant_account.quit_first"), error: true)
                 case .detachedDaemonsRemaining(let kinds, let pids):
-                    self.accountSwitchInFlight = false
+                    self.setAccountSwitchInFlight(false)
                     self.showMessage(
                         L10n.t("assistant_account.detached_daemons_remaining", [
                             "kinds": Self.formatDetachedDaemonKinds(kinds),
@@ -455,11 +483,11 @@ extension Assistant {
             }
             let execute: (Bool) -> Void = { [weak self] confirmed in
                 guard let self else { return }
-                guard confirmed else { self.accountSwitchInFlight = false; return }
+                guard confirmed else { self.setAccountSwitchInFlight(false); return }
                 #if NATIVE_UI_TEST
                 if self.confirmSwitchForTesting != nil {
                     self.bridge.send(["command": "account_switch", "id": id, "target": "all", "autoRefreshToken": true]) { [weak self] response in
-                        guard let self else { return }; self.accountSwitchInFlight = false
+                        guard let self else { return }; self.setAccountSwitchInFlight(false)
                         if case .success(let value) = response {
                             self.singleAccountRefreshNotices[id] = nil
                             self.singleAccountRefreshErrors[id] = nil
@@ -529,7 +557,7 @@ extension Assistant {
             if hasRunningTask {
                 #if NATIVE_UI_TEST
                 if self.confirmSwitchForTesting != nil {
-                    self.accountSwitchInFlight = false
+                    self.setAccountSwitchInFlight(false)
                     return
                 }
                 #endif
@@ -612,12 +640,14 @@ extension Assistant {
         }
     }
     func fetchAccountList(notifyPage: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
-        if let completion { accountListWaiters.append(completion) }
-        if notifyPage { accountListPendingNotifyPage = true }
-        guard !accountListInFlight else {
+        if accountListInFlight {
+            if let completion { accountListPendingWaiters.append(completion) }
+            if notifyPage { accountListPendingNotifyPage = true }
             accountListPendingRefetch = true
             return
         }
+        if let completion { accountListActiveWaiters.append(completion) }
+        accountListActiveNotifyPage = notifyPage
         accountListInFlight = true
         accountListGeneration += 1
         let generation = accountListGeneration
@@ -630,12 +660,13 @@ extension Assistant {
             guard let self else { return }
             let shouldPendingRefetch = self.accountListPendingRefetch
             let pendingNotify = self.accountListPendingNotifyPage
+            let shouldNotifyPage = self.accountListActiveNotifyPage
             self.accountListPendingRefetch = false
-            self.accountListInFlight = false
-            let waiters = self.accountListWaiters
-            let shouldNotifyPage = self.accountListPendingNotifyPage
-            self.accountListWaiters.removeAll()
+            self.accountListActiveNotifyPage = false
             self.accountListPendingNotifyPage = false
+            self.accountListInFlight = false
+            let waiters = self.accountListActiveWaiters
+            self.accountListActiveWaiters.removeAll()
             if case .success(let val) = res, generation >= self.accountListGeneration, let list = val["accounts"] as? [[String: Any]] {
                 self.hasLoadedAccountsOnce = true
                 self.bootstrappedAccounts = false
@@ -689,6 +720,9 @@ extension Assistant {
             }
             for waiter in waiters { waiter(res) }
             if shouldPendingRefetch {
+                let queuedWaiters = self.accountListPendingWaiters
+                self.accountListPendingWaiters.removeAll()
+                self.accountListActiveWaiters.append(contentsOf: queuedWaiters)
                 self.fetchAccountList(notifyPage: pendingNotify)
             }
         }

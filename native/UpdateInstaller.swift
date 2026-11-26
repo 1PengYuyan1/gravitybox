@@ -126,6 +126,54 @@ enum UpdateInstaller {
         }
     }
 
+    static func normalizeSemver(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased().hasPrefix("v") {
+            cleaned = String(cleaned.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let dash = cleaned.firstIndex(of: "-") {
+            cleaned = String(cleaned[..<dash])
+        }
+        return cleaned
+    }
+
+    static func isNewerVersion(_ candidateRaw: String, than currentRaw: String) -> Bool {
+        let candidateParts = normalizeSemver(candidateRaw).split(separator: ".").map { Int($0) ?? 0 }
+        let currentParts = normalizeSemver(currentRaw).split(separator: ".").map { Int($0) ?? 0 }
+        let count = max(candidateParts.count, currentParts.count, 3)
+        for i in 0..<count {
+            let r = i < candidateParts.count ? candidateParts[i] : 0
+            let c = i < currentParts.count ? currentParts[i] : 0
+            if r != c { return r > c }
+        }
+        return false
+    }
+
+    static func matchesCurrentArchitecture(_ binary: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: binary),
+              let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
+        try? handle.close()
+        let magic = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        #if arch(x86_64)
+        let expectedCpu: UInt32 = 0x01000007 // CPU_TYPE_X86_64
+        #else
+        let expectedCpu: UInt32 = 0x0100000C // CPU_TYPE_ARM64
+        #endif
+        if magic == 0xFEEDFACF { // MH_MAGIC_64 (little-endian)
+            return header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) } == expectedCpu
+        }
+        if magic == 0xBEBAFECA || magic == 0xBFBAFECA { // FAT_CIGAM (20B/entry) & FAT_CIGAM_64 (32B/entry)
+            let entrySize = magic == 0xBFBAFECA ? 32 : 20
+            let nfat = UInt32(bigEndian: header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) })
+            let count = min(Int(nfat), (header.count - 8) / entrySize)
+            for i in 0..<count {
+                let cpu = UInt32(bigEndian: header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8 + i * entrySize, as: UInt32.self) })
+                if cpu == expectedCpu { return true }
+            }
+        }
+        return false
+    }
+
     static func validateApp(_ app: URL, version: String, appHash: String) throws {
         let info = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         guard let plist = try PropertyListSerialization.propertyList(from: info, format: nil) as? [String: Any],
@@ -133,6 +181,10 @@ enum UpdateInstaller {
               plist["CFBundleShortVersionString"] as? String == version,
               try UpdatePackageIntegrity.appHash(app) == appHash else {
             throw UpdatePackageIntegrity.failure(L10n.t("update.error.app_mismatch", fallback: "新版本应用身份、版本或内容不匹配，旧版本未被替换。"))
+        }
+        guard matchesCurrentArchitecture(executable(app)),
+              matchesCurrentArchitecture(app.appendingPathComponent("Contents/Resources/runtime/node")) else {
+            throw UpdatePackageIntegrity.failure(L10n.t("update.error.app_mismatch", fallback: "新版本应用架构不匹配，旧版本未被替换。"))
         }
         try verifyCodeSignature(app)
     }
@@ -143,6 +195,10 @@ enum UpdateInstaller {
         let backup = target.deletingLastPathComponent().appendingPathComponent(".GravityBox-backup-\(UUID().uuidString).app")
         let hash = try UpdatePackageIntegrity.appHash(stagedApp)
         try validate(stagedApp, version, hash)
+        if fm.fileExists(atPath: target.path), let currentVer = try? Self.version(target),
+           !Self.isNewerVersion(version, than: currentVer) {
+            throw UpdatePackageIntegrity.failure(L10n.t("update.error.app_mismatch", fallback: "拒绝降级至旧版本或相同版本，当前应用未被替换。"))
+        }
         let oldHash = fm.fileExists(atPath: target.path) ? try UpdatePackageIntegrity.appHash(target) : nil
         do {
             try fm.copyItem(at: stagedApp, to: backup)
@@ -197,7 +253,12 @@ enum UpdateInstaller {
                     awaitReady: (URL, String) -> Bool = { waitForReady($0, token: $1) },
                     stopApp: (URL) throws -> Void = stopNewApp) throws {
         let fm = FileManager.default
-        var receipt = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: receiptURL))
+        let requestedReceipt = receiptURL.standardizedFileURL
+        if (try? requestedReceipt.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true ||
+           (try? requestedReceipt.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true {
+            throw UpdatePackageIntegrity.failure(L10n.t("update.error.backup_path_invalid", fallback: "更新恢复路径无效。"))
+        }
+        var receipt = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: requestedReceipt))
         guard receipt.schema == 1 else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.receipt_unsupported", fallback: "更新恢复记录版本不受支持。")) }
         let target = URL(fileURLWithPath: receipt.targetPath), backup = URL(fileURLWithPath: receipt.backupPath)
         guard target != backup, target.deletingLastPathComponent() == backup.deletingLastPathComponent(),
@@ -207,12 +268,16 @@ enum UpdateInstaller {
         if receipt.oldAppHash != nil, currentHash(target) == receipt.oldAppHash,
            currentHash(backup) == receipt.newAppHash, ["installed", "recovery-required"].contains(receipt.phase) {
             // A previous helper restored the old app but stopped before persisting its result.
-            receipt.phase = "rolled-back"; try receipt.save(to: receiptURL); return
+            receipt.phase = "rolled-back"; try receipt.save(to: requestedReceipt); return
         }
         var exchanged = currentHash(target) == receipt.newAppHash &&
             (receipt.oldAppHash == nil || currentHash(backup) == receipt.oldAppHash)
         do {
             if !exchanged {
+                if fm.fileExists(atPath: target.path), let currentVer = try? Self.version(target),
+                   !Self.isNewerVersion(receipt.expectedVersion, than: currentVer) {
+                    throw UpdatePackageIntegrity.failure(L10n.t("update.error.app_mismatch", fallback: "拒绝降级至旧版本或相同版本，当前应用未被替换。"))
+                }
                 guard currentHash(target) == receipt.oldAppHash else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.target_changed_before_install", fallback: "目标应用已由其他程序改变，已保留恢复材料。")) }
                 try validate(backup, receipt.expectedVersion, receipt.newAppHash)
                 if receipt.oldAppHash != nil { try exchange(backup, target) }
