@@ -2,6 +2,9 @@ import type { ApiPricing } from './pricing.js';
 import {
   normalizeModelId,
   stripModelProviderPrefix,
+  THINKING_EFFORT_DISPLAY_TOKENS,
+  THINKING_EFFORT_SUFFIX_RE,
+  TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
   type ThinkingEffortLevel,
 } from './model-identity.js';
 export type { ThinkingEffortLevel };
@@ -285,11 +288,14 @@ export function isUnknownModelName(name: string | null | undefined): boolean {
   return clean === CANONICAL_UNKNOWN_MODEL || clean.toLowerCase() === 'unknown model';
 }
 
-// 1A-05 思考档位后缀对齐（长后缀在前，待与 model-identity.ts 合并后统一改回导入）
-const THINKING_EFFORT_SUFFIX_TOKENS =
-  'extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking';
-const ORCHESTRATOR_THINKING_SUFFIX_RE = new RegExp(`(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}))+$`, 'i');
-const USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE = new RegExp(`(?:-(?:tiered|${THINKING_EFFORT_SUFFIX_TOKENS}))+$`, 'i');
+// 1A-05 思考档位后缀：统一从 model-identity.ts 单一事实源导入（零重复正则）
+const ORCHESTRATOR_THINKING_SUFFIX_RE = THINKING_EFFORT_SUFFIX_RE;
+const USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE = TIERED_OR_THINKING_EFFORT_SUFFIX_RE;
+const DISPLAY_LABEL_EFFORT_PAREN_RE = new RegExp(
+  `\\s*[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*[）)]\\s*$`,
+  'i',
+);
+const DISPLAY_LABEL_EFFORT_SPACE_RE = new RegExp(`\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*$`, 'i');
 const NON_GEMINI_ORCHESTRATOR_CODENAMES = new Set([
   'opus', 'sonnet', 'haiku', 'claude', 'gpt', 'openai', 'anthropic',
   'o1', 'o3', 'o4', 'o5', 'llama', 'mistral', 'deepseek', 'qwen', 'grok', 'command',
@@ -304,8 +310,8 @@ function normalizeDisplayLabelEffort(lbl: string): string {
   let out = lbl.trim();
   for (let i = 0; i < 3; i += 1) {
     const next = out
-      .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|extrahigh|extralow|x[\s-]*high|x[\s-]*low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\s*[）)]\s*$/i, '')
-      .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|extrahigh|extralow|x[\s-]*high|x[\s-]*low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\s*$/i, '')
+      .replace(DISPLAY_LABEL_EFFORT_PAREN_RE, '')
+      .replace(DISPLAY_LABEL_EFFORT_SPACE_RE, '')
       .trim();
     if (!next || next === out) break;
     out = next;
