@@ -1320,5 +1320,18 @@ test('v1.2.2 Windows 细节修复回归: EXDEV rmSync 重试参数、detachedOnl
 
   // 3. AddAccountModal 内联错误与状态文案必须经过 maskEmailsInText 脱敏
   const addModalText = await readFile(new URL('../windows/app/src/sheets/AddAccountModal.tsx', import.meta.url), 'utf8');
-  assert.match(addModalText, /maskEmailsInText\(\s*errorMsg\s*\|\|\s*statusMsg/, 'AddAccountModal 内联报错与状态栏必须脱敏');
+  assert.match(
+    addModalText,
+    /maskEmailsInText\(\s*errorMsg\s*\|\|\s*statusMsg|maskText\(\s*errorMsg\s*\|\|\s*statusMsg\s*\)/,
+    'AddAccountModal 内联报错与状态栏必须脱敏'
+  );
+  if (/maskText\(\s*errorMsg\s*\|\|\s*statusMsg\s*\)/.test(addModalText)) {
+    // 1.3.0：统一走 AppContext.maskText，其必须委托 maskEmailsInText 并随隐私开关实时生效
+    assert.match(addModalText, /\bmaskText\b[^}]*\}\s*=\s*useApp\(\)/, 'AddAccountModal maskText 必须来自 useApp()');
+    assert.match(
+      appCtxText,
+      /const maskText = useCallback\([\s\S]{0,200}?maskEmailsInText\([\s\S]{0,120}?config\.privacyMaskAccounts/,
+      'AppContext.maskText 必须委托 maskEmailsInText 并绑定 privacyMaskAccounts'
+    );
+  }
 });
