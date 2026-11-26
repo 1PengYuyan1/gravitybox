@@ -116,7 +116,7 @@ final class UsageEventCard: NSView {
             hoverMotion.cancel()
             hovered = next
             hoverProgress = next ? 1.0 : 0.0
-            card.borderColor = next ? Design.primary.withAlphaComponent(0.19) : Design.border
+            card.borderColor = next ? Design.dynamicAlpha(Design.primary, 0.19) : Design.border
             card.needsDisplay = true
             return
         }
@@ -126,7 +126,7 @@ final class UsageEventCard: NSView {
         hoverMotion.animate(in: self, from: hoverProgress, to: target, curve: .hover) { [weak self] val in
             guard let self else { return }
             self.hoverProgress = val
-            self.card.borderColor = val > 0.01 ? Design.primary.withAlphaComponent(0.085 + 0.105 * val) : Design.border
+            self.card.borderColor = val > 0.01 ? Design.dynamicAlpha(Design.primary, 0.085 + 0.105 * val) : Design.border
             self.card.needsDisplay = true
         }
     }
@@ -336,7 +336,7 @@ final class UsageEventCard: NSView {
         } else if isSsh || rawConfidence == "unknown" {
             let unattributed = L10n.t("usage_event.env.unattributed_account")
             accountLabel.stringValue = unattributed
-            accountLabel.textColor = Design.secondary.withAlphaComponent(0.75)
+            accountLabel.textColor = Design.dynamicAlpha(Design.secondary, 0.75, 0.75)
             accountLabel.setAccessibilityLabel(unattributed)
             accountLabel.setAccessibilityHelp(nil)
             accountLabel.isHidden = false

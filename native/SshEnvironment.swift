@@ -868,9 +868,47 @@ enum SshEnvironmentResolver {
         } else {
             result["quotaFreshness"] = QuotaFreshness.fresh.rawValue
         }
-        // Live SSH observation supersedes local standby cooling notice for display.
+        // Live SSH observation supersedes local standby cooling notice and stale local refresh errors.
         result.removeValue(forKey: "standbyRefreshStatus")
+        result.removeValue(forKey: "quota_refresh_error")
+        result.removeValue(forKey: "quotaRefreshError")
+        result.removeValue(forKey: "stale_groups")
+        result.removeValue(forKey: "staleGroups")
+        if remoteRaw["quota"] == nil, var q = result["quota"] as? [String: Any] {
+            q.removeValue(forKey: "stale_groups")
+            q.removeValue(forKey: "staleGroups")
+            result["quota"] = q
+        }
         return result
+    }
+
+    static func resolveWeeklyHintByPool(
+        host: CanonicalHostEnvironment?,
+        remoteSession: [String: Any],
+        localAccounts: [[String: Any]]
+    ) -> [String: Double] {
+        let direct = UsageMetricsPresentation.weeklyHintByPool(from: remoteSession)
+        if !direct.isEmpty { return direct }
+        if let host {
+            let fromHostRaw = UsageMetricsPresentation.weeklyHintByPool(from: host.rawSession)
+            if !fromHostRaw.isEmpty { return fromHostRaw }
+        }
+        let matchedId = host?.matchedLocalAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !matchedId.isEmpty,
+           let matchedAcc = localAccounts.first(where: { ($0["id"] as? String) == matchedId }) {
+            let fromMatched = UsageMetricsPresentation.weeklyHintByPool(from: matchedAcc)
+            if !fromMatched.isEmpty { return fromMatched }
+        }
+        let email = ((host?.email.isEmpty == false ? host?.email : nil)
+            ?? (remoteSession["accountEmail"] as? String)
+            ?? (remoteSession["email"] as? String)
+            ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !email.isEmpty,
+           let emailAcc = localAccounts.first(where: { ($0["email"] as? String)?.caseInsensitiveCompare(email) == .orderedSame }) {
+            let fromEmail = UsageMetricsPresentation.weeklyHintByPool(from: emailAcc)
+            if !fromEmail.isEmpty { return fromEmail }
+        }
+        return [:]
     }
 
     static func fuseAccountsQuota(
@@ -1209,7 +1247,9 @@ enum SshEnvironmentVisuals {
             }
         }
         let hasSecondary = maxSecondaryW > 0
-        let tabStopLocation: CGFloat? = hasSecondary ? max(160, min(260, maxPrimaryW + maxSecondaryW + 24)) : nil
+        let tabStopLocation: CGFloat? = hasSecondary
+            ? min(380, max(260, ceil(maxPrimaryW + max(56, maxSecondaryW + 24))))
+            : nil
         if let tabStopLocation {
             menu.minimumWidth = max(minimumWidth, tabStopLocation + 38)
         } else {
@@ -1304,8 +1344,9 @@ final class SshHostTagBadge: NSView {
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
             heightAnchor.constraint(equalToConstant: scale.height)
         ])
+        label.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
         setContentHuggingPriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
         setContentHuggingPriority(.required, for: .vertical)
         setContentCompressionResistancePriority(.required, for: .vertical)
         setAccessibilityElement(true)
@@ -1354,6 +1395,8 @@ final class SshHostTagBadge: NSView {
             label.stringValue = displayText
         }
         applyResolvedColors()
+        let maxVisualWidth: CGFloat = scale == .compact ? 160.0 : 220.0
+        toolTip = intrinsicContentSize.width > maxVisualWidth ? resolvedHost : nil
 
         var a11yParts: [String] = []
         if clampedWindows > 1 {

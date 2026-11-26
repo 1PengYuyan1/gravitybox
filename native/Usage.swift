@@ -325,8 +325,10 @@ enum UsageFilterSupport {
                     title = shownEmail
                 } else if !label.isEmpty {
                     title = AccountIdentity.maskDisplayName(label)
+                } else if id.contains("@") {
+                    title = AccountIdentity.displayEmail(id, masked: true)
                 } else {
-                    title = id
+                    title = AccountIdentity.maskDisplayName(id)
                 }
             } else {
                 title = !email.isEmpty ? email : (!label.isEmpty ? label : (!name.isEmpty ? name : id))
@@ -507,6 +509,7 @@ final class UsagePage: NSObject {
 
     // 中部可视化图表
     let trendTitleLabel = text(L10n.t("usage.trend_title.today"), size: 13.5, weight: .semibold)
+    let trendHoverDetailLabel = text("", size: 11, color: Design.secondary)
     let trendChart = UsageTrendChartView()
     let donutChart = ModelDonutChartView()
     let donutLegendStack = NSStackView()
@@ -785,7 +788,15 @@ final class UsagePage: NSObject {
         root.setCustomSpacing(10, after: customDateRow)
         root.addArrangedSubview(historicalEnvNoticeBox)
         totalTokensMetric.font = .monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
-        let trendHeader = horizontal([vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 6), flexibleSpace(), trendTitleLabel])
+        trendHoverDetailLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        trendHoverDetailLabel.alignment = .right
+        trendHoverDetailLabel.maximumNumberOfLines = 1
+        trendHoverDetailLabel.lineBreakMode = .byTruncatingTail
+        trendHoverDetailLabel.isHidden = true
+        let trendTitleStack = vertical([trendTitleLabel, trendHoverDetailLabel], spacing: 3)
+        trendTitleStack.alignment = .trailing
+        trendTitleStack.detachesHiddenViews = true
+        let trendHeader = horizontal([vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 6), flexibleSpace(), trendTitleStack])
 
         let trend = vertical([trendHeader, trendChart], spacing: 12)
         trend.detachesHiddenViews = true
@@ -807,8 +818,13 @@ final class UsagePage: NSObject {
         costHeading.heightAnchor.constraint(equalToConstant: 28).isActive = true
         let donutBody = horizontal([donutChart, donutLegendStack], spacing: 10)
         donutBody.alignment = .centerY
+        donutBody.distribution = .fill
+        donutBody.detachesHiddenViews = true
+        donutChart.setContentHuggingPriority(.required, for: .horizontal)
+        donutChart.setContentCompressionResistancePriority(.required, for: .horizontal)
         donutLegendStack.translatesAutoresizingMaskIntoConstraints = false
-        donutLegendStack.widthAnchor.constraint(equalTo: donutBody.widthAnchor, constant: -114).isActive = true
+        donutLegendStack.setContentHuggingPriority(NSLayoutConstraint.Priority(100), for: .horizontal)
+        donutLegendStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let donutBodyHost = NSView()
         donutBodyHost.translatesAutoresizingMaskIntoConstraints = false
         donutBodyHost.setContentHuggingPriority(NSLayoutConstraint.Priority(200), for: .vertical)
@@ -923,6 +939,9 @@ final class UsagePage: NSObject {
         super.init()
 
         trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[initialPeriodSeg])
+        trendChart.onHoverPoint = { [weak self] point in
+            self?.syncTrendHoverDetail(point)
+        }
         syncCustomDateRangeError()
         exportButton.target = self
         accountPopup.target = self
@@ -934,6 +953,7 @@ final class UsagePage: NSObject {
         effortModeSegment.target = self
         effortModeSegment.action = #selector(effortModeChanged(_:))
         weeklyReconciliationCard.setOuterFilterAccount(selectedAccountId)
+        syncWeeklyReconciliationActiveAccount()
         weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         weeklyReconciliationCard.onRequestLoad = { [weak self] includeHistory in
             self?.fetchWeeklyQuotaAttribution(includeHistory: includeHistory)
@@ -944,6 +964,7 @@ final class UsagePage: NSObject {
         UsageFilterSupport.syncAccountPopup(
             accountPopup,
             accounts: [],
+            cachedAccounts: app.cachedAccounts,
             selectedId: selectedAccountId,
             allTitle: L10n.t("usage.account.all"),
             maxWidth: 210,
@@ -1185,26 +1206,63 @@ final class UsagePage: NSObject {
         syncCustomDateRangeError()
     }
 
+    private func syncTrendHoverDetail(_ point: UsageTrendChartView.Point?) {
+        guard let point else {
+            trendHoverDetailLabel.stringValue = ""
+            trendHoverDetailLabel.isHidden = true
+            return
+        }
+        if point.isFuture {
+            trendHoverDetailLabel.stringValue = L10n.t(
+                "menu_panel.hover.future",
+                ["label": point.tooltipLabel],
+                fallback: "\(point.tooltipLabel) · 尚未到达"
+            )
+        } else {
+            let tokens = InterfaceText.formatCompactTokens(point.tokens, formatSmallWithLocale: true)
+            trendHoverDetailLabel.stringValue = L10n.t(
+                "menu_panel.hover.tokens",
+                ["label": point.tooltipLabel, "tokens": tokens],
+                fallback: "\(point.tooltipLabel) · \(tokens) Token"
+            )
+        }
+        trendHoverDetailLabel.isHidden = false
+    }
+
+    private func syncWeeklyReconciliationActiveAccount() {
+        let liveEmail = app.statusValue.liveAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeEmail = liveEmail.isEmpty
+            ? app.statusValue.activeAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            : liveEmail
+        weeklyReconciliationCard.setActiveAccount(id: app.activeAccountId, email: activeEmail)
+    }
+
     private func syncCustomDateRangeError() {
         let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
         guard periods[segIdx] == "custom" else {
             customDateErrorLabel.stringValue = ""
             customDateErrorLabel.isHidden = true
+            requestDetailsButton.isEnabled = true
             return
         }
         if isCustomDateRangeValid() {
             customDateErrorLabel.stringValue = ""
             customDateErrorLabel.isHidden = true
+            requestDetailsButton.isEnabled = true
         } else {
             customDateErrorLabel.stringValue = L10n.t("usage.custom.invalid_range")
             customDateErrorLabel.isHidden = false
+            requestDetailsButton.isEnabled = false
         }
     }
 
     private func resolvedExternalWeeklyHint() -> [String: Any]? {
         let accounts = app.cachedAccounts
         if selectedAccountId != "all" {
-            if let acc = accounts.first(where: { ($0["id"] as? String) == selectedAccountId }),
+            if let acc = accounts.first(where: {
+                ($0["id"] as? String) == selectedAccountId
+                    || (($0["email"] as? String)?.caseInsensitiveCompare(selectedAccountId) == .orderedSame)
+            }),
                let hint = acc["weeklyOtherClientHint"] as? [String: Any],
                hint["hasConfirmedOther"] as? Bool == true {
                 return hint
@@ -1228,6 +1286,7 @@ final class UsagePage: NSObject {
     private func fetchWeeklyQuotaAttribution(includeHistory: Bool) {
         weeklyFetchGeneration &+= 1
         let gen = weeklyFetchGeneration
+        syncWeeklyReconciliationActiveAccount()
         weeklyReconciliationCard.setLoading(true)
         var payload: [String: Any] = ["command": "weekly_quota_usage", "includeHistory": includeHistory]
         if selectedAccountId != "all" {
@@ -1355,6 +1414,8 @@ final class UsagePage: NSObject {
         selectedAccountId = normalized
         app.usageSelectedAccount = normalized
         weeklyReconciliationCard.setOuterFilterAccount(normalized)
+        weeklyReconciliationCard.invalidateLoadedData(resetHistory: false)
+        syncWeeklyReconciliationActiveAccount()
         weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         syncContextBarVisibility()
         lastFallbackRefetchKey = ""
@@ -1371,11 +1432,14 @@ final class UsagePage: NSObject {
         fetch(force: true)
         if weeklyReconciliationCard.isExpanded {
             fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
+        } else {
+            weeklyReconciliationCard.invalidateLoadedData(resetHistory: false)
         }
     }
 
     /// E02: 仅在数据/时间范围/任务状态变化或距上次刷新 ≥15s 时重新拉取；hover 与滚动不再每 3 秒被打断。
     func update(force: Bool = false) {
+        syncWeeklyReconciliationActiveAccount()
         weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         let appEnv = app.usageFilterScope.rawEnvironmentId
         if appEnv != selectedEnvironmentId {
@@ -1392,6 +1456,8 @@ final class UsagePage: NSObject {
             fetch(force: true, interruptInFlight: true)
             if weeklyReconciliationCard.isExpanded {
                 fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
+            } else {
+                weeklyReconciliationCard.invalidateLoadedData(resetHistory: false)
             }
             return
         }
@@ -1504,6 +1570,11 @@ final class UsagePage: NSObject {
                 let sameScope = self.latestReportIdentity?.environmentId == requestedEnv
                     && self.latestReportIdentity?.accountId == requestedAcc
                 let rawOldPeriod = (self.latestReport["period"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let safeError = AccountIdentity.maskEmailsInText(
+                    error.localizedDescription,
+                    knownEmails: [],
+                    masked: AccountIdentity.isPrivacyMaskEnabled
+                )
                 if sameScope, !self.latestReport.isEmpty, !rawOldPeriod.isEmpty {
                     let localizedOldPeriod: String
                     switch rawOldPeriod {
@@ -1514,10 +1585,10 @@ final class UsagePage: NSObject {
                     case "custom": localizedOldPeriod = L10n.t("usage.period.custom")
                     default: localizedOldPeriod = rawOldPeriod
                     }
-                    self.statusSummary.stringValue = L10n.t("usage.error.read_keep_cached", ["period": localizedOldPeriod, "error": error.localizedDescription])
+                    self.statusSummary.stringValue = L10n.t("usage.error.read_keep_cached", ["period": localizedOldPeriod, "error": safeError])
                 } else {
                     self.clearDisplayedUsageState(resetIdentity: true)
-                    self.statusSummary.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": error.localizedDescription], fallback: "读取失败：\(error.localizedDescription)")
+                    self.statusSummary.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": safeError], fallback: "读取失败：\(safeError)")
                 }
                 self.syncExportButtonState(for: period, environmentId: requestedEnv, accountId: requestedAcc)
                 self.statusSummary.textColor = accessibleWarningColor()
@@ -1557,12 +1628,14 @@ final class UsagePage: NSObject {
         let normalizedAcc = UsageFilterSupport.syncAccountPopup(
             accountPopup,
             accounts: accounts,
+            cachedAccounts: app.cachedAccounts,
             selectedId: selectedAccountId,
             allTitle: L10n.t("usage.account.all"),
             maxWidth: 210,
             fitsSelectedTitleOnly: true
         )
-        if selectedAccountId == "unattributed" || (!accounts.isEmpty && normalizedAcc != selectedAccountId) {
+        if selectedAccountId == "unattributed"
+            || (!(accounts.isEmpty && app.cachedAccounts.isEmpty) && normalizedAcc != selectedAccountId) {
             selectedAccountId = normalizedAcc
             app.usageSelectedAccount = normalizedAcc
         }
@@ -1636,7 +1709,7 @@ final class UsagePage: NSObject {
         cacheTrack.update(percent: .nan)
         modelRows = []; effortModelRows = []; hasThinkingEffortVariants = false
         effortModeSegment.isHidden = true
-        trendChart.points = []; donutChart.slices = []
+        trendChart.points = []; syncTrendHoverDetail(nil); donutChart.slices = []
         donutChart.isHidden = true
         donutLegendStack.arrangedSubviews.forEach { donutLegendStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         modelsCountLabel.stringValue = ""
@@ -1670,6 +1743,7 @@ final class UsagePage: NSObject {
         self.updateReadStatus(summary)
         let didFallbackFilter = self.updateFilterBar(from: value)
         self.weeklyReconciliationCard.setOuterFilterAccount(self.selectedAccountId)
+        self.syncWeeklyReconciliationActiveAccount()
         self.weeklyReconciliationCard.updateExternalHint(self.resolvedExternalWeeklyHint())
         if didFallbackFilter {
             let fallbackKey = "\(period)|\(expectedEnv)|\(expectedAcc)->\(self.selectedEnvironmentId)|\(self.selectedAccountId)"
@@ -1920,6 +1994,7 @@ final class UsagePage: NSObject {
             trendChart.points = pts
         }
         let maxPoint = trendChart.points.max(by: { $0.tokens < $1.tokens })
+        syncTrendHoverDetail(nil)
         let peakText = (maxPoint != nil && maxPoint!.tokens > 0) ? L10n.t("usage.chart.peak_suffix", ["label": maxPoint!.label, "tokens": formatCompactTokens(maxPoint!.tokens)]) : ""
         trendChart.setAccessibilityElement(true)
         trendChart.setAccessibilityLabel("\(trendTitleLabel.stringValue)\(peakText)")
@@ -2015,7 +2090,9 @@ final class UsagePage: NSObject {
 
         if slices.isEmpty {
             let zeroHint = activeRows.isEmpty ? L10n.t("usage.donut.empty_calls") : activeRows.contains(where: { $0["priced"] as? Bool == true }) ? L10n.t("usage.donut.zero_cost") : L10n.t("usage.donut.no_pricing")
-            donutLegendStack.addArrangedSubview(text(zeroHint, size: 12, color: .secondaryLabelColor))
+            let hintLbl = text(zeroHint, size: 12, color: .secondaryLabelColor, wrap: true)
+            donutLegendStack.addArrangedSubview(hintLbl)
+            fillWidth(hintLbl, in: donutLegendStack)
         }
         donutChart.isHidden = slices.isEmpty
         donutChart.slices = slices
@@ -2085,6 +2162,10 @@ final class UsagePage: NSObject {
     @objc func showLog() {
         guard let window = app.window, window.activeSheetWindow == nil else { return }
         let selectedPeriod = periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
+        if selectedPeriod == "custom" && !isCustomDateRangeValid() {
+            syncCustomDateRangeError()
+            return
+        }
         let controller = UsageLogController(
             app: app,
             period: selectedPeriod,

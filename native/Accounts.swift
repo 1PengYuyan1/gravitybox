@@ -625,6 +625,9 @@ final class AccountsPage: NSObject {
         let hostTagBadge = SshHostTagBadge(scale: .regular, showStatusDot: true)
         hostTagBadge.isHidden = true
         hostTagBadge.toolTip = nil
+        let localHostMaxWidth = hostTagBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
+        localHostMaxWidth.priority = NSLayoutConstraint.Priority(750)
+        localHostMaxWidth.isActive = true
 
         let titleSpacer = flexibleSpace()
         titleSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
@@ -881,7 +884,6 @@ final class AccountsPage: NSObject {
                 extraCount: max(0, matchingHosts.count - 1),
                 showStatusDot: true
             )
-            card.hostTagBadge.toolTip = nil
             card.hostTagBadge.setAccessibilityHelp(Self.hostPresenceTooltip(for: matchingHosts, isBackup: !isActive))
             card.hostTagBadge.isHidden = false
         } else {
@@ -1095,6 +1097,9 @@ final class AccountsPage: NSObject {
             scale: .regular,
             showStatusDot: true
         )
+        let remoteHostMaxWidth = hostTagBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
+        remoteHostMaxWidth.priority = NSLayoutConstraint.Priority(750)
+        remoteHostMaxWidth.isActive = true
 
         let collapsedSummaryLabel = text("", size: 11, weight: .medium, color: Design.inactivePill)
         collapsedSummaryLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -1231,7 +1236,6 @@ final class AccountsPage: NSObject {
             windowCount: host.windowCount,
             showStatusDot: true
         )
-        card.hostTagBadge.toolTip = nil
         card.hostTagBadge.setAccessibilityHelp(Self.hostSummaryLine(for: host))
 
         if !host.email.isEmpty {
@@ -1282,8 +1286,14 @@ final class AccountsPage: NSObject {
             card.coreQuotaStack.isHidden = true
             card.standaloneQuotaStack.isHidden = true
         } else if hasQuotaGroups {
-            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false)
-            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false)
+            let localPool = accounts.isEmpty ? app.cachedAccounts : accounts
+            let weeklyHintByPool = SshEnvironmentResolver.resolveWeeklyHintByPool(
+                host: host,
+                remoteSession: host.rawSession,
+                localAccounts: localPool
+            )
+            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
+            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
         } else {
             DashboardPage.syncCoreGroupBars([], into: card.coreQuotaStack, compact: false)
             DashboardPage.syncStandaloneGroupBars([], into: card.standaloneQuotaStack, compact: false)
@@ -1539,8 +1549,9 @@ final class AccountsPage: NSObject {
                 $0.removeFromSuperview()
             }
             if let message = accountReadError {
-                let failure = text(message, size: 12, color: accessibleDangerColor(), wrap: true)
-                failure.setAccessibilityLabel(message)
+                let safeMessage = AccountIdentity.maskEmailsInText(message, knownEmails: [], masked: app.privacyMaskAccounts)
+                let failure = text(safeMessage, size: 12, color: accessibleDangerColor(), wrap: true)
+                failure.setAccessibilityLabel(safeMessage)
                 let row = group([failure], inset: 14)
                 cardsStack.addArrangedSubview(row); fillWidth(row, in: cardsStack)
             } else {
@@ -1573,8 +1584,9 @@ final class AccountsPage: NSObject {
 
         var orderedBoxes: [NSView] = []
         if let message = accountReadError {
-            let failure = text(message, size: 12, color: accessibleDangerColor(), wrap: true)
-            failure.setAccessibilityLabel(message)
+            let safeMessage = AccountIdentity.maskEmailsInText(message, knownEmails: [], masked: app.privacyMaskAccounts)
+            let failure = text(safeMessage, size: 12, color: accessibleDangerColor(), wrap: true)
+            failure.setAccessibilityLabel(safeMessage)
             let row = group([failure], inset: 14)
             orderedBoxes.append(row)
         }
@@ -1705,8 +1717,14 @@ final class AccountsPage: NSObject {
             }.joined(separator: ",")
             return "\(id):\(g5h):\(gWk):\(c5h):\(cWk):\(aWk):\(label):\(tier):\(dis):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(err):\(lastUp):\(modelsKey):\(hintSig):\(QuotaPresentation.fingerprint(item))"
         }.joined(separator: "|")
+        let localPoolForHints = accounts.isEmpty ? app.cachedAccounts : accounts
         let remotePart = remoteHosts.map { host in
-            "\(host.environmentId):\(host.hostLabel):\(host.primaryRemoteKey):\(host.state.rawValue):\(host.windowCount):\(host.email):\(host.tier):\(host.matchedLocalAccountId ?? ""):\(host.probing ? 1 : 0):\(host.quotaLastUpdated):\(host.observedAt):\(host.lastError):\(QuotaPresentation.fingerprint(host.rawSession))"
+            let remoteHints = SshEnvironmentResolver.resolveWeeklyHintByPool(
+                host: host,
+                remoteSession: host.rawSession,
+                localAccounts: localPoolForHints
+            ).sorted { $0.key < $1.key }.map { "\($0.key)=\(UsageMetricsPresentation.formatQuotaPct($0.value))" }.joined(separator: ",")
+            return "\(host.environmentId):\(host.hostLabel):\(host.primaryRemoteKey):\(host.state.rawValue):\(host.windowCount):\(host.email):\(host.tier):\(host.matchedLocalAccountId ?? ""):\(host.probing ? 1 : 0):\(host.quotaLastUpdated):\(host.observedAt):\(host.lastError):\(remoteHints):\(QuotaPresentation.fingerprint(host.rawSession))"
         }.joined(separator: ";")
         return "\(localPart)||remotes:\(remotePart)"
     }
@@ -1716,7 +1734,12 @@ final class AccountsPage: NSObject {
             guard let self else { return }
             switch response {
             case .failure(let error):
-                self.accountReadError = L10n.t("accounts.read_failed", ["error": error.localizedDescription])
+                let safeErr = AccountIdentity.maskEmailsInText(
+                    error.localizedDescription,
+                    knownEmails: [],
+                    masked: AccountIdentity.isPrivacyMaskEnabled
+                )
+                self.accountReadError = L10n.t("accounts.read_failed", ["error": safeErr])
                 self.rebuildAccountCards()
             case .success(let value):
                 let recovered = self.accountReadError != nil; self.accountReadError = nil
@@ -2214,14 +2237,29 @@ final class AccountsPage: NSObject {
         saveBtn.isEnabled = false
         field.target = handler; field.action = #selector(RenameSheetHandler.savePressed)
 
+        let limitHint = text("", size: 11, color: accessibleWarningColor())
+        limitHint.isHidden = true
         handler.observer = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
             let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            saveBtn.isEnabled = name.count <= 80 && name != oldName
+            let tooLong = name.count > 80
+            limitHint.stringValue = tooLong ? "\(name.count) / 80" : ""
+            limitHint.isHidden = !tooLong
+            saveBtn.isEnabled = !tooLong && name != oldName
+        }
+        let privacyObs = NotificationCenter.default.addObserver(
+            forName: Assistant.privacyMaskDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak app = self.app] _ in
+            guard let app else { return }
+            subLabel.stringValue = AccountIdentity.displayEmail(email, masked: app.privacyMaskAccounts)
         }
 
+        let sep = divider()
         let actionsRow = horizontal([flexibleSpace(), cancelBtn, saveBtn], spacing: 8)
-        let stack = vertical([titleLabel, subLabel, field, divider(), actionsRow], spacing: 12)
-        for v in [subLabel, field, actionsRow] { fillWidth(v, in: stack) }
+        let stack = vertical([titleLabel, subLabel, field, limitHint, sep, actionsRow], spacing: 12)
+        stack.detachesHiddenViews = true
+        for v in [subLabel, field, limitHint, sep, actionsRow] { fillWidth(v, in: stack) }
         surface.addSubview(stack)
         pin(stack, to: surface, inset: 20)
 
@@ -2231,6 +2269,7 @@ final class AccountsPage: NSObject {
         #endif
         window.beginSheet(sheet) { [weak self] resp in
             if let obs = handler.observer { NotificationCenter.default.removeObserver(obs) }
+            NotificationCenter.default.removeObserver(privacyObs)
             withExtendedLifetime(handler) {}
             guard resp == .OK else { return }
             let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)

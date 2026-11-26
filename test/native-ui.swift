@@ -7867,6 +7867,429 @@ import Cocoa
             check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom & expanded weekly card) must contain zero Chinese characters: \(v130EnLeaks)")
         }
 
+        // 战区 2B 全量修复回归验证（周配额多池/缓存/PE-06/isActive/约束、隐私遮挡 PE-05、SSH 融合与徽标、策略弹窗、维护/关于/代理/图表）
+        do {
+            L10n.shared.setLanguage("zh-Hans", notify: false)
+            defer {
+                AccountIdentity.isPrivacyMaskEnabled = false
+                SystemProxyResolver.testSystemProxySettingsOverride = nil
+                L10n.shared.setLanguage("zh-Hans", notify: false)
+            }
+
+            // 1) WeeklyQuotaReconciliationCard: VC-P1-11, VC-P1-13(PE-06), VC-P1-14, VC-P1-16, VC-P1-17, VC-P2-09, VC-P2-10
+            let wCard = WeeklyQuotaReconciliationCard()
+            var requestedHistoryFlags: [Bool] = []
+            wCard.onRequestLoad = { includeHistory in
+                requestedHistoryFlags.append(includeHistory)
+            }
+            // VC-P1-17: accountSegment must NOT have equal-width fillWidth constraint to expandedContainer
+            let hasBadEqualWidth = wCard.expandedContainer.constraints.contains {
+                ($0.firstItem === wCard.accountSegment && $0.secondItem === wCard.expandedContainer && $0.firstAttribute == .width && $0.relation == .equal)
+                    || ($0.secondItem === wCard.accountSegment && $0.firstItem === wCard.expandedContainer && $0.firstAttribute == .width && $0.relation == .equal)
+            }
+            check(!hasBadEqualWidth, "VC-P1-17: accountSegment must not have width == expandedContainer constraint")
+
+            // VC-P2-10: NaN / Infinity safety on stacked bar
+            let stackedBar = WeeklyAttributionStackedBarView()
+            stackedBar.update(totalUsedPct: .nan, observedLocalPct: .infinity, confirmedOtherPct: -5, unobservedMixedPct: 120)
+
+            // VC-P1-11 + VC-P2-09 + VC-P2-10 + VC-P1-14: multi-pool focus summary, all-pool history, 0 timestamp -> "--", activeAccount fallback
+            let multiPoolPayload: [[String: Any]] = [[
+                "accountId": "acc-backup",
+                "email": "backup-only@example.invalid",
+                "name": "Backup",
+                "pools": [
+                    [
+                        "poolKey": "gemini",
+                        "displayName": "Gemini",
+                        "cycleStartSec": 0,
+                        "resetTimeSec": 0,
+                        "totalUsedPct": 80.0,
+                        "remainingPct": 20.0,
+                        "observedLocalUsedPct": 80.0,
+                        "confirmedOtherUsedPct": 0.0,
+                        "unobservedMixedUsedPct": 0.0,
+                        "localTokens": 8000,
+                        "localRequests": 8,
+                        "calibrationSamples": 2,
+                        "snapshotCount": 3,
+                        "confidence": "high",
+                        "recentCycles": []
+                    ],
+                    [
+                        "poolKey": "claude",
+                        "displayName": "Claude/GPT",
+                        "cycleStartSec": 1761504800,
+                        "resetTimeSec": 1762109600,
+                        "totalUsedPct": 30.0,
+                        "remainingPct": 70.0,
+                        "observedLocalUsedPct": 5.0,
+                        "confirmedOtherUsedPct": 25.0,
+                        "unobservedMixedUsedPct": 0.0,
+                        "localTokens": 2000,
+                        "localRequests": 2,
+                        "calibrationSamples": 2,
+                        "snapshotCount": 3,
+                        "confidence": "high",
+                        "recentCycles": [
+                            [
+                                "cycleStartSec": 0,
+                                "resetTimeSec": 0,
+                                "totalUsedPct": 20.0,
+                                "observedLocalUsedPct": 10.0,
+                                "confirmedOtherUsedPct": 10.0,
+                                "unobservedMixedUsedPct": 0.0,
+                                "localTokens": 1000,
+                                "localRequests": 1
+                            ],
+                            [
+                                "cycleStartSec": 1760900000000.0,
+                                "resetTimeSec": 1761504800000.0,
+                                "totalUsedPct": 45.0,
+                                "observedLocalUsedPct": 35.0,
+                                "confirmedOtherUsedPct": 10.0,
+                                "unobservedMixedUsedPct": 0.0,
+                                "localTokens": 5000,
+                                "localRequests": 5
+                            ]
+                        ]
+                    ]
+                ]
+            ]]
+            wCard.setOuterFilterAccount("all")
+            wCard.setActiveAccount(id: "acc-active", email: "active@example.invalid")
+            wCard.applyPayload(multiPoolPayload, includeHistory: true, errorMessage: nil)
+            // VC-P2-09: focus pool must be Claude/GPT (5% local + 25% other), NOT cross-pool 80% + 25%
+            check(
+                wCard.collapsedSummaryLabel.stringValue.contains("Claude/GPT")
+                    && wCard.collapsedSummaryLabel.stringValue.contains("5%")
+                    && wCard.collapsedSummaryLabel.stringValue.contains("25%")
+                    && !wCard.collapsedSummaryLabel.stringValue.contains("80%"),
+                "VC-P2-09: collapsed summary must report single focus pool without cross-pool mixing (got '\(wCard.collapsedSummaryLabel.stringValue)')"
+            )
+            wCard.setExpanded(true, triggerFetchIfNeeded: false)
+            // VC-P1-14: backup account at index 0 must NOT show active badge when activeAccountId is different
+            let activeBadgeTextsWhenBackup = visibleTextValues(wCard.expandedContainer).filter { $0 == L10n.t("weekly_attribution.card.active_badge") }
+            check(activeBadgeTextsWhenBackup.isEmpty, "VC-P1-14: accounts[0] backup must not show active badge when activeAccountId differs")
+            // Single-account filter matching activeAccountEmail must show active badge
+            wCard.setOuterFilterAccount("acc-backup")
+            wCard.setActiveAccount(id: "", email: "BACKUP-ONLY@example.invalid")
+            let activeBadgeTextsWhenMatched = visibleTextValues(wCard.expandedContainer).filter { $0 == L10n.t("weekly_attribution.card.active_badge") }
+            check(activeBadgeTextsWhenMatched.count == 1, "VC-P1-14: matching activeAccountEmail must show active badge even under single-account filter")
+            // VC-P1-11 + VC-P2-10: toggle history renders both Claude/GPT cycles and "--" for 0 timestamp
+            check(wCard.historyToggleButton.title.contains("2"), "VC-P1-11: history toggle count must aggregate all pools (got '\(wCard.historyToggleButton.title)')")
+            wCard.historyToggleButton.performClick(nil)
+            check(wCard.historyRowsStack.arrangedSubviews.count == 2, "VC-P1-11: expanding history must render all 2 non-first-pool rows")
+            let histTexts = allTextValues(wCard.historyRowsStack)
+            check(histTexts.contains { $0.contains("Claude/GPT") }, "VC-P1-11: multi-pool history rows must label pool name")
+            check(histTexts.contains { $0.contains("-- – --") } && !histTexts.contains { $0.contains("01-01") }, "VC-P2-10: 0 timestamp must format as '--' instead of 01-01 (got \(histTexts))")
+
+            // VC-P1-13 (PE-06) + VC-P1-16: history failure keeps current-week pools, masks email, and retries with includeHistory=true
+            AccountIdentity.isPrivacyMaskEnabled = true
+            wCard.applyPayload(multiPoolPayload, includeHistory: true, errorMessage: "history timeout for leak@example.invalid")
+            check(wCard.poolsStack.arrangedSubviews.count == 2, "VC-P1-13: history error must preserve current-week pool sections")
+            let errTextsWithPools = visibleTextValues(wCard.expandedContainer)
+            check(!errTextsWithPools.contains { $0.contains("leak@example.invalid") }, "VC-P1-16: weekly error must mask email when privacy mask is on")
+            requestedHistoryFlags.removeAll()
+            wCard.historyToggleButton.performClick(nil)
+            check(requestedHistoryFlags == [true], "VC-P1-13(PE-06): retrying inline history error must request includeHistory=true (got \(requestedHistoryFlags))")
+            // Initial empty-accounts failure must NOT escalate to includeHistory=true
+            wCard.invalidateLoadedData(resetHistory: true)
+            wCard.applyPayload([], includeHistory: false, errorMessage: "init failure")
+            requestedHistoryFlags.removeAll()
+            wCard.historyToggleButton.performClick(nil)
+            check(requestedHistoryFlags == [false], "VC-P1-13(PE-06): retrying initial empty failure must keep includeHistory=false (got \(requestedHistoryFlags))")
+            // Collapse and re-expand on error state must re-trigger load
+            wCard.setExpanded(false, triggerFetchIfNeeded: false)
+            requestedHistoryFlags.removeAll()
+            wCard.setExpanded(true, triggerFetchIfNeeded: true)
+            check(requestedHistoryFlags == [false], "VC-P1-13: re-expanding after error must trigger refetch")
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // 2) UsageFilterSupport privacy mask fallback ID (VC-P1-16)
+            let fallbackPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
+            _ = UsageFilterSupport.syncAccountPopup(
+                fallbackPopup,
+                accounts: [["id": "secret-id@example.invalid"]],
+                selectedId: "all",
+                allTitle: "全部账号",
+                masked: true
+            )
+            let maskedMenuTitles = (fallbackPopup.menu?.items ?? []).map(\.title)
+            check(!maskedMenuTitles.contains { $0.contains("secret-id@example.invalid") }, "VC-P1-16: syncAccountPopup must mask fallback email-shaped ID (got \(maskedMenuTitles))")
+
+            // 3) VC-P1-15 + VC-P1-19 + VC-P2-44 + VC-P3-04 (SshEnvironment)
+            let longFqdn = "gpu-train-node-01.ml-infra.us-west-2.internal.corp.example.com"
+            let longBadge = SshHostTagBadge(hostLabel: longFqdn, state: .online, scale: .regular, showStatusDot: true)
+            let shortBadge = SshHostTagBadge(hostLabel: "dev-box", state: .online, scale: .regular, showStatusDot: true)
+            check(longBadge.contentCompressionResistancePriority(for: .horizontal) == NSLayoutConstraint.Priority(720), "VC-P1-19: SshHostTagBadge horizontal compression resistance must be 720")
+            check(longBadge.toolTip == longFqdn && shortBadge.toolTip == nil, "VC-P1-19: SshHostTagBadge must expose full host toolTip only when exceeding visual width cap")
+
+            let nowEpoch = Date().timeIntervalSince1970
+            let fusedNode = CanonicalHostEnvironment(
+                environmentId: "host:fresh-ssh",
+                hostLabel: "fresh-ssh",
+                primaryRemoteKey: "rk-fused",
+                windowCount: 1,
+                state: .online,
+                email: "fused@example.invalid",
+                name: "Fused",
+                tier: "PRO",
+                matchedLocalAccountId: "acc-fused",
+                lastError: "",
+                quotaLastUpdated: nowEpoch,
+                observedAt: nowEpoch,
+                lastFocusedAt: nowEpoch,
+                rawSession: [
+                    "email": "fused@example.invalid",
+                    "quotaGroups": [[
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "windows": [["period": "weekly", "percentage": 88, "stale": false]]
+                    ]]
+                ],
+                probing: false,
+                quotaFreshness: .fresh
+            )
+            let staleLocalAcc: [String: Any] = [
+                "id": "acc-fused",
+                "email": "fused@example.invalid",
+                "quota_last_updated": nowEpoch - 3600,
+                "quota_refresh_error": "OAuth token expired",
+                "stale_groups": [["key": "gemini"]],
+                "weeklyOtherClientHint": [
+                    "hasConfirmedOther": true,
+                    "confirmedOtherPct": 22.0,
+                    "pools": [["poolKey": "gemini", "displayName": "Gemini", "confirmedOtherUsedPct": 22.0]]
+                ]
+            ]
+            let fusedAcc = SshEnvironmentResolver.fuseAccountQuota(account: staleLocalAcc, hosts: [fusedNode])
+            check(fusedAcc["quota_refresh_error"] == nil && fusedAcc["stale_groups"] == nil, "VC-P1-15: fuseAccountQuota must clear stale local quota_refresh_error and stale_groups")
+            check(SshEnvironmentResolver.resolveQuotaFreshness(forAccount: fusedAcc, staleThresholdSeconds: 900) == .fresh, "VC-P1-15: fused account freshness must resolve to .fresh")
+            let resolvedRemoteHints = SshEnvironmentResolver.resolveWeeklyHintByPool(host: fusedNode, remoteSession: fusedNode.rawSession, localAccounts: [staleLocalAcc])
+            check(resolvedRemoteHints["gemini"] == 22.0, "VC-P2-44: resolveWeeklyHintByPool must match local account weeklyOtherClientHint for remote host")
+
+            let wideMenu = SshEnvironmentVisuals.buildGroupedMenu(items: [
+                EnvironmentContextPill.Item(scope: .all, hostLabel: "全部", secondaryText: "100%"),
+                EnvironmentContextPill.Item(scope: .remote(environmentId: "ssh:\(longFqdn)"), hostLabel: longFqdn, state: .online, windowCount: 1, secondaryText: "48%")
+            ])
+            check(wideMenu.minimumWidth > 300 && wideMenu.minimumWidth <= 420, "VC-P3-04: EnvironmentContextPill menu must expand dynamic tabStop up to 380pt for long hostnames (got minWidth=\(wideMenu.minimumWidth))")
+
+            // 4) VC-P2-11: SystemProxyResolver URLComponents double-port prevention
+            SystemProxyResolver.testSystemProxySettingsOverride = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "http://127.0.0.1:8080",
+                "HTTPPort": 7890
+            ]
+            if case .active(let httpUrl, _, _, _) = SystemProxyResolver.resolve(mode: .system, manualUrl: "") {
+                check(httpUrl == "http://127.0.0.1:8080", "VC-P2-11: existing port in proxy URL must not append duplicate port (got \(httpUrl))")
+            } else {
+                check(false, "VC-P2-11: expected .active proxy resolution for existing-port URL")
+            }
+            SystemProxyResolver.testSystemProxySettingsOverride = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "http://127.0.0.1",
+                "HTTPPort": 7890
+            ]
+            if case .active(let httpUrl2, _, _, _) = SystemProxyResolver.resolve(mode: .system, manualUrl: "") {
+                check(httpUrl2 == "http://127.0.0.1:7890", "VC-P2-11: portless proxy URL must populate port via URLComponents (got \(httpUrl2))")
+            } else {
+                check(false, "VC-P2-11: expected .active proxy resolution for portless URL")
+            }
+            SystemProxyResolver.testSystemProxySettingsOverride = nil
+
+            // 5) VC-P2-15: QuotaPresentation.menuAccountSummary must use effectiveStale(at:)
+            let pastIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-7200))
+            let overdueRaw: [String: Any] = [
+                "quotaGroups": [[
+                    "key": "gemini",
+                    "displayName": "Gemini",
+                    "summaryLabel": "Gemini",
+                    "isStandalone": false,
+                    "windows": [[
+                        "period": "5h",
+                        "label": "5h",
+                        "known": true,
+                        "remaining": 0.15,
+                        "stale": false,
+                        "resetTime": pastIso
+                    ]]
+                ]]
+            ]
+            let overdueSummary = QuotaPresentation.menuAccountSummary(overdueRaw)
+            check(overdueSummary.contains(L10n.t("quota.stale", fallback: "已过期")), "VC-P2-15: menuAccountSummary must mark overdue reset window as stale via effectiveStale (got '\(overdueSummary)')")
+
+            // 6) VC-P2-25 + VC-P2-40 + VC-P1-12: UsagePage invalid custom range disables showLog & UsageLogController custom 5th segment
+            let u2bDir = state.appendingPathComponent("v130-2b-regression")
+            try? FileManager.default.removeItem(at: u2bDir)
+            try FileManager.default.createDirectory(at: u2bDir, withIntermediateDirectories: true)
+            let u2bHost = Assistant(state: u2bDir)
+            u2bHost.configuration = try ConfigurationStore(state: u2bDir)
+            u2bHost.bridge = BackendBridge(resources: state, state: u2bDir)
+            u2bHost.reachable = true
+            u2bHost.cachedAccounts = [
+                [
+                    "id": "acc-a",
+                    "name": "Alpha",
+                    "email": "alpha@example.invalid",
+                    "weeklyOtherClientHint": ["hasConfirmedOther": true, "confirmedOtherPct": 11.0]
+                ],
+                [
+                    "id": "acc-b",
+                    "name": "Beta",
+                    "email": "beta@example.invalid",
+                    "weeklyOtherClientHint": ["hasConfirmedOther": true, "confirmedOtherPct": 33.0]
+                ]
+            ]
+            var u2bWeeklyReqs: [[String: Any]] = []
+            u2bHost.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "weekly_quota_usage" {
+                    u2bWeeklyReqs.append(payload)
+                    let reqAcc = (payload["accountId"] as? String) ?? "acc-a"
+                    return [
+                        "ok": true,
+                        "accounts": [[
+                            "accountId": reqAcc,
+                            "email": reqAcc == "acc-b" ? "beta@example.invalid" : "alpha@example.invalid",
+                            "pools": [[
+                                "poolKey": "gemini",
+                                "displayName": "Gemini",
+                                "cycleStartSec": 1761504800,
+                                "resetTimeSec": 1762109600,
+                                "totalUsedPct": 20.0,
+                                "remainingPct": 80.0,
+                                "observedLocalUsedPct": 20.0,
+                                "confirmedOtherUsedPct": 0.0,
+                                "unobservedMixedUsedPct": 0.0
+                            ]]
+                        ]]
+                    ]
+                }
+                if cmd == "usage_events" {
+                    return ["ok": true, "period": payload["period"] as? String ?? "custom", "selectedEnvironmentId": "all", "selectedAccountId": "all", "snapshot_id": "s2b", "generated_at": 1761544400, "total": 0, "rows": []]
+                }
+                return [
+                    "ok": true,
+                    "period": payload["period"] as? String ?? "today",
+                    "snapshotId": "u2b-snap",
+                    "selectedEnvironmentId": "all",
+                    "selectedAccountId": payload["accountId"] as? String ?? "all",
+                    "availableAccounts": [
+                        ["id": "acc-a", "email": "alpha@example.invalid"],
+                        ["id": "acc-b", "email": "beta@example.invalid"]
+                    ],
+                    "summary": ["availability": "complete", "totalTokens": 0, "requestCount": 0, "estimatedUsd": 0.0],
+                    "byModel": []
+                ]
+            }
+            let u2bWin = makeHeadlessHostWindow(width: 960, height: 680)
+            u2bHost.window = u2bWin
+            let u2bUsage = UsagePage(app: u2bHost)
+            u2bHost.usagePage = u2bUsage
+            u2bWin.contentView = u2bUsage.view
+            waitUntil(step: 0.01, description: "u2bUsage init") { !u2bUsage.loading }
+            defer {
+                u2bWin.contentView = nil
+                u2bHost.usagePage = nil
+                u2bHost.window = nil
+                u2bWin.orderOut(nil)
+            }
+            // VC-P1-12: expand weekly on default -> collapse -> switch account to acc-b -> collapsed invalidates -> re-expand refetches acc-b
+            u2bUsage.weeklyReconciliationCard.headerButton.performClick(nil)
+            waitUntil(step: 0.01, description: "u2b weekly load 1") { u2bWeeklyReqs.count == 1 && !u2bUsage.weeklyReconciliationCard.isLoading }
+            u2bUsage.weeklyReconciliationCard.headerButton.performClick(nil)
+            check(!u2bUsage.weeklyReconciliationCard.isExpanded, "VC-P1-12: weekly card should collapse")
+            if let accBItem = u2bUsage.accountPopup.itemArray.first(where: { ($0.representedObject as? String) == "acc-b" }) {
+                u2bUsage.accountPopup.select(accBItem)
+                u2bUsage.accountChanged(u2bUsage.accountPopup)
+            }
+            check(u2bUsage.weeklyReconciliationCard.accounts.isEmpty, "VC-P1-12: switching outer account while collapsed must invalidate cached weekly accounts")
+            check(u2bUsage.weeklyReconciliationCard.collapsedSummaryLabel.stringValue.contains("33%"), "VC-P1-12: collapsed summary must reflect new account externalHint (got '\(u2bUsage.weeklyReconciliationCard.collapsedSummaryLabel.stringValue)')")
+            u2bUsage.weeklyReconciliationCard.headerButton.performClick(nil)
+            waitUntil(step: 0.01, description: "u2b weekly refetch acc-b") { u2bWeeklyReqs.count == 2 && !u2bUsage.weeklyReconciliationCard.isLoading }
+            check(u2bWeeklyReqs.last?["accountId"] as? String == "acc-b", "VC-P1-12: re-expanding must fetch newly selected accountId=acc-b")
+
+            // VC-P2-40: inverted custom range disables requestDetailsButton and guards showLog
+            u2bUsage.periodSegment.selectedSegment = 4
+            u2bUsage.periodChanged(u2bUsage.periodSegment)
+            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
+            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            check(!u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: invalid custom range must disable requestDetailsButton")
+            u2bUsage.showLog()
+            check(u2bUsage.logController == nil, "VC-P2-40: showLog must guard against inverted custom range")
+
+            // VC-P2-25: valid custom range opens UsageLogController with 5th 'custom' segment selected, clicking 0 reverts to 4 segments
+            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            check(u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: valid custom range must re-enable requestDetailsButton")
+            u2bUsage.showLog()
+            pump()
+            if let logCtrl = u2bUsage.logController {
+                check(logCtrl.period.segmentCount == 5 && logCtrl.period.selectedSegment == 4, "VC-P2-25: UsageLogController under custom must show and select 5th custom segment (count=\(logCtrl.period.segmentCount), sel=\(logCtrl.period.selectedSegment))")
+                logCtrl.period.selectedSegment = 0
+                logCtrl.periodChanged()
+                check(!logCtrl.usingCustomRange && logCtrl.period.segmentCount == 4 && logCtrl.period.selectedSegment == 0 && logCtrl.customRangeBadge.isHidden, "VC-P2-25: selecting Today must revert UsageLogController to 4 segments and hide custom badge")
+                logCtrl.closeSheet()
+                waitForSheetDetach(on: u2bWin, description: "u2b log detach")
+            } else {
+                check(false, "VC-P2-25: valid custom range showLog must present UsageLogController")
+            }
+
+            // 7) VC-P1-18: AccountPolicySheet removes design-control-width constraints before setting unified <=216pt width
+            let policy2b = AccountPolicySheet(app: u2bHost, config: ["strategy": "priority", "monitored_model": "all", "reserve_percentage": 10, "candidate_min_percentage": 30], saved: {})
+            let leftoverWidthConstraints = [policy2b.strategyPopup, policy2b.modelPopup].flatMap { popup in
+                popup.constraints.filter { $0.identifier == "design-control-width" || $0.identifier == "design-control-max-width" }
+            }
+            check(leftoverWidthConstraints.isEmpty, "VC-P1-18: AccountPolicySheet must remove design-control-width constraints to avoid AutoLayout conflict")
+
+            // 8) VC-P1-16: AddAccountSheet fail masks email
+            AccountIdentity.isPrivacyMaskEnabled = true
+            let add2b = AddAccountSheet(app: u2bHost, accountCount: 1, saved: {})
+            add2b.fail("import failed for leak2@example.invalid")
+            check(!add2b.status.stringValue.contains("leak2@example.invalid"), "VC-P1-16: AddAccountSheet.fail must mask emails when privacy mask is enabled")
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // 9) VC-P2-14 + VC-P2-26 + VC-P3-06: MaintenanceSheetController + MaintenancePopover + AboutPage
+            let mSheet = MaintenanceSheetController(app: u2bHost)
+            mSheet.cachePage.feedbackLabel.stringValue = "stale feedback"
+            mSheet.cachePage.feedbackLabel.isHidden = false
+            mSheet.cachePage.clearTransientFeedback()
+            check(mSheet.cachePage.feedbackLabel.isHidden && mSheet.cachePage.feedbackLabel.stringValue.isEmpty, "VC-P2-14: clearTransientFeedback must hide and clear residual feedbackLabel")
+            mSheet.cachePage.snapshots = [[
+                "id": "snap-9",
+                "totalBytes": 9000,
+                "fileCount": 9,
+                "timestamp": Int(nowEpoch),
+                "items": (1...9).map { "custom-item-\($0)" }
+            ]]
+            let snapPopoverView = mSheet.cachePage.makeDetailPopoverContentView(for: .snapshot)
+            let snapPopoverTexts = allTextValues(snapPopoverView)
+            check(snapPopoverTexts.contains { $0.contains("3") }, "VC-P3-06: snapshot popover with 9 items must include +3 more summary row (got \(snapPopoverTexts))")
+
+            let about2b = AboutPage(app: u2bHost)
+            AccountIdentity.isPrivacyMaskEnabled = true
+            u2bHost.updateManager.simulateFailed("proxy timeout for leak3@example.invalid")
+            about2b.refreshUpdateState()
+            check(about2b.updateStatusLabel.toolTip != nil && !(about2b.updateStatusLabel.toolTip?.contains("leak3@example.invalid") ?? true), "VC-P2-26: AboutPage failed status must attach masked toolTip")
+            u2bHost.updateManager.simulateRelease(nil)
+            about2b.refreshUpdateState()
+            check(about2b.updateStatusLabel.toolTip == nil, "VC-P2-26: AboutPage short non-error status must keep toolTip nil")
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // 10) VC-P3-07: PreferencesController resets abandoned manual proxy draft
+            let pref2b = PreferencesController(app: u2bHost)
+            if let manualItem = pref2b.proxyModePopup.itemArray.first(where: { ($0.representedObject as? String) == AntigravityProxyMode.manual.rawValue }) {
+                pref2b.proxyModePopup.select(manualItem)
+                pref2b.proxyModeChanged()
+            }
+            check(!pref2b.proxyManualContainer.isHidden, "VC-P3-07: selecting Manual opens draft input")
+            pref2b.resetAbandonedManualProxyDraft()
+            check(pref2b.proxyManualContainer.isHidden, "VC-P3-07: abandoned empty manual draft must reset to effective mode")
+        }
+
         let result:[String:Any] = ["stableOnlySelectionPassed":true,"nativeLayouts":captures.count,"captures":captures,"enCaptures":enCaptures,"enExtraCaptures":enExtraCaptures,"menuCaptures":6,"safeSwitchSharedFlowPassed":true,"emailWidthPassed":true,"partialPricingPassed":true,"headlessNoVisibleWindowLeaksPassed":true,"nativeAssertions":assertionCount,"scope":"isolated synthetic AppKit fixture; not installed-app acceptance"]
         window.orderOut(nil)
         assertNoVisibleWindowsOnScreen("after-main-window-orderOut")

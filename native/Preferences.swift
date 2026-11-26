@@ -414,7 +414,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 lastProxyInspectTriggeredAt = .distantPast
                 lastInspectedProxyState = nil
                 proxySubtitleLabel.stringValue = err
-                proxySubtitleLabel.textColor = .systemRed
+                proxySubtitleLabel.textColor = accessibleDangerColor()
                 proxyRelaunchBtn.isHidden = true
                 return
             }
@@ -558,7 +558,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             proxySubtitleLabel.stringValue = message.isEmpty
                 ? L10n.t("settings.proxy.status.invalid_manual", fallback: "代理地址格式无效，请输入 http://host:port 或 https://host:port")
                 : message
-            proxySubtitleLabel.textColor = .systemRed
+            proxySubtitleLabel.textColor = accessibleDangerColor()
             proxyRelaunchBtn.isHidden = true
         }
     }
@@ -617,7 +617,21 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         }
     }
 
+    func resetAbandonedManualProxyDraft() {
+        guard editingManualProxyMode, app.effectiveProxyMode() != .manual else { return }
+        let saved = app.configuration.value.antigravityProxyManualUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = proxyManualField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if draft.isEmpty || draft == saved {
+            editingManualProxyMode = false
+            proxyManualValidationError = nil
+            refreshProxyRowState(force: true)
+        }
+    }
+
     func update() {
+        if view?.superview == nil || app.currentPage != 3 {
+            resetAbandonedManualProxyDraft()
+        }
         rebuildLanguagePopup()
         languageSubtitleField?.stringValue = languageSubtitleText()
         languagePopup.setAccessibilityLabel(L10n.t("settings.language.title", fallback: "显示语言"))
@@ -693,16 +707,17 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
     @objc func checkPricingSync() {
         guard pricingSyncCheckBtn?.isBusy != true else { return }
         pricingSyncCheckBtn?.setBusy(true, available: true)
-        app.bridge.send(["command": "pricing_sync_check"]) { [weak self] result in
+        let appRef = app
+        app.bridge.send(["command": "pricing_sync_check"]) { [weak self, weak appRef] result in
+            if case .success(let payload) = result, payload["synced"] as? Bool == true {
+                appRef?.invalidateUsageReportCache()
+                appRef?.overview?.fetch()
+                appRef?.usagePage?.fetch(force: true)
+            }
             guard let self else { return }
             self.pricingSyncCheckBtn?.setBusy(false, available: self.app.reachable)
             switch result {
             case .success(let payload):
-                if payload["synced"] as? Bool == true {
-                    self.app.invalidateUsageReportCache()
-                    self.app.overview?.fetch()
-                    self.app.usagePage?.fetch(force: true)
-                }
                 if let window = self.app.window, window.activeSheetWindow == nil || window.activeSheetWindow === self.pricingSheet?.sheet {
                     if self.pricingSheet == nil {
                         self.pricingSheet = PricingSyncSheetController(app: self.app)

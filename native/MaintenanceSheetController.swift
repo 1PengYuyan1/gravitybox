@@ -68,6 +68,10 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
         let clampedHeight = min(Self.sheetHeight, max(448, parent.frame.height - 36))
         sheet.setContentSize(NSSize(width: Self.sheetWidth, height: clampedHeight))
         self.onDismiss = onDismiss
+        if !cachePage.busy {
+            cachePage.clearTransientFeedback()
+        }
+        cachePage.sheetDoneButton.isEnabled = !cachePage.busy
         cachePage.update(force: true)
         app.presentRetainedSheet(controller: self, sheet: sheet, in: parent) { [weak self] _ in
             self?.cachePage.dismissDetailPopover()
@@ -76,6 +80,12 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func closeSheet() {
+        guard !cachePage.busy else {
+            #if !NATIVE_UI_TEST
+            NSSound.beep()
+            #endif
+            return
+        }
         cachePage.dismissDetailPopover()
         sheet.sheetParent?.endSheet(sheet)
     }

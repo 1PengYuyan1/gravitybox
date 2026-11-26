@@ -347,6 +347,9 @@ final class DashboardPage: NSObject {
         heroLocalScopeBadge.toolTip = nil
         heroRemoteHostBadge.isHidden = true
         heroRemoteHostBadge.toolTip = nil
+        let heroRemoteMaxWidth = heroRemoteHostBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
+        heroRemoteMaxWidth.priority = NSLayoutConstraint.Priority(750)
+        heroRemoteMaxWidth.isActive = true
         let titleRow = horizontal([activeAccountLabel, tierBadge, heroLocalScopeBadge, heroRemoteHostBadge, privacyEyeButton, titleSpacer], spacing: 6)
         titleRow.alignment = .centerY
         titleRow.detachesHiddenViews = true
@@ -535,7 +538,14 @@ final class DashboardPage: NSObject {
             }
         }
         bento.onHeightChanged = { [weak self] height in
-            self?.syncBentoModelLimit(forBentoHeight: height)
+            guard let self, height > 1 else { return }
+            let nextLimit: Int = (self.activeModelDisplayLimit == 2)
+                ? (height >= Self.tallBentoExpandThreshold ? 3 : 2)
+                : (height < Self.tallBentoCollapseThreshold ? 2 : 3)
+            guard nextLimit != self.activeModelDisplayLimit else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.syncBentoModelLimit(forBentoHeight: height)
+            }
         }
         refreshQuotaButton.target = self
         privacyEyeButton.target = self
@@ -1367,8 +1377,11 @@ final class DashboardPage: NSObject {
             self.activeEmailLabel.stringValue = AccountIdentity.displayEmail(email, masked: masked)
             enableTextCopy(self.activeEmailLabel, value: email, title: L10n.t("common.copy_full_email"))
         } else {
-            privacyEyeButton.isHidden = true
-            self.activeAccountLabel.stringValue = !name.isEmpty ? name : host
+            applyPrivacyEyeButtonState(privacyEyeButton, masked: masked, symbolSize: 13)
+            privacyEyeButton.isHidden = name.isEmpty
+            self.activeAccountLabel.stringValue = !name.isEmpty
+                ? (masked ? AccountIdentity.maskDisplayName(name) : name)
+                : host
             self.activeEmailLabel.stringValue = L10n.t("ssh.context.remote_switch_hint", fallback: "远程主机账号由远端独立管理，此处仅供只读查看与刷新。")
             self.activeEmailLabel.menu = nil
         }
@@ -1387,11 +1400,16 @@ final class DashboardPage: NSObject {
 
         let quotaContract = QuotaPresentation.contract(remote)
         let hasQuotaGroups = !(quotaContract.coreGroups.isEmpty && quotaContract.standaloneGroups.isEmpty)
+        let weeklyHintByPool = SshEnvironmentResolver.resolveWeeklyHintByPool(
+            host: canonicalHost,
+            remoteSession: remote,
+            localAccounts: app.cachedAccounts
+        )
         if hasQuotaGroups {
-            Self.syncCoreGroupBars(quotaContract.coreGroups, into: coreQuotaStack, compact: true)
+            Self.syncCoreGroupBars(quotaContract.coreGroups, into: coreQuotaStack, compact: true, weeklyHintByPool: weeklyHintByPool)
             let standaloneGroups = quotaContract.standaloneGroups
             standaloneDivider.isHidden = standaloneGroups.isEmpty
-            Self.syncStandaloneGroupBars(standaloneGroups, into: standaloneQuotaStack, compact: true)
+            Self.syncStandaloneGroupBars(standaloneGroups, into: standaloneQuotaStack, compact: true, weeklyHintByPool: weeklyHintByPool)
         } else {
             Self.syncCoreGroupBars(QuotaPresentation.contract([:]).coreGroups, into: coreQuotaStack, compact: true)
             standaloneDivider.isHidden = true
@@ -2032,7 +2050,8 @@ final class DashboardPage: NSObject {
         var quotaTime = ""
         var quotaUpdateDisplay = ""
         let nestedQuotaTs = ((accountsDict?["quota"] as? [String: Any])?["last_updated"] as? Double) ?? (((accountsDict?["quota"] as? [String: Any])?["last_updated"] as? Int).map(Double.init))
-        if !accountsFailed, let acc = accountsDict, let quotaTs = (acc["quotaLastUpdated"] as? Double ?? (acc["quotaLastUpdated"] as? Int).map(Double.init) ?? nestedQuotaTs), quotaTs > 0 {
+        if !accountsFailed, let acc = accountsDict, let rawQuotaTs = (acc["quotaLastUpdated"] as? Double ?? (acc["quotaLastUpdated"] as? Int).map(Double.init) ?? nestedQuotaTs), rawQuotaTs > 0 {
+            let quotaTs = rawQuotaTs > 10_000_000_000 ? rawQuotaTs / 1000.0 : rawQuotaTs
             let qDate = Date(timeIntervalSince1970: quotaTs)
             quotaTime = L10n.t("overview.status.quota_sampled", ["time": formatter.string(from: qDate)])
             quotaUpdateDisplay = L10n.t("accounts.updated_at", ["time": Self.quotaObservedFormatter.string(from: qDate)])

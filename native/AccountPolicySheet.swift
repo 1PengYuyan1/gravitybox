@@ -233,7 +233,13 @@ final class AccountPolicySheet: NSObject {
         window.backgroundColor = .clear
         window.contentView = surface
         Design.applyControls(surface)
-        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup), Design.fittedPopUpWidth(modelPopup)))
+        for popup in [strategyPopup, modelPopup] {
+            popup.constraints.filter { $0.identifier == "design-control-width" || $0.identifier == "design-control-max-width" }.forEach {
+                $0.isActive = false
+                popup.removeConstraint($0)
+            }
+        }
+        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup, maxWidth: 216), Design.fittedPopUpWidth(modelPopup, maxWidth: 216)))
         popupWidthConstraints = [
             strategyPopup.widthAnchor.constraint(equalToConstant: unifiedPopupWidth),
             modelPopup.widthAnchor.constraint(equalToConstant: unifiedPopupWidth)
@@ -298,7 +304,7 @@ final class AccountPolicySheet: NSObject {
         saveButton.title = L10n.t("common.save", fallback: "保存")
         strategyPopup.invalidateIntrinsicContentSize()
         modelPopup.invalidateIntrinsicContentSize()
-        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup), Design.fittedPopUpWidth(modelPopup)))
+        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup, maxWidth: 216), Design.fittedPopUpWidth(modelPopup, maxWidth: 216)))
         for constraint in popupWidthConstraints {
             constraint.constant = unifiedPopupWidth
         }
@@ -327,7 +333,8 @@ final class AccountPolicySheet: NSObject {
         Self.syncWrappingLabelWidths(in: surface)
         surface.layoutSubtreeIfNeeded()
         let targetHeight = max(260, ceil(content.fittingSize.height))
-        if abs(window.frame.width - Self.sheetWidth) > 0.5 || abs(window.frame.height - targetHeight) > 0.5 {
+        let currentContent = window.contentLayoutRect.size
+        if abs(currentContent.width - Self.sheetWidth) > 0.5 || abs(currentContent.height - targetHeight) > 0.5 {
             window.setContentSize(NSSize(width: Self.sheetWidth, height: targetHeight))
         }
         surface.layoutSubtreeIfNeeded()
@@ -359,6 +366,15 @@ final class AccountPolicySheet: NSObject {
         window.sheetParent?.endSheet(window)
     }
 
+    private func setFormControlsEnabled(_ enabled: Bool) {
+        saveButton.isEnabled = enabled
+        cancelButton.isEnabled = enabled
+        strategyPopup.isEnabled = enabled
+        modelPopup.isEnabled = enabled
+        reserve.isEnabled = enabled
+        candidate.isEnabled = enabled
+    }
+
     @objc func save() {
         guard !saving else { return }
         guard let low = Int(reserve.stringValue.trimmingCharacters(in: .whitespaces)), (1...98).contains(low) else {
@@ -386,8 +402,7 @@ final class AccountPolicySheet: NSObject {
         let selectedModel = modelPopup.selectedItem?.representedObject as? String ?? "all"
         let model = (!userChangedMonitoredScope && !initialRawMonitoredModel.isEmpty) ? initialRawMonitoredModel : selectedModel
         saving = true
-        saveButton.isEnabled = false
-        cancelButton.isEnabled = false
+        setFormControlsEnabled(false)
         let onSaved = self.saved
         app.bridge.send([
             "command": "auto_switch_set",
@@ -403,15 +418,17 @@ final class AccountPolicySheet: NSObject {
                 onSaved()
                 guard let self else { return }
                 self.saving = false
-                self.saveButton.isEnabled = true
-                self.cancelButton.isEnabled = true
+                self.setFormControlsEnabled(true)
                 self.cancel()
             case .failure(let error):
                 guard let self else { return }
                 self.saving = false
-                self.saveButton.isEnabled = true
-                self.cancelButton.isEnabled = true
-                self.errorLabel.stringValue = error.localizedDescription
+                self.setFormControlsEnabled(true)
+                self.errorLabel.stringValue = AccountIdentity.maskEmailsInText(
+                    error.localizedDescription,
+                    knownEmails: [],
+                    masked: AccountIdentity.isPrivacyMaskEnabled
+                )
                 self.errorLabel.isHidden = false
                 self.resizeSheetToFit()
             }

@@ -377,7 +377,8 @@ extension CachePage {
                         trailingSecondary: nil
                     ))
                 } else {
-                    for titleStr in itemTitles.prefix(6) {
+                    let visibleLimit = 6
+                    for titleStr in itemTitles.prefix(visibleLimit) {
                         bodyRows.append(makePopoverEntryRow(
                             icon: "checkmark.circle",
                             tint: Design.blue,
@@ -385,6 +386,12 @@ extension CachePage {
                             subtitle: "",
                             trailingPrimary: nil,
                             trailingSecondary: nil
+                        ))
+                    }
+                    if itemTitles.count > visibleLimit {
+                        let more = itemTitles.count - visibleLimit
+                        bodyRows.append(makePopoverEmptyRow(
+                            L10n.t("maintenance.popover.more_items", ["count": more], fallback: "另有 \(more) 项已包含在本次快照中")
                         ))
                     }
                 }

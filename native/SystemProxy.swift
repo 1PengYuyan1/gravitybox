@@ -600,8 +600,11 @@ enum SystemProxyResolver {
         if hostTrimmed.contains("://") {
             var cleaned = hostTrimmed
             while cleaned.hasSuffix("/") { cleaned.removeLast() }
-            if let port = parsePort(rawPort), !cleaned.contains(":\(port)") {
-                return "\(cleaned):\(port)"
+            if var comps = URLComponents(string: cleaned), comps.host?.isEmpty == false {
+                if comps.port == nil, let port = parsePort(rawPort) {
+                    comps.port = port
+                }
+                return comps.string ?? cleaned
             }
             return cleaned
         }

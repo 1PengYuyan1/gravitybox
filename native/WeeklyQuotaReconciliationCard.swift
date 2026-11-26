@@ -17,11 +17,15 @@ final class WeeklyAttributionStackedBarView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private static func clampPct(_ v: Double) -> Double {
+        v.isFinite ? max(0, min(100, v)) : 0
+    }
+
     func update(totalUsedPct: Double, observedLocalPct: Double, confirmedOtherPct: Double, unobservedMixedPct: Double) {
-        self.totalUsedPct = max(0, min(100, totalUsedPct))
-        self.observedLocalPct = max(0, observedLocalPct)
-        self.confirmedOtherPct = max(0, confirmedOtherPct)
-        self.unobservedMixedPct = max(0, unobservedMixedPct)
+        self.totalUsedPct = Self.clampPct(totalUsedPct)
+        self.observedLocalPct = Self.clampPct(observedLocalPct)
+        self.confirmedOtherPct = Self.clampPct(confirmedOtherPct)
+        self.unobservedMixedPct = Self.clampPct(unobservedMixedPct)
         setAccessibilityValue(NSNumber(value: Int(self.totalUsedPct.rounded())))
         setAccessibilityLabel(
             L10n.t("weekly_attribution.pool.official_used", fallback: "Total Used")
@@ -97,6 +101,8 @@ final class WeeklyQuotaReconciliationCard: NSView {
     private(set) var accounts: [[String: Any]] = []
     private var selectedAccountIndex = 0
     private var selectedOuterAccountId = "all"
+    private var activeAccountId = ""
+    private var activeAccountEmail = ""
     private var lastErrorMessage: String? = nil
     private var externalHint: [String: Any]? = nil
 
@@ -110,6 +116,12 @@ final class WeeklyQuotaReconciliationCard: NSView {
         f.dateFormat = "MM-dd"
         return f
     }()
+
+    private static func formatCycleDate(_ sec: Double) -> String {
+        guard sec.isFinite, sec > 0 else { return "--" }
+        let normalized = sec > 10_000_000_000 ? sec / 1000.0 : sec
+        return shortDateFormatter.string(from: Date(timeIntervalSince1970: normalized))
+    }
 
     override init(frame frameRect: NSRect = .zero) {
         headerRow = NSStackView()
@@ -234,9 +246,10 @@ final class WeeklyQuotaReconciliationCard: NSView {
         expandedContainer.addArrangedSubview(historyToggleButton)
         expandedContainer.addArrangedSubview(historyRowsStack)
         expandedContainer.addArrangedSubview(footerNoteLabel)
-        for v in expandedContainer.arrangedSubviews where !(v is NSButton) {
+        for v in expandedContainer.arrangedSubviews where !(v is NSButton) && v !== accountSegment {
             fillWidth(v, in: expandedContainer)
         }
+        accountSegment.widthAnchor.constraint(lessThanOrEqualTo: expandedContainer.widthAnchor).isActive = true
 
         let root = vertical([headerHost, expandedContainer], spacing: 10)
         root.detachesHiddenViews = true
@@ -275,6 +288,17 @@ final class WeeklyQuotaReconciliationCard: NSView {
 
     func setOuterFilterAccount(_ accountId: String) {
         selectedOuterAccountId = accountId
+    }
+
+    func setActiveAccount(id: String, email: String) {
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedId != activeAccountId || trimmedEmail != activeAccountEmail else { return }
+        activeAccountId = trimmedId
+        activeAccountEmail = trimmedEmail
+        if isExpanded {
+            renderExpandedBody()
+        }
     }
 
     func updateExternalHint(_ hint: [String: Any]?) {
@@ -332,7 +356,7 @@ final class WeeklyQuotaReconciliationCard: NSView {
         renderCollapsedHeader()
         if expanded {
             renderExpandedBody()
-            if triggerFetchIfNeeded && accounts.isEmpty && !isLoading {
+            if triggerFetchIfNeeded && (accounts.isEmpty || lastErrorMessage != nil) && !isLoading {
                 onRequestLoad?(historyLoaded)
             }
         }
@@ -351,6 +375,15 @@ final class WeeklyQuotaReconciliationCard: NSView {
     }
 
     @objc private func handleHistoryToggle() {
+        guard !isLoading else { return }
+        if lastErrorMessage != nil {
+            let includeHistory = accounts.isEmpty ? historyLoaded : true
+            if includeHistory {
+                historyExpanded = true
+            }
+            onRequestLoad?(includeHistory)
+            return
+        }
         if !historyLoaded {
             historyExpanded = true
             onRequestLoad?(true)
@@ -381,23 +414,30 @@ final class WeeklyQuotaReconciliationCard: NSView {
     private func renderCollapsedHeader() {
         if let acc = currentAccountDict(),
            let pools = acc["pools"] as? [[String: Any]], !pools.isEmpty {
-            let maxOther = pools.reduce(0.0) { max($0, doubleVal($1, "confirmedOtherUsedPct")) }
-            let maxMixed = pools.reduce(0.0) { max($0, doubleVal($1, "unobservedMixedUsedPct")) }
-            let topPool = pools.max(by: { doubleVal($0, "totalUsedPct") < doubleVal($1, "totalUsedPct") }) ?? pools[0]
-            let localPctText = UsageMetricsPresentation.formatQuotaPct(doubleVal(topPool, "observedLocalUsedPct"))
-            if maxOther >= 1.0 {
-                let otherText = UsageMetricsPresentation.formatQuotaPct(maxOther)
+            let focusPool: [String: Any] =
+                pools.filter { doubleVal($0, "confirmedOtherUsedPct") >= 1.0 }
+                    .max(by: { doubleVal($0, "confirmedOtherUsedPct") < doubleVal($1, "confirmedOtherUsedPct") })
+                ?? pools.max(by: { doubleVal($0, "totalUsedPct") < doubleVal($1, "totalUsedPct") })
+                ?? pools[0]
+            let localPctText = UsageMetricsPresentation.formatQuotaPct(doubleVal(focusPool, "observedLocalUsedPct"))
+            let otherPct = doubleVal(focusPool, "confirmedOtherUsedPct")
+            let mixedPct = doubleVal(focusPool, "unobservedMixedUsedPct")
+            let rawPoolName = ((focusPool["displayName"] as? String) ?? (focusPool["poolKey"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let poolPrefix = (pools.count > 1 && !rawPoolName.isEmpty) ? "\(rawPoolName) · " : ""
+            if otherPct >= 1.0 {
+                let otherText = UsageMetricsPresentation.formatQuotaPct(otherPct)
                 headerHintDot.isHidden = false
                 collapsedSummaryLabel.textColor = Design.warningText
-                collapsedSummaryLabel.stringValue = L10n.t("weekly_attribution.collapsed.summary_other", ["localPct": localPctText, "otherPct": otherText])
+                collapsedSummaryLabel.stringValue = poolPrefix + L10n.t("weekly_attribution.collapsed.summary_other", ["localPct": localPctText, "otherPct": otherText])
                 return
             }
             headerHintDot.isHidden = true
             collapsedSummaryLabel.textColor = Design.secondary
-            if maxMixed >= 1.0 {
-                collapsedSummaryLabel.stringValue = L10n.t("weekly_attribution.collapsed.summary_mixed", ["localPct": localPctText, "mixedPct": UsageMetricsPresentation.formatQuotaPct(maxMixed)])
+            if mixedPct >= 1.0 {
+                collapsedSummaryLabel.stringValue = poolPrefix + L10n.t("weekly_attribution.collapsed.summary_mixed", ["localPct": localPctText, "mixedPct": UsageMetricsPresentation.formatQuotaPct(mixedPct)])
             } else {
-                collapsedSummaryLabel.stringValue = L10n.t("weekly_attribution.collapsed.summary_single", ["localPct": localPctText])
+                collapsedSummaryLabel.stringValue = poolPrefix + L10n.t("weekly_attribution.collapsed.summary_single", ["localPct": localPctText])
             }
             return
         }
@@ -422,18 +462,7 @@ final class WeeklyQuotaReconciliationCard: NSView {
     private func renderExpandedBody() {
         poolsStack.arrangedSubviews.forEach { poolsStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         historyRowsStack.arrangedSubviews.forEach { historyRowsStack.removeArrangedSubview($0); $0.removeFromSuperview() }
-
-        if let err = lastErrorMessage, !err.isEmpty {
-            accountSegment.isHidden = true
-            accountHeaderRow.isHidden = true
-            historyToggleButton.isHidden = true
-            historyRowsStack.isHidden = true
-            footerNoteLabel.isHidden = true
-            statusLabel.textColor = accessibleWarningColor()
-            statusLabel.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": err], fallback: err)
-            statusLabel.isHidden = false
-            return
-        }
+        historyToggleButton.isEnabled = !isLoading
 
         if isLoading && accounts.isEmpty {
             accountSegment.isHidden = true
@@ -443,6 +472,20 @@ final class WeeklyQuotaReconciliationCard: NSView {
             footerNoteLabel.isHidden = true
             statusLabel.textColor = Design.secondary
             statusLabel.stringValue = L10n.t("usage_log.loading")
+            statusLabel.isHidden = false
+            return
+        }
+
+        if let err = lastErrorMessage, !err.isEmpty, accounts.isEmpty {
+            accountSegment.isHidden = true
+            accountHeaderRow.isHidden = true
+            historyToggleButton.title = L10n.shared.isEnglish ? "Retry" : "重试"
+            historyToggleButton.isHidden = false
+            historyRowsStack.isHidden = true
+            footerNoteLabel.isHidden = true
+            statusLabel.textColor = accessibleWarningColor()
+            let safeErr = AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+            statusLabel.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": safeErr], fallback: safeErr)
             statusLabel.isHidden = false
             return
         }
@@ -459,7 +502,14 @@ final class WeeklyQuotaReconciliationCard: NSView {
             return
         }
 
-        statusLabel.isHidden = true
+        if let err = lastErrorMessage, !err.isEmpty {
+            let safeErr = AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+            statusLabel.textColor = accessibleWarningColor()
+            statusLabel.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": safeErr], fallback: safeErr)
+            statusLabel.isHidden = false
+        } else {
+            statusLabel.isHidden = true
+        }
         footerNoteLabel.isHidden = false
 
         let masked = AccountIdentity.isPrivacyMaskEnabled
@@ -484,7 +534,17 @@ final class WeeklyQuotaReconciliationCard: NSView {
         let pools = acc["pools"] as? [[String: Any]] ?? []
         let totalSshReqs = pools.reduce(0) { $0 + intVal($1, "sshRequests") }
         let totalSshTokens = pools.reduce(0) { $0 + intVal($1, "sshTokens") }
-        let isActiveAcc = (acc["isActive"] as? Bool) ?? (selectedOuterAccountId == "all" && selectedAccountIndex == 0)
+        let accId = (acc["accountId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isActiveAcc: Bool = {
+            if let explicit = acc["isActive"] as? Bool { return explicit }
+            if !activeAccountId.isEmpty && !accId.isEmpty {
+                return accId == activeAccountId
+            }
+            if !activeAccountEmail.isEmpty && !accEmail.isEmpty {
+                return accEmail.caseInsensitiveCompare(activeAccountEmail) == .orderedSame
+            }
+            return false
+        }()
         activeAccountBadge.isHidden = !isActiveAcc
         if totalSshReqs > 0 {
             sshBadge.isHidden = false
@@ -504,27 +564,41 @@ final class WeeklyQuotaReconciliationCard: NSView {
             fillWidth(poolView, in: poolsStack)
         }
 
-        // 历史周期区
-        let allRecent = pools.flatMap { $0["recentCycles"] as? [[String: Any]] ?? [] }
+        // 历史周期区（聚合全部池，按 cycleStartSec 降序排序）
+        let taggedRecent: [(poolName: String, entry: [String: Any])] = pools.flatMap { pool -> [(poolName: String, entry: [String: Any])] in
+            let pName = (pool["displayName"] as? String) ?? (pool["poolKey"] as? String) ?? "Gemini"
+            let cycles = pool["recentCycles"] as? [[String: Any]] ?? []
+            return cycles.map { (poolName: pName, entry: $0) }
+        }.sorted { doubleVal($0.entry, "cycleStartSec") > doubleVal($1.entry, "cycleStartSec") }
+
+        let hasInlineError = !(lastErrorMessage ?? "").isEmpty
         if !historyLoaded {
-            historyToggleButton.title = L10n.t("weekly_attribution.history.load_btn")
+            historyToggleButton.title = hasInlineError
+                ? (L10n.shared.isEnglish ? "Retry" : "重试")
+                : L10n.t("weekly_attribution.history.load_btn")
             historyToggleButton.isHidden = false
             historyRowsStack.isHidden = true
-        } else if !allRecent.isEmpty {
-            let displayHistory = (pools.first?["recentCycles"] as? [[String: Any]] ?? [])
-            historyToggleButton.title = L10n.t(
-                historyExpanded ? "weekly_attribution.history.toggle_expanded" : "weekly_attribution.history.toggle_collapsed",
-                ["count": displayHistory.count]
-            )
+        } else if !taggedRecent.isEmpty {
+            historyToggleButton.title = hasInlineError
+                ? (L10n.shared.isEnglish ? "Retry" : "重试")
+                : L10n.t(
+                    historyExpanded ? "weekly_attribution.history.toggle_expanded" : "weekly_attribution.history.toggle_collapsed",
+                    ["count": taggedRecent.count]
+                )
             historyToggleButton.isHidden = false
             historyRowsStack.isHidden = !historyExpanded
             if historyExpanded {
-                for entry in displayHistory {
-                    let rowView = buildHistoryRow(entry)
+                let showPoolName = pools.count > 1
+                for item in taggedRecent {
+                    let rowView = buildHistoryRow(item.entry, poolName: showPoolName ? item.poolName : nil)
                     historyRowsStack.addArrangedSubview(rowView)
                     fillWidth(rowView, in: historyRowsStack)
                 }
             }
+        } else if hasInlineError {
+            historyToggleButton.title = L10n.shared.isEnglish ? "Retry" : "重试"
+            historyToggleButton.isHidden = false
+            historyRowsStack.isHidden = true
         } else {
             historyToggleButton.isHidden = true
             historyRowsStack.isHidden = true
@@ -535,15 +609,23 @@ final class WeeklyQuotaReconciliationCard: NSView {
         let name = (pool["displayName"] as? String) ?? (pool["poolKey"] as? String) ?? "Gemini"
         let cycleStart = doubleVal(pool, "cycleStartSec")
         let resetSec = doubleVal(pool, "resetTimeSec")
-        let startStr = Self.shortDateFormatter.string(from: Date(timeIntervalSince1970: cycleStart))
-        let endStr = Self.shortDateFormatter.string(from: Date(timeIntervalSince1970: resetSec))
+        let startStr = Self.formatCycleDate(cycleStart)
+        let endStr = Self.formatCycleDate(resetSec)
+        let nameLbl = text(name, size: 12.5, weight: .semibold)
+        nameLbl.maximumNumberOfLines = 1
+        nameLbl.lineBreakMode = .byTruncatingTail
+        nameLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
         let cycleLabel = text(L10n.t("weekly_attribution.card.cycle_window", ["start": startStr, "end": endStr]), size: 11, color: Design.secondary)
+        cycleLabel.maximumNumberOfLines = 1
+        cycleLabel.lineBreakMode = .byTruncatingTail
+        cycleLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(700), for: .horizontal)
 
         let confidenceKey = (pool["confidence"] as? String ?? "none").trimmingCharacters(in: .whitespacesAndNewlines)
         let confText = L10n.t("weekly_attribution.confidence.\(confidenceKey)", fallback: confidenceKey)
         let confColor: NSColor = confidenceKey == "high" ? Design.blue : (confidenceKey == "medium" ? accessibleWarningColor() : Design.secondary)
         let confBadge = pillBadge(confText, color: confColor)
         confBadge.label.font = .systemFont(ofSize: 9.5, weight: .semibold)
+        confBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let totalUsed = doubleVal(pool, "totalUsedPct")
         let remaining = doubleVal(pool, "remainingPct")
@@ -557,7 +639,9 @@ final class WeeklyQuotaReconciliationCard: NSView {
             weight: .medium
         )
         usedSummary.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-        let head = horizontal([text(name, size: 12.5, weight: .semibold), cycleLabel, confBadge, flexibleSpace(), usedSummary], spacing: 6)
+        usedSummary.maximumNumberOfLines = 1
+        usedSummary.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let head = horizontal([nameLbl, cycleLabel, confBadge, flexibleSpace(), usedSummary], spacing: 6)
         head.alignment = .centerY
 
         let bar = WeeklyAttributionStackedBarView()
@@ -613,10 +697,12 @@ final class WeeklyQuotaReconciliationCard: NSView {
         return box
     }
 
-    private func buildHistoryRow(_ entry: [String: Any]) -> NSView {
-        let sStr = Self.shortDateFormatter.string(from: Date(timeIntervalSince1970: doubleVal(entry, "cycleStartSec")))
-        let eStr = Self.shortDateFormatter.string(from: Date(timeIntervalSince1970: doubleVal(entry, "resetTimeSec")))
+    private func buildHistoryRow(_ entry: [String: Any], poolName: String? = nil) -> NSView {
+        let sStr = Self.formatCycleDate(doubleVal(entry, "cycleStartSec"))
+        let eStr = Self.formatCycleDate(doubleVal(entry, "resetTimeSec"))
         let dateLbl = text(L10n.t("weekly_attribution.history.row_summary", ["start": sStr, "end": eStr]), size: 11, weight: .medium)
+        dateLbl.maximumNumberOfLines = 1
+        dateLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
         let summaryText = [
             L10n.t("weekly_attribution.history.total_used", ["pct": UsageMetricsPresentation.formatQuotaPct(doubleVal(entry, "totalUsedPct"))]),
             L10n.t("weekly_attribution.history.local_used", ["pct": UsageMetricsPresentation.formatQuotaPct(doubleVal(entry, "observedLocalUsedPct"))]),
@@ -625,6 +711,9 @@ final class WeeklyQuotaReconciliationCard: NSView {
         ].joined(separator: " · ")
         let statsLbl = text(summaryText, size: 11, color: Design.secondary)
         statsLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        statsLbl.maximumNumberOfLines = 1
+        statsLbl.lineBreakMode = .byTruncatingTail
+        statsLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(710), for: .horizontal)
         let metricsLbl = text(
             L10n.t("weekly_attribution.history.metrics", [
                 "tokens": InterfaceText.formatCompactTokens(intVal(entry, "localTokens"), formatSmallWithLocale: true),
@@ -634,7 +723,19 @@ final class WeeklyQuotaReconciliationCard: NSView {
             color: Design.secondary
         )
         metricsLbl.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-        let row = horizontal([dateLbl, statsLbl, flexibleSpace(), metricsLbl], spacing: 10)
+        metricsLbl.maximumNumberOfLines = 1
+        metricsLbl.lineBreakMode = .byTruncatingTail
+        metricsLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(730), for: .horizontal)
+        var rowItems: [NSView] = []
+        if let poolName, !poolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let poolLbl = text(poolName, size: 10.5, weight: .semibold, color: Design.blue)
+            poolLbl.maximumNumberOfLines = 1
+            poolLbl.lineBreakMode = .byTruncatingTail
+            poolLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
+            rowItems.append(poolLbl)
+        }
+        rowItems.append(contentsOf: [dateLbl, statsLbl, flexibleSpace(), metricsLbl])
+        let row = horizontal(rowItems, spacing: 10)
         row.alignment = .centerY
         return row
     }

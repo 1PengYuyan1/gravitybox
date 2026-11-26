@@ -159,7 +159,22 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         accountPopup.action = #selector(accountChanged(_:))
         sheet.title = L10n.t("usage_log.title"); sheet.isReleasedWhenClosed = false; table.rowHeight = 64; table.backgroundColor = .clear
         search.placeholderString = L10n.t("usage_log.search_placeholder"); search.delegate = self; search.setAccessibilityLabel(L10n.t("usage_log.search_a11y"))
-        period.selectedSegment = periods.firstIndex(of: selected) ?? 0; period.controlSize = .regular; period.target = self; period.action = #selector(periodChanged)
+        if usingCustomRange {
+            period.updateSegments(
+                labels: [
+                    L10n.t("usage.period.today"),
+                    L10n.t("usage.period.7d"),
+                    L10n.t("usage.period.30d"),
+                    L10n.t("usage.period.all"),
+                    L10n.t("usage.period.custom")
+                ],
+                selectedIndex: 4,
+                animated: false
+            )
+        } else {
+            period.selectedSegment = periods.firstIndex(of: selected) ?? 0
+        }
+        period.controlSize = .regular; period.target = self; period.action = #selector(periodChanged)
         period.translatesAutoresizingMaskIntoConstraints = false; period.heightAnchor.constraint(equalToConstant: 28).isActive = true
         table.headerView = nil; table.gridStyleMask = []; table.intercellSpacing = NSSize(width: 0, height: 8)
         table.selectionHighlightStyle = .none; table.focusRingType = .none
@@ -241,6 +256,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             let refresh = {
                 guard let self, !self.closed else { return }
                 self.syncFilterControls()
+                if let err = self.lastReadErrorMessage {
+                    let safeErr = AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                    self.status.stringValue = L10n.t("usage_log.status.read_failed", ["error": safeErr])
+                }
                 self.table.reloadData()
             }
             if Thread.isMainThread { refresh() } else { DispatchQueue.main.async(execute: refresh) }
@@ -254,7 +273,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         headerTitleLabel.stringValue = title
         search.placeholderString = L10n.t("usage_log.search_placeholder")
         search.setAccessibilityLabel(L10n.t("usage_log.search_a11y"))
-        let labels = [L10n.t("usage.period.today"), L10n.t("usage.period.7d"), L10n.t("usage.period.30d"), L10n.t("usage.period.all")]
+        var labels = [L10n.t("usage.period.today"), L10n.t("usage.period.7d"), L10n.t("usage.period.30d"), L10n.t("usage.period.all")]
+        if usingCustomRange {
+            labels.append(L10n.t("usage.period.custom"))
+        }
         for (idx, lbl) in labels.enumerated() where idx < period.segmentCount {
             period.setLabel(lbl, forSegment: idx)
         }
@@ -280,7 +302,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         if loading {
             status.stringValue = L10n.t("usage_log.loading")
         } else if let err = lastReadErrorMessage {
-            status.stringValue = L10n.t("usage_log.status.read_failed", ["error": err])
+            let safeErr = AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+            status.stringValue = L10n.t("usage_log.status.read_failed", ["error": safeErr])
         } else if rows.isEmpty {
             if filterActive {
                 status.stringValue = L10n.t("usage_log.status.no_match")
@@ -415,12 +438,30 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             NotificationCenter.default.removeObserver(languageObserver)
             self.languageObserver = nil
         }
+        if let privacyMaskObserver {
+            NotificationCenter.default.removeObserver(privacyMaskObserver)
+            self.privacyMaskObserver = nil
+        }
         if let snapshotID { app?.bridge.send(["command":"usage_snapshot_release","snapshotId":snapshotID]) { _ in } }
         snapshotID = nil; closed = true; requestRevision += 1; searchDebounce?.cancel(); sheet.sheetParent?.endSheet(sheet) }
     @objc func periodChanged() {
         if usingCustomRange {
+            if period.selectedSegment == 4 {
+                return
+            }
+            let nextIndex = max(0, min(periods.count - 1, period.selectedSegment))
             usingCustomRange = false
             customRangeBadge.isHidden = true
+            period.updateSegments(
+                labels: [
+                    L10n.t("usage.period.today"),
+                    L10n.t("usage.period.7d"),
+                    L10n.t("usage.period.30d"),
+                    L10n.t("usage.period.all")
+                ],
+                selectedIndex: nextIndex,
+                animated: false
+            )
             if let snapshotID { app?.bridge.send(["command": "usage_snapshot_release", "snapshotId": snapshotID]) { _ in } }
             snapshotID = nil
             syncFilterControls()
@@ -598,7 +639,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             case .failure(let error):
                 self.snapshotID = nil
                 self.lastReadErrorMessage = error.localizedDescription
-                self.rows = []; self.table.reloadData(); self.status.stringValue = L10n.t("usage_log.status.read_failed", ["error": error.localizedDescription]); self.status.textColor = accessibleDangerColor(); self.emptyTitle.stringValue = L10n.t("usage_log.empty.failed"); self.updateEmptyState(failed:true)
+                let safeErr = AccountIdentity.maskEmailsInText(error.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                self.rows = []; self.table.reloadData(); self.status.stringValue = L10n.t("usage_log.status.read_failed", ["error": safeErr]); self.status.textColor = accessibleDangerColor(); self.emptyTitle.stringValue = L10n.t("usage_log.empty.failed"); self.updateEmptyState(failed:true)
             case .success(let value):
                 let retPeriod = (value["period"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let retEnv = ((value["selectedEnvironmentId"] as? String) ?? (value["selected_environment_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -739,7 +781,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                 }
                 switch result {
                 case .failure(let error):
-                    finishExport(errorMsg: L10n.t("usage_log.export.failed", ["error": error.localizedDescription]))
+                    let safeErr = AccountIdentity.maskEmailsInText(error.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                    finishExport(errorMsg: L10n.t("usage_log.export.failed", ["error": safeErr]))
                 case .success(let value):
                     let retPeriod = (value["period"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let retEnv = ((value["selectedEnvironmentId"] as? String) ?? (value["selected_environment_id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

@@ -59,10 +59,10 @@ final class QuotaBarView: NSView {
             trackPath.lineWidth = 0.5
             trackPath.stroke()
 
-            // 填充长度对应剩余配额，低配额联动警示色/危急色，最小宽度不小于轨道高度以避免 1% 裁切变形
-            if percentageKnown && percentage > 0 {
-                let effectivePct = displayedPercentage > 0 ? displayedPercentage : CGFloat(percentage)
-                let fillW = max(trackRect.height, min(bounds.width, bounds.width * effectivePct / 100.0))
+            // 填充长度对应剩余配额，低配额联动警示色/危急色；允许归零时由 DesignMotion 平滑过渡至空轨
+            if percentageKnown && displayedPercentage > 0.001 {
+                let rawFillW = min(bounds.width, bounds.width * displayedPercentage / 100.0)
+                let fillW = percentage > 0 ? max(trackRect.height, rawFillW) : rawFillW
                 if fillW > 0 {
                     let fillRect = NSRect(x: 0, y: 0, width: fillW, height: bounds.height)
                     NSGraphicsContext.current?.saveGraphicsState()
@@ -700,7 +700,7 @@ final class UsageTrendChartView: NSView {
 
         let count = points.count
         let slotWidth = usableWidth / CGFloat(count)
-        let barWidth = min(22, max(4, slotWidth * 0.62))
+        let barWidth = min(22, max(1.0, min(slotWidth * 0.82, max(slotWidth < 4 ? slotWidth * 0.72 : 4, slotWidth * 0.62))))
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
             .foregroundColor: Design.secondary
@@ -740,7 +740,8 @@ final class UsageTrendChartView: NSView {
             // 悬停即时跟随微光光标
             if isHovered && !pt.isFuture {
                 let cursorCenterX = animatedHoverX ?? cx
-                let cursorRect = NSRect(x: cursorCenterX - slotWidth * 0.44, y: chartBottom + 1, width: slotWidth * 0.88, height: chartHeight)
+                let cursorW = min(max(barWidth + 14, 28), max(barWidth + 4, slotWidth * 0.88))
+                let cursorRect = NSRect(x: cursorCenterX - cursorW / 2, y: chartBottom + 1, width: cursorW, height: chartHeight)
                 let cursorPath = NSBezierPath(roundedRect: cursorRect, xRadius: 4, yRadius: 4)
                 cursorFill.setFill()
                 cursorPath.fill()
@@ -788,9 +789,14 @@ final class UsageTrendChartView: NSView {
             let cx = animatedHoverX ?? (leftPad + (CGFloat(hIdx) + 0.5) * slotWidth)
             let ratio = maxVal > 0 ? max(0.06, min(1, CGFloat(pt.tokens) / CGFloat(maxVal))) : 0
             let barH = (!pt.isFuture && pt.tokens > 0) ? chartHeight * ratio : 0
+            let labelPrefix = pt.label.trimmingCharacters(in: .whitespacesAndNewlines)
             let capStr: NSString = pt.isFuture
-                ? (L10n.t("menu_panel.chart.future", fallback: "未到达") as NSString)
-                : ("\(compactTokens(pt.tokens))" as NSString)
+                ? (labelPrefix.isEmpty
+                    ? (L10n.t("menu_panel.chart.future", fallback: "未到达") as NSString)
+                    : ("\(labelPrefix) · \(L10n.t("menu_panel.chart.future", fallback: "未到达"))" as NSString))
+                : (labelPrefix.isEmpty
+                    ? ("\(compactTokens(pt.tokens))" as NSString)
+                    : ("\(labelPrefix) · \(compactTokens(pt.tokens))" as NSString))
             let capAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
                 .foregroundColor: NSColor.white
@@ -1038,21 +1044,27 @@ final class ModelDonutChartView: NSView {
             subLabelString = L10n.t("component.donut.equivalent_bill", fallback: "等效账单")
         }
 
-        let usdText: NSString
-        if totalUsd > 0 && totalUsd < 0.001 {
-            usdText = "<$0.001" as NSString
-        } else {
-            usdText = InterfaceText.formatUsd(activeUsd) as NSString
-        }
-        let mainAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .bold),
+        let usdText = InterfaceText.formatUsd(activeUsd) as NSString
+        let maxCenterW = max(44, (radius - lineWidth / 2.0) * 1.72)
+        var mainSize: CGFloat = 15.0
+        var mainAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: mainSize, weight: .bold),
             .foregroundColor: NSColor.labelColor
         ]
+        while mainSize > 10.5 && usdText.size(withAttributes: mainAttrs).width > maxCenterW {
+            mainSize -= 0.5
+            mainAttrs[.font] = NSFont.monospacedDigitSystemFont(ofSize: mainSize, weight: .bold)
+        }
         let subText = subLabelString as NSString
-        let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+        var subSize: CGFloat = 10.0
+        var subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: subSize, weight: .medium),
             .foregroundColor: NSColor.secondaryLabelColor
         ]
+        while subSize > 8.0 && subText.size(withAttributes: subAttrs).width > maxCenterW {
+            subSize -= 0.5
+            subAttrs[.font] = NSFont.systemFont(ofSize: subSize, weight: .medium)
+        }
         let mSz = usdText.size(withAttributes: mainAttrs)
         let sSz = subText.size(withAttributes: subAttrs)
         let gapBetween: CGFloat = 3.0
