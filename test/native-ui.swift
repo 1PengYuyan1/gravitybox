@@ -1118,10 +1118,11 @@ import Cocoa
                 return nil
             }
             if let reqCard = findRequestCard(usage.view) {
-                let trackFrame = reqCard.convert(usage.cacheTrack.bounds, from: usage.cacheTrack)
-                let bottomGap = reqCard.isFlipped ? (reqCard.bounds.height - trackFrame.maxY) : trackFrame.minY
+                let bottomTarget: NSView = usage.speedDetail.superview ?? usage.speedDetail
+                let bottomFrame = reqCard.convert(bottomTarget.bounds, from: bottomTarget)
+                let bottomGap = reqCard.isFlipped ? (reqCard.bounds.height - bottomFrame.maxY) : bottomFrame.minY
                 check(usage.donutLegendStack.arrangedSubviews.count == 5, "6 priced models must render 5 legend rows (got \(usage.donutLegendStack.arrangedSubviews.count))")
-                check(bottomGap <= 34, "requests-cache-card must distribute slack symmetrically instead of leaving large bottom gap below cacheTrack (bottomGap=\(bottomGap))")
+                check(bottomGap <= 34, "requests-cache-card must distribute slack symmetrically instead of leaving large bottom gap below output speed row (bottomGap=\(bottomGap))")
             } else {
                 check(false, "requests-cache-card must exist in UsagePage")
             }
@@ -7424,6 +7425,446 @@ import Cocoa
             maskHost.togglePrivacyMaskAccounts()
             pump()
             check(maskHost.privacyMaskAccounts == false && dash.activeAccountLabel.stringValue == "主力工作号" && dash.activeEmailLabel.stringValue == "zhangsan@example.invalid" && mPanel.quotaAccountNameLabel.stringValue == "主力工作号" && mPanel.quotaEmailLabel.stringValue == "zhangsan@example.invalid", "Second toggle must restore unmasked nicknames and emails everywhere")
+        }
+
+        // v1.3.0 原生 UI 回归：输出速率 tok/s、思考强度分档切换、自定义日期与明细弹窗继承、默认折叠三段式周配额核对卡
+        do {
+            L10n.shared.setLanguage("zh-Hans", notify: false)
+            AccountIdentity.isPrivacyMaskEnabled = false
+            defer {
+                AccountIdentity.isPrivacyMaskEnabled = false
+                L10n.shared.setLanguage("zh-Hans", notify: false)
+            }
+
+            // 1. QuotaBarView 他端周配额提示行阈值控制（< 1% 或 nil 隐藏，>= 1% 显现）
+            let hintBar = QuotaBarView(title: "Claude/GPT · 每周", percentage: 60, resetText: "5天", otherClientHintPct: nil)
+            check(hintBar.otherClientHintLabel.superview?.isHidden == true, "v1.3.0 QuotaBarView must hide otherClientHintRow when hint is nil")
+            hintBar.update(percentage: 60, resetText: "5天", otherClientHintPct: 0.6)
+            check(hintBar.otherClientHintLabel.superview?.isHidden == true, "v1.3.0 QuotaBarView must hide otherClientHintRow when hint < 1%")
+            hintBar.update(percentage: 60, resetText: "5天", otherClientHintPct: 12.4)
+            check(hintBar.otherClientHintLabel.superview?.isHidden == false && hintBar.otherClientHintLabel.stringValue.contains("12.4"), "v1.3.0 QuotaBarView must show amber hint when >= 1% (got \(hintBar.otherClientHintLabel.stringValue))")
+
+            // 2. ModelUsageRow 与 UsageEventCard 输出速率与思考强度原样英文徽章
+            let richModelRow = ModelUsageRow(
+                name: "Gemini 3.1 Pro",
+                rawModelId: "gemini-3.1-pro-xhigh",
+                tokens: "12.5K",
+                input: "8K",
+                output: "4.5K",
+                requests: 12,
+                cost: "$0.35",
+                share: 60,
+                shareText: "60%",
+                thinkingEffort: "xhigh",
+                medianOutputTps: 68.4
+            )
+            check(!richModelRow.effortBadge.isHidden && richModelRow.effortBadge.label.stringValue == "XHigh", "v1.3.0 ModelUsageRow must keep untranslated English XHigh badge in zh-Hans (got \(richModelRow.effortBadge.label.stringValue))")
+            check(!richModelRow.speedLabel.isHidden && richModelRow.speedLabel.stringValue == "68.4 tok/s", "v1.3.0 ModelUsageRow must format output speed to 1 decimal tok/s (got \(richModelRow.speedLabel.stringValue))")
+
+            let plainModelRow = ModelUsageRow(
+                name: "Claude Sonnet 4.6",
+                rawModelId: "claude-sonnet-4-6",
+                tokens: "4K",
+                input: "3K",
+                output: "1K",
+                requests: 3,
+                cost: "$0.12",
+                share: 40,
+                shareText: "40%",
+                thinkingEffort: nil,
+                medianOutputTps: nil
+            )
+            check(plainModelRow.effortBadge.isHidden && plainModelRow.speedLabel.isHidden, "v1.3.0 ModelUsageRow must hide effortBadge and speedLabel when absent")
+
+            let speedCard = UsageEventCard(frame: NSRect(x: 0, y: 0, width: 560, height: 64))
+            speedCard.configure([
+                "model": "claude-sonnet-4-6",
+                "thinking_effort": "high",
+                "output_tps": 52.3,
+                "input_tokens": 200,
+                "output_tokens": 80,
+                "cached_tokens": 100,
+                "total_tokens": 380,
+                "estimated_usd": 0.01
+            ], showLocalEnvironmentBadge: false)
+            check(!speedCard.effortBadge.isHidden && speedCard.effortBadge.label.stringValue == "High", "v1.3.0 UsageEventCard must display untranslated High effort badge")
+            check(!speedCard.speedLabel.isHidden && speedCard.speedLabel.stringValue == "52.3 tok/s", "v1.3.0 UsageEventCard must display 1-decimal tok/s")
+            speedCard.prepareForReuse()
+            speedCard.configure([
+                "model": "claude-sonnet-4-6",
+                "input_tokens": 100,
+                "output_tokens": 40,
+                "cached_tokens": 0,
+                "total_tokens": 140,
+                "estimated_usd": 0.005
+            ], showLocalEnvironmentBadge: false)
+            check(speedCard.effortBadge.isHidden && speedCard.speedLabel.isHidden, "v1.3.0 UsageEventCard must reset and hide effortBadge/speedLabel when reused without metadata")
+
+            // 3. UsagePage + UsageLogController + WeeklyQuotaReconciliationCard 完整联动测试
+            let v130StateDir = state.appendingPathComponent("v130-usage-suite")
+            try? FileManager.default.removeItem(at: v130StateDir)
+            try FileManager.default.createDirectory(at: v130StateDir, withIntermediateDirectories: true)
+            try Data(#"{"schema":2,"lastPage":2}"#.utf8).write(to: v130StateDir.appendingPathComponent("config.json"))
+
+            let v130Host = Assistant(state: v130StateDir)
+            v130Host.configuration = try ConfigurationStore(state: v130StateDir)
+            v130Host.bridge = BackendBridge(resources: state, state: v130StateDir)
+            v130Host.reachable = true
+            v130Host.cachedAccounts = [
+                [
+                    "id": "acc-1",
+                    "name": "主力账号",
+                    "email": "primary@example.invalid",
+                    "subscription_tier": "PRO",
+                    "weeklyOtherClientHint": [
+                        "hasConfirmedOther": true,
+                        "confirmedOtherPct": 15.0,
+                        "pools": [
+                            ["poolKey": "gemini", "displayName": "Gemini", "confirmedOtherUsedPct": 15.0, "totalUsedPct": 40.0]
+                        ],
+                        "updatedAtSec": 1761544200
+                    ]
+                ],
+                [
+                    "id": "acc-2",
+                    "name": "备用号",
+                    "email": "backup@example.invalid",
+                    "subscription_tier": "FREE"
+                ]
+            ]
+            v130Host.activeAccountId = "acc-1"
+
+            var v130RichMode = false
+            var v130SummaryReqs: [[String: Any]] = []
+            var v130WeeklyReqs: [[String: Any]] = []
+            var v130EventReqs: [[String: Any]] = []
+
+            v130Host.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_summary" {
+                    v130SummaryReqs.append(payload)
+                    let reqPeriod = payload["period"] as? String ?? "today"
+                    let reqStart = (payload["startDate"] as? String) ?? ""
+                    let reqEnd = (payload["endDate"] as? String) ?? ""
+                    let singleDay = reqPeriod == "custom" && !reqStart.isEmpty && reqStart == reqEnd
+                    let hourlyPts: [[String: Any]] = (0..<24).map { h in
+                        ["hour": String(format: "%@ %02d:00", reqStart.isEmpty ? "2026-11-26" : reqStart, h), "total_tokens": h == 10 ? 1200 : 100]
+                    }
+                    let multiDailyPts: [[String: Any]] = [
+                        ["date": "2026-11-20", "total_tokens": 500],
+                        ["date": "2026-11-21", "total_tokens": 700],
+                        ["date": "2026-11-22", "total_tokens": 900],
+                        ["date": "2026-11-23", "total_tokens": 400],
+                        ["date": "2026-11-24", "total_tokens": 600],
+                        ["date": "2026-11-25", "total_tokens": 800]
+                    ]
+                    var resp: [String: Any] = [
+                        "ok": true,
+                        "period": reqPeriod,
+                        "snapshotId": "v130-\(reqPeriod)-\(reqStart)-\(reqEnd)-\(v130RichMode ? "rich" : "plain")",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": "all",
+                        "dailyTrends": reqPeriod == "custom" ? (singleDay ? [["date": reqStart, "total_tokens": 3500]] : multiDailyPts) : multiDailyPts,
+                        "todayHourly": hourlyPts
+                    ]
+                    if reqPeriod == "custom" {
+                        resp["customRange"] = ["startDate": reqStart, "endDate": reqEnd, "days": singleDay ? 1 : 6, "isSingleDay": singleDay]
+                    }
+                    if !v130RichMode {
+                        resp["summary"] = [
+                            "availability": "complete",
+                            "totalTokens": 5000,
+                            "promptTokens": 3000,
+                            "cachedTokens": 1000,
+                            "candidatesTokens": 1000,
+                            "requestCount": 5,
+                            "estimatedUsd": 0.25,
+                            "pricedModels": 1,
+                            "unpricedModels": 0,
+                            "databasesScanned": 2,
+                            "databasesDiscovered": 2,
+                            "medianOutputTps": NSNull(),
+                            "speedSampleCount": 0
+                        ]
+                        resp["byModel"] = [
+                            ["model": "Gemini 3.1 Pro", "totalTokens": 5000, "promptTokens": 3000, "candidatesTokens": 1000, "cachedTokens": 1000, "requestCount": 5, "estimatedUsd": 0.25, "priced": true]
+                        ]
+                        resp["byModelEffort"] = []
+                        resp["hasThinkingEffortVariants"] = false
+                    } else {
+                        resp["summary"] = [
+                            "availability": "complete",
+                            "totalTokens": 8000,
+                            "promptTokens": 5000,
+                            "cachedTokens": 1500,
+                            "candidatesTokens": 1500,
+                            "requestCount": 8,
+                            "estimatedUsd": 0.45,
+                            "pricedModels": 1,
+                            "unpricedModels": 0,
+                            "databasesScanned": 2,
+                            "databasesDiscovered": 2,
+                            "medianOutputTps": 58.6,
+                            "speedSampleCount": 12
+                        ]
+                        resp["byModel"] = [
+                            ["model": "Gemini 3.1 Pro", "totalTokens": 8000, "promptTokens": 5000, "candidatesTokens": 1500, "cachedTokens": 1500, "requestCount": 8, "estimatedUsd": 0.45, "priced": true, "medianOutputTps": 58.6, "speedSampleCount": 12]
+                        ]
+                        resp["byModelEffort"] = [
+                            ["model": "Gemini 3.1 Pro", "thinkingEffort": "high", "totalTokens": 5000, "promptTokens": 3200, "candidatesTokens": 900, "cachedTokens": 900, "requestCount": 5, "estimatedUsd": 0.30, "priced": true, "medianOutputTps": 61.2, "speedSampleCount": 8],
+                            ["model": "Gemini 3.1 Pro", "thinkingEffort": "xhigh", "totalTokens": 3000, "promptTokens": 1800, "candidatesTokens": 600, "cachedTokens": 600, "requestCount": 3, "estimatedUsd": 0.15, "priced": true, "medianOutputTps": 52.0, "speedSampleCount": 4]
+                        ]
+                        resp["hasThinkingEffortVariants"] = true
+                    }
+                    return resp
+                }
+                if cmd == "weekly_quota_usage" {
+                    v130WeeklyReqs.append(payload)
+                    let withHist = (payload["includeHistory"] as? Bool) == true
+                    let historyCycles: [[String: Any]] = withHist ? [
+                        [
+                            "cycleStartSec": 1760900000,
+                            "resetTimeSec": 1761504800,
+                            "totalUsedPct": 50.0,
+                            "observedLocalUsedPct": 30.0,
+                            "confirmedOtherUsedPct": 12.0,
+                            "unobservedMixedUsedPct": 8.0,
+                            "localTokens": 24000,
+                            "localRequests": 18,
+                            "confidence": "medium"
+                        ]
+                    ] : []
+                    return [
+                        "ok": true,
+                        "accounts": [
+                            [
+                                "accountId": "acc-1",
+                                "email": "primary@example.invalid",
+                                "name": L10n.shared.isEnglish ? "Primary" : "主力账号",
+                                "tier": "PRO",
+                                "isActive": true,
+                                "pools": [
+                                    [
+                                        "poolKey": "gemini",
+                                        "displayName": "Gemini",
+                                        "cycleStartSec": 1761504800,
+                                        "resetTimeSec": 1762109600,
+                                        "totalUsedPct": 40.0,
+                                        "remainingPct": 60.0,
+                                        "observedLocalUsedPct": 20.0,
+                                        "confirmedOtherUsedPct": 15.0,
+                                        "unobservedMixedUsedPct": 5.0,
+                                        "localTokens": 15000,
+                                        "localRequests": 10,
+                                        "unpricedRequests": 0,
+                                        "sshRequests": 2,
+                                        "sshTokens": 3200,
+                                        "calibrationSamples": 4,
+                                        "snapshotCount": 6,
+                                        "confidence": "high",
+                                        "recentCycles": historyCycles
+                                    ]
+                                ]
+                            ],
+                            [
+                                "accountId": "acc-2",
+                                "email": "backup@example.invalid",
+                                "name": L10n.shared.isEnglish ? "Backup" : "备用号",
+                                "tier": "FREE",
+                                "isActive": false,
+                                "pools": [
+                                    [
+                                        "poolKey": "gemini",
+                                        "displayName": "Gemini",
+                                        "cycleStartSec": 1761504800,
+                                        "resetTimeSec": 1762109600,
+                                        "totalUsedPct": 10.0,
+                                        "remainingPct": 90.0,
+                                        "observedLocalUsedPct": 10.0,
+                                        "confirmedOtherUsedPct": 0.0,
+                                        "unobservedMixedUsedPct": 0.0,
+                                        "localTokens": 5000,
+                                        "localRequests": 4,
+                                        "unpricedRequests": 0,
+                                        "sshRequests": 0,
+                                        "sshTokens": 0,
+                                        "calibrationSamples": 2,
+                                        "snapshotCount": 3,
+                                        "confidence": "high",
+                                        "recentCycles": historyCycles
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                }
+                if cmd == "usage_events" {
+                    v130EventReqs.append(payload)
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "custom",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": "all",
+                        "snapshot_id": "v130-events-snap",
+                        "generated_at": 1761544400,
+                        "scope": "本机历史记录",
+                        "total": 1,
+                        "rows": [
+                            [
+                                "model": "Gemini 3.1 Pro",
+                                "thinking_effort": "high",
+                                "output_tps": 61.2,
+                                "timestamp_seconds": 1761544200,
+                                "input_tokens": 500,
+                                "output_tokens": 180,
+                                "cached_tokens": 200,
+                                "total_tokens": 880,
+                                "estimated_usd": 0.04
+                            ]
+                        ]
+                    ]
+                }
+                return ["ok": true]
+            }
+
+            let v130Win = makeHeadlessHostWindow(width: 960, height: 680)
+            v130Host.window = v130Win
+            let v130Usage = UsagePage(app: v130Host)
+            v130Host.usagePage = v130Usage
+            v130Win.contentView = v130Usage.view
+            waitUntil(step: 0.01, description: "v130Usage initial load") { !v130Usage.loading && v130SummaryReqs.count >= 1 }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            defer {
+                v130Win.contentView = nil
+                v130Host.usagePage = nil
+                v130Host.window = nil
+                v130Win.orderOut(nil)
+            }
+
+            // D1: 周配额卡片默认折叠、外显琥珀圆点 hint、且折叠期零 weekly_quota_usage IPC
+            let wCard = v130Usage.weeklyReconciliationCard
+            check(!wCard.isExpanded && !wCard.headerHintDot.isHidden && v130WeeklyReqs.isEmpty, "v1.3.0 D1: Weekly card must start collapsed with amber dot and send zero weekly_quota_usage IPC")
+            // D3 & D4 (无变体、无速率样本): 自动隐藏开关，输出速率优雅显示 "--"
+            check(v130Usage.effortModeSegment.isHidden && v130Usage.speedMetric.stringValue == "--", "v1.3.0 D3/D4: Plain report must hide effortModeSegment and show '--' speed")
+
+            // 展开卡片触发按需加载 -> 点击历史记录 -> 验证隐私遮挡
+            wCard.headerButton.performClick(nil)
+            waitUntil(step: 0.01, description: "v130 weekly card expand load") { v130WeeklyReqs.count == 1 && !wCard.isLoading }
+            check(wCard.isExpanded && (v130WeeklyReqs[0]["includeHistory"] as? Bool) == false && wCard.poolsStack.arrangedSubviews.count == 1, "v1.3.0 D1: Expanding weekly card must fetch includeHistory=false and render pool")
+            check(!wCard.historyToggleButton.isHidden, "v1.3.0 D1: History load button must be visible before loading history")
+            wCard.historyToggleButton.performClick(nil)
+            waitUntil(step: 0.01, description: "v130 weekly card load history") { v130WeeklyReqs.count == 2 && !wCard.isLoading }
+            check((v130WeeklyReqs[1]["includeHistory"] as? Bool) == true && wCard.historyLoaded && !wCard.historyRowsStack.arrangedSubviews.isEmpty, "v1.3.0 D1: Clicking history button must fetch includeHistory=true and render past cycle rows")
+            AccountIdentity.isPrivacyMaskEnabled = true
+            v130Usage.refreshPrivacyMaskState()
+            check(!wCard.accountNameLabel.stringValue.contains("主力账号") && !wCard.accountNameLabel.stringValue.contains("primary@example.invalid"), "v1.3.0 D1: Weekly card must mask nickname and email when privacy mask is enabled (got \(wCard.accountNameLabel.stringValue))")
+            AccountIdentity.isPrivacyMaskEnabled = false
+            v130Usage.refreshPrivacyMaskState()
+
+            // D3 & D4 (含思考变体与速率): 显示速率与切换开关，切换细分不发 IPC，同步重绘环图与列表
+            v130RichMode = true
+            v130Usage.fetch(force: true)
+            waitUntil(step: 0.01, description: "v130Usage rich mode fetch") { !v130Usage.loading && v130Usage.speedMetric.stringValue == "58.6 tok/s" }
+            check(!v130Usage.effortModeSegment.isHidden && v130Usage.donutChart.slices.count == 1, "v1.3.0 D3: Folded rich mode shows effort toggle and 1 donut slice")
+            let summaryCountBeforeSplit = v130SummaryReqs.count
+            v130Usage.effortModeSegment.selectedSegment = 1
+            v130Usage.effortModeChanged(v130Usage.effortModeSegment)
+            pump()
+            check(v130SummaryReqs.count == summaryCountBeforeSplit, "v1.3.0 D3: Effort toggle must redraw synchronously without extra usage_summary IPC")
+            check(v130Usage.donutChart.slices.count == 2 && v130Usage.donutChart.slices.contains { $0.model.contains("(High)") } && v130Usage.donutChart.slices.contains { $0.model.contains("(XHigh)") }, "v1.3.0 D3: Effort split must expand donut slices with untranslated effort names")
+            let splitModelRows = v130Usage.modelsBreakdownStack.arrangedSubviews.compactMap { $0 as? ModelUsageRow }
+            check(splitModelRows.count == 2 && splitModelRows.allSatisfy { !$0.effortBadge.isHidden && !$0.speedLabel.isHidden }, "v1.3.0 D3/D4: Effort split rows must render untranslated effort badge and speed")
+
+            // D5: 自定义日期默认 7 天、非法区间拦截、单日小时柱状图、多日每日柱状图、详情弹窗只读继承
+            let expectedDef = UsagePage.defaultCustomDateRange()
+            v130Usage.periodSegment.selectedSegment = 4
+            v130Usage.periodChanged(v130Usage.periodSegment)
+            waitUntil(step: 0.01, description: "v130Usage switch to custom period") { !v130Usage.loading && v130SummaryReqs.last?["period"] as? String == "custom" }
+            check(!v130Usage.customDateRow.isHidden && v130Usage.customStartDate == expectedDef.start && v130Usage.customEndDate == expectedDef.end, "v1.3.0 D5: Selecting custom must expand customDateRow pre-filled with 7-day range")
+            check(v130SummaryReqs.last?["startDate"] as? String == expectedDef.start && v130SummaryReqs.last?["endDate"] as? String == expectedDef.end, "v1.3.0 D5: custom usage_summary IPC must carry startDate and endDate")
+
+            let countBeforeInvalid = v130SummaryReqs.count
+            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
+            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            pump()
+            check(!v130Usage.customDateErrorLabel.isHidden && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must show inline error, disable export, and block usage_summary IPC")
+
+            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            waitUntil(step: 0.01, description: "v130 single-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 24 }
+            check(v130Usage.customDateErrorLabel.isHidden && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must render 24 hourly bars")
+
+            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            waitUntil(step: 0.01, description: "v130 multi-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 6 }
+
+            v130Usage.showLog()
+            pump()
+            guard let v130Log = v130Usage.logController else {
+                check(false, "v1.3.0 D5: showLog under custom must open UsageLogController")
+                fatalError("Unreachable")
+            }
+            func countDatePickers(in root: NSView) -> Int {
+                (root is NSDatePicker ? 1 : 0) + root.subviews.reduce(0) { $0 + countDatePickers(in: $1) }
+            }
+            check(v130Log.usingCustomRange && !v130Log.customRangeBadge.isHidden && v130Log.customRangeBadge.title == "2026-11-20 – 2026-11-25", "v1.3.0 D5: UsageLogController must inherit read-only custom range badge")
+            check(v130Log.sheet.contentView.map(countDatePickers(in:)) == 0, "v1.3.0 D5: UsageLogController must not embed duplicate NSDatePicker controls")
+            check(v130EventReqs.last?["period"] as? String == "custom" && v130EventReqs.last?["startDate"] as? String == "2026-11-20" && v130EventReqs.last?["endDate"] as? String == "2026-11-25", "v1.3.0 D5: usage_events under custom must forward period=custom, startDate, endDate")
+            v130Log.closeSheet()
+            waitForSheetDetach(on: v130Win, description: "v130Log sheet detach")
+
+            // 英文 + 880pt 最小窗口宽度（内容 670pt）全展开布局与零中文泄漏检查
+            L10n.shared.setLanguage("en", notify: false)
+            v130Host.cachedAccounts = [
+                [
+                    "id": "acc-1",
+                    "name": "Primary",
+                    "email": "primary@example.invalid",
+                    "subscription_tier": "PRO",
+                    "weeklyOtherClientHint": [
+                        "hasConfirmedOther": true,
+                        "confirmedOtherPct": 15.0,
+                        "pools": [
+                            ["poolKey": "gemini", "displayName": "Gemini", "confirmedOtherUsedPct": 15.0, "totalUsedPct": 40.0]
+                        ],
+                        "updatedAtSec": 1761544200
+                    ]
+                ],
+                [
+                    "id": "acc-2",
+                    "name": "Backup",
+                    "email": "backup@example.invalid",
+                    "subscription_tier": "FREE"
+                ]
+            ]
+            let v130EnUsage = UsagePage(app: v130Host)
+            v130Win.contentView = v130EnUsage.view
+            v130Win.setContentSize(NSSize(width: 670, height: 760))
+            v130EnUsage.periodSegment.selectedSegment = 4
+            v130EnUsage.periodChanged(v130EnUsage.periodSegment)
+            waitUntil(step: 0.01, description: "v130EnUsage custom fetch") { !v130EnUsage.loading }
+            v130EnUsage.weeklyReconciliationCard.headerButton.performClick(nil)
+            waitUntil(step: 0.01, description: "v130EnUsage weekly expand") { !v130EnUsage.weeklyReconciliationCard.isLoading }
+            v130EnUsage.weeklyReconciliationCard.historyToggleButton.performClick(nil)
+            waitUntil(step: 0.01, description: "v130EnUsage weekly history") { v130EnUsage.weeklyReconciliationCard.historyLoaded && !v130EnUsage.weeklyReconciliationCard.isLoading }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            if let hdr = findViewById(v130EnUsage.view, "usage-page-header") as? NSStackView,
+               let titleV = hdr.arrangedSubviews.first(where: { $0.identifier?.rawValue == "page-title" }) {
+                let tF = titleV.convert(titleV.bounds, to: hdr)
+                let pF = v130EnUsage.periodSegment.convert(v130EnUsage.periodSegment.bounds, to: hdr)
+                let rF = v130EnUsage.refreshButton.convert(v130EnUsage.refreshButton.bounds, to: hdr)
+                let eF = v130EnUsage.exportButton.convert(v130EnUsage.exportButton.bounds, to: hdr)
+                check(tF.maxX <= pF.minX + 0.5 && pF.maxX <= rF.minX + 0.5 && rF.maxX <= eF.minX + 0.5 && eF.maxX <= hdr.bounds.width + 0.5, "v1.3.0 D5: 880pt English 5-segment UsagePage header must not overlap or overflow")
+            } else {
+                check(false, "v1.3.0 D5: Missing English UsagePage header")
+            }
+            let endPickerFrame = v130EnUsage.endDatePicker.convert(v130EnUsage.endDatePicker.bounds, to: v130EnUsage.customDateRow)
+            check(endPickerFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateRow pickers must fit within 880pt window width")
+            let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+            check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom & expanded weekly card) must contain zero Chinese characters: \(v130EnLeaks)")
         }
 
         let result:[String:Any] = ["stableOnlySelectionPassed":true,"nativeLayouts":captures.count,"captures":captures,"enCaptures":enCaptures,"enExtraCaptures":enExtraCaptures,"menuCaptures":6,"safeSwitchSharedFlowPassed":true,"emailWidthPassed":true,"partialPricingPassed":true,"headlessNoVisibleWindowLeaksPassed":true,"nativeAssertions":assertionCount,"scope":"isolated synthetic AppKit fixture; not installed-app acceptance"]

@@ -522,3 +522,78 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
     row.alignment = .centerY
     return row
 }
+
+/// 原样英文 Thinking Effort 轻蓝胶囊徽章（Minimal / Extra Low / Low / Medium / High / XHigh / Max / Thinking）。
+final class ThinkingEffortBadge: NSView {
+    override var allowsVibrancy: Bool { false }
+    let label = text("", size: 9.5, weight: .semibold)
+    private(set) var displayLabel: String = ""
+
+    init(_ effortRaw: String? = nil) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        label.setAccessibilityElement(false)
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        addSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5.5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5.5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: 16)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        updateColor()
+        update(effortRaw)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ effortRaw: String?) {
+        guard let mapped = UsageMetricsPresentation.thinkingEffortDisplayLabel(effortRaw) else {
+            displayLabel = ""
+            label.stringValue = ""
+            isHidden = true
+            setAccessibilityLabel("")
+            return
+        }
+        displayLabel = mapped
+        label.stringValue = mapped
+        isHidden = false
+        setAccessibilityLabel(mapped)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard !displayLabel.isEmpty else { return NSSize(width: 0, height: 16) }
+        return NSSize(width: ceil(label.intrinsicContentSize.width) + 11, height: 16)
+    }
+
+    private func updateColor() {
+        label.textColor = readablePillTint(Design.blue, fillAlpha: 0.12)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColor()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !isHidden, bounds.width > 2, bounds.height > 2 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.35, dy: 0.35), xRadius: 4.5, yRadius: 4.5)
+        Design.blue.withAlphaComponent(isDark ? 0.16 : 0.10).setFill()
+        path.fill()
+        Design.blue.withAlphaComponent(isDark ? 0.32 : 0.22).setStroke()
+        path.lineWidth = 0.65
+        path.stroke()
+    }
+}

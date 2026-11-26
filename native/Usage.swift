@@ -4,17 +4,36 @@ struct UsageQueryIdentity: Equatable {
     let period: String
     let environmentId: String
     let accountId: String
+    let customStartDate: String
+    let customEndDate: String
 
-    init(period: String, environmentId: String = "all", accountId: String = "all") {
+    init(
+        period: String,
+        environmentId: String = "all",
+        accountId: String = "all",
+        customStartDate: String = "",
+        customEndDate: String = ""
+    ) {
         self.period = period
         let trimmedEnv = environmentId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.environmentId = trimmedEnv.isEmpty ? "all" : trimmedEnv
         let trimmedAcc = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.accountId = trimmedAcc.isEmpty ? "all" : trimmedAcc
+        self.customStartDate = period == "custom" ? customStartDate.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        self.customEndDate = period == "custom" ? customEndDate.trimmingCharacters(in: .whitespacesAndNewlines) : ""
     }
 
     func matches(_ report: [String: Any]) -> Bool {
         guard report["period"] as? String == period else { return false }
+        if period == "custom",
+           let range = (report["customRange"] as? [String: Any]) ?? (report["custom_range"] as? [String: Any]) {
+            let rStart = ((range["startDate"] as? String) ?? (range["start_date"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rEnd = ((range["endDate"] as? String) ?? (range["end_date"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rStart.isEmpty && rStart != customStartDate { return false }
+            if !rEnd.isEmpty && rEnd != customEndDate { return false }
+        }
         let summary = report["summary"] as? [String: Any]
         let rawEnv = (report["selectedEnvironmentId"] as? String)
             ?? (report["selected_environment_id"] as? String)
@@ -439,17 +458,31 @@ final class UsagePage: NSObject {
     let view: NSView
 
     let periodSegment = DesignSegmentedControl(
-        labels: [L10n.t("usage.period.today"), L10n.t("usage.period.7d"), L10n.t("usage.period.30d"), L10n.t("usage.period.all")],
+        labels: [
+            L10n.t("usage.period.today"),
+            L10n.t("usage.period.7d"),
+            L10n.t("usage.period.30d"),
+            L10n.t("usage.period.all"),
+            L10n.t("usage.period.custom")
+        ],
         trackingMode: .selectOne,
         target: nil,
         action: nil,
-        equalWidthSegments: false
+        equalWidthSegments: false,
+        segmentHorizontalPadding: 12,
+        minSegmentWidth: 42
     )
     private var remoteSessionsObserver: NSObjectProtocol?
     let environmentPill = EnvironmentContextPill(style: .headerPill, compact: false, minWidth: 68, maxWidth: 180, height: 26)
     let shareNoteLabel = text("", size: 11.5, color: .secondaryLabelColor)
     let accountPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
     let contextBarRow: NSStackView
+    let customDateRow = DesignCardBox()
+    let startDateLabel = text(L10n.t("usage.custom.start_date"), size: 11.5, color: .secondaryLabelColor)
+    let startDatePicker = NSDatePicker()
+    let endDateLabel = text(L10n.t("usage.custom.end_date"), size: 11.5, color: .secondaryLabelColor)
+    let endDatePicker = NSDatePicker()
+    let customDateErrorLabel = text("", size: 11, color: accessibleWarningColor(), wrap: false)
     let historicalEnvNoticeBox = DesignCardBox()
     let historicalEnvNoticeLabel = text("", size: 11.5, color: .secondaryLabelColor, wrap: true)
     let historicalEnvBadge = pillBadge(L10n.t("usage.env.historical_badge", fallback: "历史已归档"), color: Design.blue)
@@ -469,6 +502,8 @@ final class UsagePage: NSObject {
     let cacheRateDetail = text("", size: 11, color: .secondaryLabelColor, wrap: true)
     let requestsMetric = metricValue()
     let requestsDetail = text("", size: 11, color: .secondaryLabelColor, wrap: true)
+    let speedMetric = metricValue()
+    let speedDetail = text(L10n.t("usage.speed.no_samples"), size: 11, color: .secondaryLabelColor, wrap: true)
 
     // 中部可视化图表
     let trendTitleLabel = text(L10n.t("usage.trend_title.today"), size: 13.5, weight: .semibold)
@@ -477,8 +512,19 @@ final class UsagePage: NSObject {
     let donutLegendStack = NSStackView()
 
     // Model summaries share the same card surface as the rest of the application.
+    let effortModeSegment = DesignSegmentedControl(
+        labels: [L10n.t("usage.model_view.folded"), L10n.t("usage.model_view.by_effort")],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil,
+        compact: true,
+        equalWidthSegments: false,
+        segmentHorizontalPadding: 14,
+        minSegmentWidth: 56
+    )
     let modelsBreakdownStack = NSStackView()
     let modelsCountLabel = text("", size: 11.5, color: .secondaryLabelColor)
+    let weeklyReconciliationCard = WeeklyQuotaReconciliationCard()
 
     let statusSummary = text("", size: 11.5, color: .secondaryLabelColor, wrap: true)
     let footerBox = DesignCardBox()
@@ -489,8 +535,11 @@ final class UsagePage: NSObject {
     var loading = false
     private var requestGeneration: Int = 0
     private var pendingFilterFetchGeneration: Int = 0
+    private var weeklyFetchGeneration: Int = 0
     var selectedEnvironmentId: String = "all"
     var selectedAccountId: String = "all"
+    private(set) var customStartDate: String
+    private(set) var customEndDate: String
     private var availableEnvironments: [[String: Any]] = []
     private var availableAccounts: [[String: Any]] = []
     // E02: 与总览页一致的 15s 节流指纹，避免每次 3s tick 都重拉 usage_summary 并重建图表。
@@ -500,7 +549,10 @@ final class UsagePage: NSObject {
     private var restoreScroll = true
     var lastFetchTime: Date = .distantPast
     var modelRows: [[String: Any]] = []
-    let periods = ["today", "7d", "30d", "all"]
+    var effortModelRows: [[String: Any]] = []
+    var hasThinkingEffortVariants: Bool = false
+    var isEffortSplitMode: Bool = false
+    let periods = ["today", "7d", "30d", "all", "custom"]
     let palette: [NSColor] = [
         Design.color(0x2563EB, 0x3B82F6),
         Design.color(0x0D9488, 0x2DD4BF),
@@ -510,6 +562,31 @@ final class UsagePage: NSObject {
         Design.color(0xDB2777, 0xF472B6)
     ]
 
+    private static let isoDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    static func isoDayString(from date: Date) -> String {
+        isoDayFormatter.string(from: date)
+    }
+
+    static func parseIsoDay(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 10, let base = isoDayFormatter.date(from: trimmed) else { return nil }
+        return base.addingTimeInterval(12 * 3600)
+    }
+
+    static func defaultCustomDateRange(reference: Date = Date()) -> (start: String, end: String) {
+        let cal = Calendar(identifier: .gregorian)
+        let startDate = cal.date(byAdding: .day, value: -6, to: reference) ?? reference
+        return (isoDayString(from: startDate), isoDayString(from: reference))
+    }
+
     deinit {
         if let remoteSessionsObserver {
             NotificationCenter.default.removeObserver(remoteSessionsObserver)
@@ -518,6 +595,19 @@ final class UsagePage: NSObject {
 
     init(app: Assistant) {
         self.app = app
+        let defaultRange = Self.defaultCustomDateRange()
+        let savedStart = app.usageCustomStartDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedEnd = app.usageCustomEndDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasValidSaved = Self.parseIsoDay(savedStart) != nil && Self.parseIsoDay(savedEnd) != nil
+        self.customStartDate = hasValidSaved ? savedStart : defaultRange.start
+        self.customEndDate = hasValidSaved ? savedEnd : defaultRange.end
+        if app.usageCustomStartDate != self.customStartDate {
+            app.usageCustomStartDate = self.customStartDate
+        }
+        if app.usageCustomEndDate != self.customEndDate {
+            app.usageCustomEndDate = self.customEndDate
+        }
+        self.isEffortSplitMode = app.usageModelEffortSplit
         let scopeEnv = app.usageFilterScope.rawEnvironmentId
         let legacyEnv = app.usageSelectedEnvironment.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedInitialEnv = (scopeEnv != "all" || legacyEnv.isEmpty) ? scopeEnv : legacyEnv
@@ -557,13 +647,66 @@ final class UsagePage: NSObject {
         exportButton.setContentHuggingPriority(.required, for: .horizontal)
         exportButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        periodSegment.selectedSegment = app.usageSelectedPeriod
+        let initialPeriodSeg = max(0, min(periods.count - 1, app.usageSelectedPeriod))
+        if app.usageSelectedPeriod != initialPeriodSeg {
+            app.usageSelectedPeriod = initialPeriodSeg
+        }
+        periodSegment.selectedSegment = initialPeriodSeg
         periodSegment.controlSize = .regular
         periodSegment.setAccessibilityLabel(L10n.t("usage.period_a11y"))
         periodSegment.setContentHuggingPriority(.required, for: .horizontal)
         periodSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
         periodSegment.translatesAutoresizingMaskIntoConstraints = false
         periodSegment.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        startDateLabel.setContentHuggingPriority(.required, for: .horizontal)
+        startDateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        endDateLabel.setContentHuggingPriority(.required, for: .horizontal)
+        endDateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for picker in [startDatePicker, endDatePicker] {
+            picker.datePickerStyle = .textFieldAndStepper
+            picker.datePickerElements = .yearMonthDay
+            picker.controlSize = .small
+            picker.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+            picker.locale = Locale(identifier: "en_US_POSIX")
+            picker.calendar = Calendar(identifier: .gregorian)
+            picker.timeZone = .current
+            picker.isBezeled = true
+            picker.isBordered = true
+            picker.drawsBackground = true
+            picker.translatesAutoresizingMaskIntoConstraints = false
+            picker.widthAnchor.constraint(greaterThanOrEqualToConstant: 108).isActive = true
+            picker.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        }
+        startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
+        endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
+        startDatePicker.setAccessibilityLabel(L10n.t("usage.custom.start_date"))
+        endDatePicker.setAccessibilityLabel(L10n.t("usage.custom.end_date"))
+        customDateErrorLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        customDateErrorLabel.textColor = accessibleWarningColor()
+        customDateErrorLabel.lineBreakMode = .byTruncatingTail
+        customDateErrorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        customDateErrorLabel.isHidden = true
+
+        let customDateInner = horizontal([startDateLabel, startDatePicker, endDateLabel, endDatePicker, customDateErrorLabel, flexibleSpace()], spacing: 8)
+        customDateInner.alignment = .centerY
+        customDateInner.detachesHiddenViews = true
+        customDateRow.boxType = .custom
+        customDateRow.cornerRadius = 10
+        customDateRow.borderWidth = 0.5
+        customDateRow.borderColor = Design.border
+        customDateRow.fillColor = Design.subcard
+        customDateRow.enablesHoverHighlight = false
+        customDateRow.identifier = NSUserInterfaceItemIdentifier("usage-custom-date-row")
+        customDateRow.addSubview(customDateInner)
+        customDateInner.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            customDateInner.leadingAnchor.constraint(equalTo: customDateRow.leadingAnchor, constant: 12),
+            customDateInner.trailingAnchor.constraint(equalTo: customDateRow.trailingAnchor, constant: -12),
+            customDateInner.topAnchor.constraint(equalTo: customDateRow.topAnchor, constant: 7),
+            customDateInner.bottomAnchor.constraint(equalTo: customDateRow.bottomAnchor, constant: -7)
+        ])
+        customDateRow.isHidden = (periods[initialPeriodSeg] != "custom")
 
         environmentPill.setAccessibilityLabel(L10n.t("usage.env.a11y", fallback: "按环境筛选用量"))
 
@@ -623,12 +766,12 @@ final class UsagePage: NSObject {
         headerSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         headerSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
 
-        let headerActions = horizontal([periodSegment, refreshButton, exportButton], spacing: 8)
+        let headerActions = horizontal([periodSegment, refreshButton, exportButton], spacing: 6)
         headerActions.alignment = .centerY
         headerActions.setContentHuggingPriority(.required, for: .horizontal)
         headerActions.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let headerRow = horizontal([titleLabel, headerSpacer, headerActions], spacing: 12)
+        let headerRow = horizontal([titleLabel, headerSpacer, headerActions], spacing: 10)
         headerRow.alignment = .centerY
         headerRow.detachesHiddenViews = true
         headerRow.identifier = NSUserInterfaceItemIdentifier("usage-page-header")
@@ -638,6 +781,8 @@ final class UsagePage: NSObject {
         root.detachesHiddenViews = true
         root.addArrangedSubview(contextBarRow)
         root.setCustomSpacing(10, after: contextBarRow)
+        root.addArrangedSubview(customDateRow)
+        root.setCustomSpacing(10, after: customDateRow)
         root.addArrangedSubview(historicalEnvNoticeBox)
         totalTokensMetric.font = .monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
         let trendHeader = horizontal([vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 6), flexibleSpace(), trendTitleLabel])
@@ -685,6 +830,8 @@ final class UsagePage: NSObject {
 
         requestsMetric.font = .monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
         cacheRateMetric.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        speedMetric.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
+        speedMetric.stringValue = "--"
         requestDetailsButton.controlSize = .small
         let requestHeading = horizontal([text(L10n.t("usage.section.requests_cache"), size: 13, weight: .semibold), flexibleSpace(), requestDetailsButton], spacing: 8)
         requestHeading.alignment = .centerY
@@ -697,8 +844,11 @@ final class UsagePage: NSObject {
         cacheHeading.alignment = .centerY
         let cacheStats = vertical([cacheHeading, cacheTrack], spacing: 8)
         fillWidth(cacheHeading, in: cacheStats); fillWidth(cacheTrack, in: cacheStats)
+        let speedLeft = vertical([text(L10n.t("usage.section.output_speed"), size: 11.5, weight: .medium, color: .labelColor), speedDetail], spacing: 2)
+        let speedStats = horizontal([speedLeft, flexibleSpace(), speedMetric], spacing: 10)
+        speedStats.alignment = .centerY
 
-        // 当左侧费用卡因 5 行图例变高时，将额外纵向空间对称平分给「请求总数」与「缓存命中率」两个区块的上下留白，消除底部大块空白
+        // 当左侧费用卡因 5 行图例变高时，将额外纵向空间对称平分给「请求总数」「缓存命中率」与「输出速率」三个区块的上下留白，消除底部大块空白
         func makeBalancedSlot(for content: NSView) -> (host: NSView, padGuide: NSLayoutGuide) {
             let host = NSView()
             host.translatesAutoresizingMaskIntoConstraints = false
@@ -725,18 +875,30 @@ final class UsagePage: NSObject {
         }
         let requestSlot = makeBalancedSlot(for: requestStats)
         let cacheSlot = makeBalancedSlot(for: cacheStats)
+        let speedSlot = makeBalancedSlot(for: speedStats)
 
-        let requestContent = vertical([requestHeading, divider(), requestSlot.host, divider(), cacheSlot.host], spacing: 12)
+        let requestContent = vertical([requestHeading, divider(), requestSlot.host, divider(), cacheSlot.host, divider(), speedSlot.host], spacing: 12)
         for row in requestContent.arrangedSubviews { fillWidth(row, in: requestContent) }
         requestSlot.padGuide.heightAnchor.constraint(equalTo: cacheSlot.padGuide.heightAnchor).isActive = true
+        speedSlot.padGuide.heightAnchor.constraint(equalTo: requestSlot.padGuide.heightAnchor).isActive = true
         let costCard = group([donutContent], inset: 15); let requestCard = group([requestContent], inset: 15); requestCard.identifier = NSUserInterfaceItemIdentifier("requests-cache-card")
         let middle = horizontal([costCard, requestCard], spacing: 12); middle.distribution = .fill; middle.alignment = .top
         costCard.heightAnchor.constraint(equalTo: requestCard.heightAnchor).isActive = true
         costCard.widthAnchor.constraint(equalTo: requestCard.widthAnchor, multiplier: 1.12).isActive = true
         root.addArrangedSubview(middle)
+        effortModeSegment.selectedSegment = isEffortSplitMode ? 1 : 0
+        effortModeSegment.controlSize = .small
+        effortModeSegment.setAccessibilityLabel(L10n.t("usage.model_view.a11y"))
+        effortModeSegment.identifier = NSUserInterfaceItemIdentifier("usage-effort-mode-segment")
+        effortModeSegment.translatesAutoresizingMaskIntoConstraints = false
+        effortModeSegment.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        effortModeSegment.isHidden = true
         modelsBreakdownStack.orientation = .vertical; modelsBreakdownStack.alignment = .leading; modelsBreakdownStack.spacing = 14
         modelsBreakdownStack.identifier = NSUserInterfaceItemIdentifier("model-usage-list")
-        let breakdown = vertical([horizontal([text(L10n.t("usage.section.model_breakdown"), size: 13, weight: .semibold), flexibleSpace(), modelsCountLabel]), modelsBreakdownStack], spacing: 16)
+        let breakdownHeader = horizontal([text(L10n.t("usage.section.model_breakdown"), size: 13, weight: .semibold), effortModeSegment, flexibleSpace(), modelsCountLabel], spacing: 8)
+        breakdownHeader.alignment = .centerY
+        breakdownHeader.detachesHiddenViews = true
+        let breakdown = vertical([breakdownHeader, modelsBreakdownStack], spacing: 16)
         for row in breakdown.arrangedSubviews { fillWidth(row, in: breakdown) }
         let footerRow = horizontal([statusSummary], spacing: 8)
         footerRow.alignment = .centerY
@@ -755,14 +917,27 @@ final class UsagePage: NSObject {
             footerRow.bottomAnchor.constraint(equalTo: footerBox.bottomAnchor, constant: -10)
         ])
         footerBox.isHidden = true
-        root.addArrangedSubview(group([breakdown])); root.addArrangedSubview(footerBox)
+        root.addArrangedSubview(group([breakdown])); root.addArrangedSubview(weeklyReconciliationCard); root.addArrangedSubview(footerBox)
 
         view = scrollPage(root)
         super.init()
 
+        trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[initialPeriodSeg])
+        syncCustomDateRangeError()
         exportButton.target = self
         accountPopup.target = self
         accountPopup.action = #selector(accountChanged(_:))
+        startDatePicker.target = self
+        startDatePicker.action = #selector(customDatePickerChanged(_:))
+        endDatePicker.target = self
+        endDatePicker.action = #selector(customDatePickerChanged(_:))
+        effortModeSegment.target = self
+        effortModeSegment.action = #selector(effortModeChanged(_:))
+        weeklyReconciliationCard.setOuterFilterAccount(selectedAccountId)
+        weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
+        weeklyReconciliationCard.onRequestLoad = { [weak self] includeHistory in
+            self?.fetchWeeklyQuotaAttribution(includeHistory: includeHistory)
+        }
         environmentPill.onSelectScope = { [weak self] scope in
             self?.applyEnvironmentSelection(scope.rawEnvironmentId)
         }
@@ -815,6 +990,7 @@ final class UsagePage: NSObject {
             refreshEnvironmentContextBarFromCurrentState()
             syncContextBarVisibility()
         }
+        weeklyReconciliationCard.refreshPrivacyMask()
     }
 
     private func scheduleFilterFetch() {
@@ -975,12 +1151,112 @@ final class UsagePage: NSObject {
         contextBarRow.isHidden = (!showEnvPill && !showAccountPopup)
     }
 
+    private static func trendTitleForPeriod(_ period: String) -> String {
+        switch period {
+        case "today": return L10n.t("usage.trend_title.today")
+        case "7d": return L10n.t("usage.trend_title.7d")
+        case "30d": return L10n.t("usage.trend_title.30d")
+        case "all": return L10n.t("usage.trend_title.all")
+        case "custom": return L10n.t("usage.trend_title.custom")
+        default: return period
+        }
+    }
+
+    private static func optionalPositiveDoubleVal(_ dict: [String: Any], keys: [String]) -> Double? {
+        for key in keys {
+            if let num = dict[key] as? NSNumber {
+                let d = num.doubleValue
+                if d.isFinite && d > 0 { return d }
+            } else if let str = dict[key] as? String, let d = Double(str), d.isFinite && d > 0 {
+                return d
+            }
+        }
+        return nil
+    }
+
+    private func isCustomDateRangeValid() -> Bool {
+        !customStartDate.isEmpty && !customEndDate.isEmpty && customStartDate <= customEndDate
+    }
+
+    private func syncCustomDateControls() {
+        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
+        let isCustom = periods[segIdx] == "custom"
+        customDateRow.isHidden = !isCustom
+        syncCustomDateRangeError()
+    }
+
+    private func syncCustomDateRangeError() {
+        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
+        guard periods[segIdx] == "custom" else {
+            customDateErrorLabel.stringValue = ""
+            customDateErrorLabel.isHidden = true
+            return
+        }
+        if isCustomDateRangeValid() {
+            customDateErrorLabel.stringValue = ""
+            customDateErrorLabel.isHidden = true
+        } else {
+            customDateErrorLabel.stringValue = L10n.t("usage.custom.invalid_range")
+            customDateErrorLabel.isHidden = false
+        }
+    }
+
+    private func resolvedExternalWeeklyHint() -> [String: Any]? {
+        let accounts = app.cachedAccounts
+        if selectedAccountId != "all" {
+            if let acc = accounts.first(where: { ($0["id"] as? String) == selectedAccountId }),
+               let hint = acc["weeklyOtherClientHint"] as? [String: Any],
+               hint["hasConfirmedOther"] as? Bool == true {
+                return hint
+            }
+            return nil
+        }
+        var bestHint: [String: Any]?
+        var bestPct = 0.0
+        for acc in accounts {
+            guard let hint = acc["weeklyOtherClientHint"] as? [String: Any],
+                  hint["hasConfirmedOther"] as? Bool == true else { continue }
+            let pct = doubleVal(hint, "confirmedOtherPct")
+            if pct > bestPct {
+                bestPct = pct
+                bestHint = hint
+            }
+        }
+        return bestHint
+    }
+
+    private func fetchWeeklyQuotaAttribution(includeHistory: Bool) {
+        weeklyFetchGeneration &+= 1
+        let gen = weeklyFetchGeneration
+        weeklyReconciliationCard.setLoading(true)
+        var payload: [String: Any] = ["command": "weekly_quota_usage", "includeHistory": includeHistory]
+        if selectedAccountId != "all" {
+            payload["accountId"] = selectedAccountId
+        }
+        app.bridge.send(payload) { [weak self] response in
+            guard let self, gen == self.weeklyFetchGeneration else { return }
+            self.weeklyReconciliationCard.setLoading(false)
+            switch response {
+            case .failure(let error):
+                self.weeklyReconciliationCard.applyPayload(
+                    self.weeklyReconciliationCard.accounts,
+                    includeHistory: includeHistory,
+                    errorMessage: error.localizedDescription
+                )
+            case .success(let value):
+                let accounts = (value["accounts"] as? [[String: Any]]) ?? []
+                self.weeklyReconciliationCard.applyPayload(accounts, includeHistory: includeHistory, errorMessage: nil)
+            }
+        }
+    }
+
     func applyExternalFilter(period: Int? = nil, environmentId: String? = nil) {
         if let period {
             let clamped = max(0, min(periods.count - 1, period))
             periodSegment.selectedSegment = clamped
             app.usageSelectedPeriod = clamped
-            trendTitleLabel.stringValue = clamped == 0 ? L10n.t("usage.trend_title.today") : (clamped == 1 ? L10n.t("usage.trend_title.7d") : (clamped == 2 ? L10n.t("usage.trend_title.30d") : L10n.t("usage.trend_title.all")))
+            trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[clamped])
+            syncCustomDateControls()
         }
         if let environmentId {
             let trimmed = environmentId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1005,11 +1281,62 @@ final class UsagePage: NSObject {
     }
 
     @objc func periodChanged(_ sender: DesignSegmentedControl) {
-        app.usageSelectedPeriod = sender.selectedSegment
         let segIdx = max(0, min(periods.count - 1, sender.selectedSegment))
-        trendTitleLabel.stringValue = segIdx == 0 ? L10n.t("usage.trend_title.today") : (segIdx == 1 ? L10n.t("usage.trend_title.7d") : (segIdx == 2 ? L10n.t("usage.trend_title.30d") : L10n.t("usage.trend_title.all")))
+        app.usageSelectedPeriod = segIdx
+        trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[segIdx])
+        if periods[segIdx] == "custom", customStartDate.isEmpty || customEndDate.isEmpty {
+            let def = Self.defaultCustomDateRange()
+            customStartDate = def.start
+            customEndDate = def.end
+            startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
+            endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
+            app.usageCustomStartDate = customStartDate
+            app.usageCustomEndDate = customEndDate
+        }
+        syncCustomDateControls()
         lastFallbackRefetchKey = ""
+        if periods[segIdx] == "custom" && !isCustomDateRangeValid() {
+            pendingFilterFetchGeneration &+= 1
+            requestGeneration += 1
+            loading = false
+            refreshButton.setBusy(false, available: app.reachable)
+            syncExportButtonState(for: periods[segIdx], environmentId: selectedEnvironmentId, accountId: selectedAccountId)
+            return
+        }
         scheduleFilterFetch()
+    }
+
+    @objc func customDatePickerChanged(_ sender: NSDatePicker) {
+        customStartDate = Self.isoDayString(from: startDatePicker.dateValue)
+        customEndDate = Self.isoDayString(from: endDatePicker.dateValue)
+        app.usageCustomStartDate = customStartDate
+        app.usageCustomEndDate = customEndDate
+        syncCustomDateRangeError()
+        guard periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))] == "custom" else { return }
+        lastFallbackRefetchKey = ""
+        renderedSnapshotKey = ""
+        if !isCustomDateRangeValid() {
+            pendingFilterFetchGeneration &+= 1
+            requestGeneration += 1
+            loading = false
+            refreshButton.setBusy(false, available: app.reachable)
+            syncExportButtonState(for: "custom", environmentId: selectedEnvironmentId, accountId: selectedAccountId)
+            return
+        }
+        scheduleFilterFetch()
+    }
+
+    @objc func effortModeChanged(_ sender: DesignSegmentedControl) {
+        let split = sender.selectedSegment == 1
+        guard split != isEffortSplitMode else { return }
+        isEffortSplitMode = split
+        app.usageModelEffortSplit = split
+        guard !latestReport.isEmpty else { return }
+        let summary = latestReport["summary"] as? [String: Any] ?? [:]
+        let total = intVal(summary, "totalTokens")
+        let usd = doubleVal(summary, "estimatedUsd")
+        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
+        updateChartsAndBreakdown(summary: summary, value: latestReport, segIdx: segIdx, totalTokens: total, totalUsd: usd)
     }
 
     @objc func accountChanged(_ sender: NSPopUpButton) {
@@ -1027,20 +1354,29 @@ final class UsagePage: NSObject {
         guard normalized != selectedAccountId else { return }
         selectedAccountId = normalized
         app.usageSelectedAccount = normalized
+        weeklyReconciliationCard.setOuterFilterAccount(normalized)
+        weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         syncContextBarVisibility()
         lastFallbackRefetchKey = ""
         renderedSnapshotKey = ""
         scheduleFilterFetch()
+        if weeklyReconciliationCard.isExpanded {
+            fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
+        }
     }
 
     @objc func refreshUsage() {
         guard !loading else { return }
         lastFallbackRefetchKey = ""
         fetch(force: true)
+        if weeklyReconciliationCard.isExpanded {
+            fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
+        }
     }
 
     /// E02: 仅在数据/时间范围/任务状态变化或距上次刷新 ≥15s 时重新拉取；hover 与滚动不再每 3 秒被打断。
     func update(force: Bool = false) {
+        weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         let appEnv = app.usageFilterScope.rawEnvironmentId
         if appEnv != selectedEnvironmentId {
             selectedEnvironmentId = appEnv
@@ -1054,6 +1390,9 @@ final class UsagePage: NSObject {
         if force {
             pendingFilterFetchGeneration &+= 1
             fetch(force: true, interruptInFlight: true)
+            if weeklyReconciliationCard.isExpanded {
+                fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
+            }
             return
         }
         guard !loading else { return }
@@ -1065,7 +1404,9 @@ final class UsagePage: NSObject {
 
     private func metricsKeyForCurrentPeriod() -> String {
         let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
-        return "\(periods[segIdx])_\(selectedEnvironmentId)_\(selectedAccountId)_\(app.activeAccountId)_\(app.statusValue.activeAccountEmail)_\(app.statusValue.remoteSyncRevision)_\(app.reachable)"
+        let period = periods[segIdx]
+        let dateSuffix = period == "custom" ? "_\(customStartDate)_\(customEndDate)" : ""
+        return "\(period)\(dateSuffix)_\(selectedEnvironmentId)_\(selectedAccountId)_\(app.activeAccountId)_\(app.statusValue.activeAccountEmail)_\(app.statusValue.remoteSyncRevision)_\(app.reachable)"
     }
 
     private func formatCompactTokens(_ count: Int) -> String {
@@ -1081,8 +1422,16 @@ final class UsagePage: NSObject {
         let envId = environmentId ?? selectedEnvironmentId
         let accId = accountId ?? selectedAccountId
         let summary = latestReport["summary"] as? [String: Any] ?? [:]
+        let invalidCustom = (period == "custom" && !isCustomDateRangeValid())
         exportButton.isEnabled = !loading
-            && UsageQueryIdentity(period: period, environmentId: envId, accountId: accId).matches(latestReport)
+            && !invalidCustom
+            && UsageQueryIdentity(
+                period: period,
+                environmentId: envId,
+                accountId: accId,
+                customStartDate: customStartDate,
+                customEndDate: customEndDate
+            ).matches(latestReport)
             && latestReport["snapshotId"] != nil
             && (summary["availability"] as? String) != "unavailable"
     }
@@ -1095,10 +1444,25 @@ final class UsagePage: NSObject {
         let period = periods[segIdx]
         let requestedEnv = selectedEnvironmentId
         let requestedAcc = selectedAccountId
-        let isDefaultAllFilter = (requestedEnv == "all" && requestedAcc == "all")
-        let cacheKey = isDefaultAllFilter ? period : "\(period)|env=\(requestedEnv)|acc=\(requestedAcc)"
-        let identity = UsageQueryIdentity(period: period, environmentId: requestedEnv, accountId: requestedAcc)
-        trendTitleLabel.stringValue = segIdx == 0 ? L10n.t("usage.trend_title.today") : (segIdx == 1 ? L10n.t("usage.trend_title.7d") : (segIdx == 2 ? L10n.t("usage.trend_title.30d") : L10n.t("usage.trend_title.all")))
+        let reqStart = period == "custom" ? customStartDate : ""
+        let reqEnd = period == "custom" ? customEndDate : ""
+        trendTitleLabel.stringValue = Self.trendTitleForPeriod(period)
+        syncCustomDateControls()
+        if period == "custom" && !isCustomDateRangeValid() {
+            loading = false
+            refreshButton.setBusy(false, available: app.reachable)
+            syncExportButtonState(for: period, environmentId: requestedEnv, accountId: requestedAcc)
+            return
+        }
+        let periodToken = period == "custom" ? "\(period):\(reqStart)..\(reqEnd)" : period
+        let cacheKey = (requestedEnv == "all" && requestedAcc == "all") ? periodToken : "\(periodToken)|env=\(requestedEnv)|acc=\(requestedAcc)"
+        let identity = UsageQueryIdentity(
+            period: period,
+            environmentId: requestedEnv,
+            accountId: requestedAcc,
+            customStartDate: reqStart,
+            customEndDate: reqEnd
+        )
         if !force, let preloaded = app.cachedUsageReportsByPeriod[cacheKey], !identity.matches(latestReport), identity.matches(preloaded) {
             applyUsagePayload(preloaded, period: period, segIdx: segIdx, requestKey: requestKey, environmentId: requestedEnv, accountId: requestedAcc)
             if selectedEnvironmentId != requestedEnv || selectedAccountId != requestedAcc {
@@ -1111,14 +1475,25 @@ final class UsagePage: NSObject {
         refreshButton.setBusy(true, available: app.reachable)
         exportButton.isEnabled = false
 
-        app.fetchUsageSummary(period: period, environmentId: requestedEnv, accountId: requestedAcc, force: force, allowCached: !force) { [weak self, weak app = self.app] response in
+        app.fetchUsageSummary(
+            period: period,
+            environmentId: requestedEnv,
+            accountId: requestedAcc,
+            startDate: period == "custom" ? reqStart : nil,
+            endDate: period == "custom" ? reqEnd : nil,
+            force: force,
+            allowCached: !force
+        ) { [weak self, weak app = self.app] response in
             guard let self, let _ = app else { return }
             guard gen == self.requestGeneration else { return }
             self.loading = false
             self.refreshButton.setBusy(false, available: self.app.reachable)
             self.lastFetchTime = Date()
             let currentPeriod = self.periods[max(0, min(self.periods.count - 1, self.periodSegment.selectedSegment))]
-            if currentPeriod != period || self.selectedEnvironmentId != requestedEnv || self.selectedAccountId != requestedAcc {
+            if currentPeriod != period
+                || (period == "custom" && (reqStart != self.customStartDate || reqEnd != self.customEndDate))
+                || self.selectedEnvironmentId != requestedEnv
+                || self.selectedAccountId != requestedAcc {
                 self.fetch(force: force, interruptInFlight: true)
                 return
             }
@@ -1136,6 +1511,7 @@ final class UsagePage: NSObject {
                     case "7d": localizedOldPeriod = L10n.t("usage.period.7d")
                     case "30d": localizedOldPeriod = L10n.t("usage.period.30d")
                     case "all": localizedOldPeriod = L10n.t("usage.period.all")
+                    case "custom": localizedOldPeriod = L10n.t("usage.period.custom")
                     default: localizedOldPeriod = rawOldPeriod
                     }
                     self.statusSummary.stringValue = L10n.t("usage.error.read_keep_cached", ["period": localizedOldPeriod, "error": error.localizedDescription])
@@ -1200,7 +1576,13 @@ final class UsagePage: NSObject {
         guard didFallback else { return false }
         let reportPeriod = (value["period"] as? String)
             ?? periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
-        return !UsageQueryIdentity(period: reportPeriod, environmentId: selectedEnvironmentId, accountId: selectedAccountId).matches(value)
+        return !UsageQueryIdentity(
+            period: reportPeriod,
+            environmentId: selectedEnvironmentId,
+            accountId: selectedAccountId,
+            customStartDate: customStartDate,
+            customEndDate: customEndDate
+        ).matches(value)
     }
 
     private func syncHistoricalEnvNotice(items: [EnvironmentContextPill.Item], available: Bool) {
@@ -1242,6 +1624,8 @@ final class UsagePage: NSObject {
             historicalEnvNoticeBox.isHidden = true
         }
         for label in [totalTokensMetric, usdMetric, cacheRateMetric, requestsMetric] { label.stringValue = "—" }
+        speedMetric.stringValue = "--"
+        speedDetail.stringValue = L10n.t("usage.speed.no_samples")
         costStatusBadge.isHidden = true
         tokensDetail.stringValue = L10n.t("usage.unavailable.tokens")
         usdDetail.stringValue = L10n.t("usage.unavailable.cost")
@@ -1250,7 +1634,9 @@ final class UsagePage: NSObject {
         requestsDetail.stringValue = L10n.t("usage.unavailable.requests")
         cacheRateDetail.stringValue = L10n.t("usage.unavailable.cache")
         cacheTrack.update(percent: .nan)
-        modelRows = []; trendChart.points = []; donutChart.slices = []
+        modelRows = []; effortModelRows = []; hasThinkingEffortVariants = false
+        effortModeSegment.isHidden = true
+        trendChart.points = []; donutChart.slices = []
         donutChart.isHidden = true
         donutLegendStack.arrangedSubviews.forEach { donutLegendStack.removeArrangedSubview($0); $0.removeFromSuperview() }
         modelsCountLabel.stringValue = ""
@@ -1260,7 +1646,14 @@ final class UsagePage: NSObject {
     func applyUsagePayload(_ value: [String: Any], period: String, segIdx: Int, requestKey: String, environmentId: String? = nil, accountId: String? = nil) {
         let expectedEnv = environmentId ?? selectedEnvironmentId
         let expectedAcc = accountId ?? selectedAccountId
-        guard UsageQueryIdentity(period: period, environmentId: expectedEnv, accountId: expectedAcc).matches(value) else {
+        let identity = UsageQueryIdentity(
+            period: period,
+            environmentId: expectedEnv,
+            accountId: expectedAcc,
+            customStartDate: customStartDate,
+            customEndDate: customEndDate
+        )
+        guard identity.matches(value) else {
             self.statusSummary.stringValue = L10n.t("usage.error.period_mismatch")
             self.statusSummary.textColor = accessibleWarningColor()
             self.footerBox.isHidden = false
@@ -1270,12 +1663,14 @@ final class UsagePage: NSObject {
         }
         self.metricsKey = requestKey
         self.latestReport = value
-        self.latestReportIdentity = UsageQueryIdentity(period: period, environmentId: expectedEnv, accountId: expectedAcc)
+        self.latestReportIdentity = identity
         let summary = value["summary"] as? [String: Any] ?? [:]
         // Request state is independent of chart identity: a successful retry must
         // clear the old error even when the data snapshot itself did not change.
         self.updateReadStatus(summary)
         let didFallbackFilter = self.updateFilterBar(from: value)
+        self.weeklyReconciliationCard.setOuterFilterAccount(self.selectedAccountId)
+        self.weeklyReconciliationCard.updateExternalHint(self.resolvedExternalWeeklyHint())
         if didFallbackFilter {
             let fallbackKey = "\(period)|\(expectedEnv)|\(expectedAcc)->\(self.selectedEnvironmentId)|\(self.selectedAccountId)"
             if self.lastFallbackRefetchKey != fallbackKey {
@@ -1293,7 +1688,12 @@ final class UsagePage: NSObject {
         let total = intVal(summary, "totalTokens")
         let isUnavailable = (summary["availability"] as? String) == "unavailable"
         let envFingerprint = UsageFilterSupport.breakdownFingerprint(breakdown, environments: envs)
-        let snapshotKey = "\(value["snapshotId"] ?? ""):\(period):\(expectedEnv):\(expectedAcc):\(summary["availability"] ?? ""):\(summary["failedDatabasesCount"] ?? 0):\(summary["skippedLargeRecords"] ?? 0):\(summary["unknownTimeRecords"] ?? 0):\(total):\(envFingerprint)"
+        let rawTpsKey = (Self.optionalPositiveDoubleVal(summary, keys: ["medianOutputTps", "median_output_tps"])
+            ?? Self.optionalPositiveDoubleVal(value, keys: ["medianOutputTps", "median_output_tps"])).map { String(format: "%.1f", $0) } ?? "nil"
+        let speedCountKey = intVal(summary, "speedSampleCount", fallback: intVal(summary, "speed_sample_count", fallback: intVal(value, "speedSampleCount", fallback: intVal(value, "speed_sample_count"))))
+        let customRangeKey = period == "custom" ? ":\(customStartDate)..\(customEndDate)" : ""
+        let rawHasEffortFlag = (value["hasThinkingEffortVariants"] as? Bool) ?? (value["has_thinking_effort_variants"] as? Bool)
+        let snapshotKey = "\(value["snapshotId"] ?? ""):\(period)\(customRangeKey):\(expectedEnv):\(expectedAcc):\(summary["availability"] ?? ""):\(summary["failedDatabasesCount"] ?? 0):\(summary["skippedLargeRecords"] ?? 0):\(summary["unknownTimeRecords"] ?? 0):\(total):\(rawTpsKey):\(speedCountKey):\(rawHasEffortFlag ?? false):\(envFingerprint)"
         if !snapshotKey.hasPrefix(":") && snapshotKey == self.renderedSnapshotKey {
             self.syncExportButtonState(for: period, environmentId: expectedEnv, accountId: expectedAcc)
             return
@@ -1325,6 +1725,14 @@ final class UsagePage: NSObject {
         self.tokensDetail.stringValue = baseTokensSummary
         let rawRows = (value["byModel"] as? [[String: Any]]) ?? (value["models"] as? [[String: Any]]) ?? []
         let rows = ModelUsageFold.sortByUsage(ModelUsageFold.foldThinkingVariants(rawRows))
+        let rawEffortRows = (value["byModelEffort"] as? [[String: Any]]) ?? (value["by_model_effort"] as? [[String: Any]]) ?? []
+        let detectedVariants = rawEffortRows.contains {
+            UsageMetricsPresentation.thinkingEffortDisplayLabel(($0["thinkingEffort"] as? String) ?? ($0["thinking_effort"] as? String)) != nil
+        }
+        self.hasThinkingEffortVariants = rawHasEffortFlag ?? detectedVariants
+        self.effortModelRows = rawEffortRows.isEmpty ? rows : ModelUsageFold.sortByUsage(rawEffortRows)
+        self.effortModeSegment.isHidden = !self.hasThinkingEffortVariants
+        self.effortModeSegment.selectedSegment = self.isEffortSplitMode ? 1 : 0
         let pricedCount = (summary["pricedModels"] as? Int) ?? (summary["priced_models"] as? Int) ?? (value["pricedModels"] as? Int) ?? 0
         let unpricedCount = (summary["unpricedModels"] as? Int) ?? (summary["unpriced_models"] as? Int) ?? (value["unpricedModels"] as? Int) ?? 0
         let costSummary = UsageMetricsPresentation.evaluateCost(
@@ -1353,6 +1761,23 @@ final class UsagePage: NSObject {
         self.requestsMetric.stringValue = L10n.t("usage.requests.value", ["count": InterfaceText.formatInteger(requests)])
         let avgIn = requests > 0 ? total / requests : 0
         self.requestsDetail.stringValue = requests > 0 ? L10n.t("usage.requests.avg_per_call", ["count": self.formatCompactTokens(avgIn)]) : L10n.t("usage.requests.none")
+
+        let medianTps = Self.optionalPositiveDoubleVal(summary, keys: ["medianOutputTps", "median_output_tps"])
+            ?? Self.optionalPositiveDoubleVal(value, keys: ["medianOutputTps", "median_output_tps"])
+        let speedSamples = intVal(
+            summary,
+            "speedSampleCount",
+            fallback: intVal(summary, "speed_sample_count", fallback: intVal(value, "speedSampleCount", fallback: intVal(value, "speed_sample_count")))
+        )
+        if let speedText = UsageMetricsPresentation.formatOutputTps(medianTps) {
+            self.speedMetric.stringValue = speedText
+            self.speedDetail.stringValue = speedSamples > 0
+                ? L10n.t("usage.speed.median_desc", ["count": InterfaceText.formatInteger(speedSamples)])
+                : ""
+        } else {
+            self.speedMetric.stringValue = "--"
+            self.speedDetail.stringValue = L10n.t("usage.speed.no_samples")
+        }
 
         self.updateReadStatus(summary, foldedUnpricedCount: effectiveUnpricedCount)
 
@@ -1443,11 +1868,44 @@ final class UsagePage: NSObject {
         if let rows = (value["byModel"] as? [[String: Any]]) ?? (value["models"] as? [[String: Any]]) {
             self.modelRows = ModelUsageFold.sortByUsage(ModelUsageFold.foldThinkingVariants(rows))
         }
+        if let rawEffort = (value["byModelEffort"] as? [[String: Any]]) ?? (value["by_model_effort"] as? [[String: Any]]) {
+            let detected = rawEffort.contains {
+                UsageMetricsPresentation.thinkingEffortDisplayLabel(($0["thinkingEffort"] as? String) ?? ($0["thinking_effort"] as? String)) != nil
+            }
+            let backendFlag = (value["hasThinkingEffortVariants"] as? Bool) ?? (value["has_thinking_effort_variants"] as? Bool)
+            self.hasThinkingEffortVariants = backendFlag ?? detected
+            self.effortModelRows = rawEffort.isEmpty ? self.modelRows : ModelUsageFold.sortByUsage(rawEffort)
+            self.effortModeSegment.isHidden = !self.hasThinkingEffortVariants
+        }
+        let showEffortSplit = hasThinkingEffortVariants && isEffortSplitMode
+        let activeRows = showEffortSplit ? effortModelRows : modelRows
+
         // 1. 更新趋势柱状图
-        if segIdx == 0 {
+        let resolvedPeriod = periods[max(0, min(periods.count - 1, segIdx))]
+        if resolvedPeriod == "today" {
             let hourly = (value["todayHourly"] as? [[String: Any]]) ?? (summary["today_hourly"] as? [[String: Any]]) ?? []
             let pts = UsageTrendChartView.todayPoints(hourly)
             trendChart.points = pts
+        } else if resolvedPeriod == "custom" {
+            let customRange = (value["customRange"] as? [String: Any]) ?? (value["custom_range"] as? [String: Any])
+            let resolvedStart = ((customRange?["startDate"] as? String) ?? (customRange?["start_date"] as? String) ?? customStartDate)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isSingleDay = (customRange?["isSingleDay"] as? Bool)
+                ?? (customRange?["is_single_day"] as? Bool)
+                ?? (!customStartDate.isEmpty && customStartDate == customEndDate)
+            if isSingleDay {
+                let hourly = (value["todayHourly"] as? [[String: Any]]) ?? (summary["today_hourly"] as? [[String: Any]]) ?? []
+                let isToday = resolvedStart == Self.isoDayString(from: Date())
+                trendChart.points = UsageTrendChartView.hourlyPoints(hourly, isToday: isToday, datePrefix: resolvedStart.isEmpty ? nil : resolvedStart)
+            } else {
+                let daily = (value["dailyTrends"] as? [[String: Any]]) ?? (summary["daily_trends"] as? [[String: Any]]) ?? []
+                trendChart.points = daily.map { d in
+                    let dateStr = (d["date"] as? String) ?? ""
+                    let shortDate = dateStr.count >= 10 ? String(dateStr.suffix(5)) : dateStr
+                    let t = (d["total_tokens"] as? Int) ?? (d["totalTokens"] as? Int) ?? 0
+                    return .init(label: shortDate, tokens: t)
+                }
+            }
         } else {
             let daily = (value["dailyTrends"] as? [[String: Any]]) ?? (summary["daily_trends"] as? [[String: Any]]) ?? []
             // segIdx == 1: 7天; segIdx == 2: 30天; segIdx == 3: 全部 (展示完整 30 天或更长历史，杜绝被截成14天)
@@ -1474,7 +1932,7 @@ final class UsagePage: NSObject {
         var slices: [ModelDonutChartView.Slice] = []
 
         // 先筛选已计价且有费用的模型，按费用降序排序
-        let pricedModels = modelRows.filter {
+        let pricedModels = activeRows.filter {
             let mUsd = doubleVal($0, "estimatedUsd", fallback: doubleVal($0, "estimated_usd"))
             let isPriced = (($0["priced"] as? Bool) ?? (mUsd > 0)) || ($0["partiallyPriced"] as? Bool == true)
             return isPriced && mUsd > 0
@@ -1494,7 +1952,10 @@ final class UsagePage: NSObject {
         var otherCount = 0
 
         for (idx, item) in pricedModels.enumerated() {
-            let name = InterfaceText.localizedModelLabel(item["model"] as? String)
+            let baseName = InterfaceText.localizedModelLabel(item["model"] as? String)
+            let effortRaw = showEffortSplit ? ((item["thinkingEffort"] as? String) ?? (item["thinking_effort"] as? String)) : nil
+            let effortLabel = UsageMetricsPresentation.thinkingEffortDisplayLabel(effortRaw)
+            let name = effortLabel.map { "\(baseName) (\($0))" } ?? baseName
             let mUsd = doubleVal(item, "estimatedUsd", fallback: doubleVal(item, "estimated_usd"))
             let mTokens = intVal(item, "totalTokens", fallback: intVal(item, "total_tokens"))
             if idx < topCount || pricedModels.count <= 5 {
@@ -1553,7 +2014,7 @@ final class UsagePage: NSObject {
         }
 
         if slices.isEmpty {
-            let zeroHint = modelRows.isEmpty ? L10n.t("usage.donut.empty_calls") : modelRows.contains(where: { $0["priced"] as? Bool == true }) ? L10n.t("usage.donut.zero_cost") : L10n.t("usage.donut.no_pricing")
+            let zeroHint = activeRows.isEmpty ? L10n.t("usage.donut.empty_calls") : activeRows.contains(where: { $0["priced"] as? Bool == true }) ? L10n.t("usage.donut.zero_cost") : L10n.t("usage.donut.no_pricing")
             donutLegendStack.addArrangedSubview(text(zeroHint, size: 12, color: .secondaryLabelColor))
         }
         donutChart.isHidden = slices.isEmpty
@@ -1562,25 +2023,27 @@ final class UsagePage: NSObject {
         let topModelName = topSlices.first?.name ?? L10n.t("usage.donut.none_model")
         let topPct = topSlices.first.map { slice in effectiveTotalUsd > 0 ? Int(round((slice.usd / effectiveTotalUsd) * 100)) : 0 } ?? 0
         donutChart.setAccessibilityElement(true)
-        donutChart.setAccessibilityLabel(pricedModels.isEmpty && !modelRows.isEmpty ? L10n.t("usage.donut.a11y_unpriced") : L10n.t("usage.donut.a11y_summary", ["total": self.formatUsd(effectiveTotalUsd), "model": topModelName, "pct": topPct]))
+        donutChart.setAccessibilityLabel(pricedModels.isEmpty && !activeRows.isEmpty ? L10n.t("usage.donut.a11y_unpriced") : L10n.t("usage.donut.a11y_summary", ["total": self.formatUsd(effectiveTotalUsd), "model": topModelName, "pct": topPct]))
 
         // Visible summaries use real model metrics.
         modelsBreakdownStack.arrangedSubviews.forEach {
             modelsBreakdownStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        modelsCountLabel.stringValue = modelRows.isEmpty ? "" : L10n.t("usage.models.count", ["count": modelRows.count])
+        modelsCountLabel.stringValue = activeRows.isEmpty ? "" : L10n.t("usage.models.count", ["count": activeRows.count])
 
-        guard !modelRows.isEmpty else {
+        guard !activeRows.isEmpty else {
             let empty = vertical([symbol("chart.bar.doc.horizontal", size: 22, color: Design.secondary), text(L10n.t("usage.models.empty"), size: 13, color: Design.secondary)], spacing: 10)
             empty.alignment = .centerX; empty.heightAnchor.constraint(greaterThanOrEqualToConstant: 90).isActive = true
             modelsBreakdownStack.addArrangedSubview(empty); fillWidth(empty, in: modelsBreakdownStack)
             return
         }
 
-        for item in modelRows {
+        for item in activeRows {
             let name = InterfaceText.localizedModelLabel(item["model"] as? String)
             let rawModelId = (item["modelId"] as? String) ?? (item["model_id"] as? String)
+            let effortRaw = showEffortSplit ? ((item["thinkingEffort"] as? String) ?? (item["thinking_effort"] as? String)) : nil
+            let itemTps = Self.optionalPositiveDoubleVal(item, keys: ["medianOutputTps", "median_output_tps", "outputTps", "output_tps"])
             let mTokens = intVal(item, "totalTokens", fallback: intVal(item, "total_tokens"))
             let mIn = intVal(item, "promptTokens", fallback: intVal(item, "input_tokens"))
             let mOut = intVal(item, "candidatesTokens", fallback: intVal(item, "output_tokens"))
@@ -1598,7 +2061,20 @@ final class UsagePage: NSObject {
                 usdStr = mTokens > 0 ? L10n.t("menu_panel.usage.unpriced") : "$0.00"
             }
             if item["partiallyPriced"] as? Bool == true { usdStr = L10n.t("usage.models.partial_prefix") + usdStr }
-            let row = ModelUsageRow(name: name, rawModelId: rawModelId, tokens: formatCompactTokens(mTokens), input: formatCompactTokens(mIn), output: formatCompactTokens(mOut), requests: mReq, cost: usdStr, share: sharePct, shareText: shareText, isUnpriced: isItemUnpriced)
+            let row = ModelUsageRow(
+                name: name,
+                rawModelId: rawModelId,
+                tokens: formatCompactTokens(mTokens),
+                input: formatCompactTokens(mIn),
+                output: formatCompactTokens(mOut),
+                requests: mReq,
+                cost: usdStr,
+                share: sharePct,
+                shareText: shareText,
+                isUnpriced: isItemUnpriced,
+                thinkingEffort: effortRaw,
+                medianOutputTps: itemTps
+            )
             if !modelsBreakdownStack.arrangedSubviews.isEmpty {
                 let line = divider(); modelsBreakdownStack.addArrangedSubview(line); fillWidth(line, in: modelsBreakdownStack)
             }
@@ -1608,17 +2084,26 @@ final class UsagePage: NSObject {
 
     @objc func showLog() {
         guard let window = app.window, window.activeSheetWindow == nil else { return }
+        let selectedPeriod = periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
         let controller = UsageLogController(
             app: app,
-            period: periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))],
+            period: selectedPeriod,
             environmentId: selectedEnvironmentId,
-            accountId: selectedAccountId
+            accountId: selectedAccountId,
+            customStartDate: selectedPeriod == "custom" ? customStartDate : nil,
+            customEndDate: selectedPeriod == "custom" ? customEndDate : nil
         )
         logController = controller; controller.show(in: window) { [weak self] in self?.logController = nil }
     }
     @objc func exportUsage() {
         let selected = periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
-        let identity = UsageQueryIdentity(period: selected, environmentId: selectedEnvironmentId, accountId: selectedAccountId)
+        let identity = UsageQueryIdentity(
+            period: selected,
+            environmentId: selectedEnvironmentId,
+            accountId: selectedAccountId,
+            customStartDate: customStartDate,
+            customEndDate: customEndDate
+        )
         guard !loading, exportButton.isEnabled, identity.matches(latestReport), latestReport["snapshotId"] != nil, let window = app.window else { return }
         var snapshot = latestReport
         if snapshot["environmentId"] == nil { snapshot["environmentId"] = selectedEnvironmentId }
@@ -1628,6 +2113,9 @@ final class UsagePage: NSObject {
         }
         if snapshot["selectedAccountId"] == nil && snapshot["selected_account_id"] == nil {
             snapshot["selectedAccountId"] = selectedAccountId
+        }
+        if selected == "custom", snapshot["customRange"] == nil && snapshot["custom_range"] == nil {
+            snapshot["customRange"] = ["startDate": customStartDate, "endDate": customEndDate]
         }
         saveUsageJSON(snapshot, name: L10n.t("usage.models.export_filename", ["period": selected]), window: window, app: app)
     }

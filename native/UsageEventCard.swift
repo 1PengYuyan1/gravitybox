@@ -91,9 +91,11 @@ private final class UsageLocalTagBadge: NSView {
 
 final class UsageEventCard: NSView {
     let modelLabel = text("", size: 12, weight: .semibold)
+    let effortBadge = ThinkingEffortBadge()
     let sshTag = SshHostTagBadge(scale: .compact, showStatusDot: false)
     private let localBadge = UsageLocalTagBadge()
     let accountLabel = text("", size: 10.5, color: Design.secondary)
+    let speedLabel = text("", size: 10.5, color: Design.secondary)
     let timeLabel = text("", size: 10.5, color: Design.secondary)
     let inputLabel = text("", size: 11, weight: .medium)
     let outputLabel = text("", size: 11, weight: .medium)
@@ -164,6 +166,12 @@ final class UsageEventCard: NSView {
         accountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         accountLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
+        speedLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        speedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        speedLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        speedLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        speedLabel.isHidden = true
+
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -176,7 +184,7 @@ final class UsageEventCard: NSView {
             row.alignment = .centerY
             return row
         }
-        let heading = horizontal([modelIcon, modelLabel, sshTag, localBadge, accountLabel, flexibleSpace(), timeLabel], spacing: 6)
+        let heading = horizontal([modelIcon, modelLabel, effortBadge, sshTag, localBadge, accountLabel, flexibleSpace(), speedLabel, timeLabel], spacing: 6)
         heading.setCustomSpacing(8, after: modelIcon)
         heading.alignment = .centerY
         heading.detachesHiddenViews = true
@@ -223,6 +231,9 @@ final class UsageEventCard: NSView {
     override func prepareForReuse() {
         super.prepareForReuse()
         setHovered(false, animated: false)
+        effortBadge.update(nil)
+        speedLabel.stringValue = ""
+        speedLabel.isHidden = true
         sshTag.isHidden = true
         localBadge.isHidden = true
         accountLabel.isHidden = true
@@ -272,6 +283,16 @@ final class UsageEventCard: NSView {
             enableTextCopy(modelLabel, value: copyId, title: L10n.t("overview.copy_model_id"))
         } else {
             modelLabel.menu = nil
+        }
+        let rawEffort = ((event["thinking_effort"] as? String) ?? (event["thinkingEffort"] as? String))
+        effortBadge.update(rawEffort)
+        let rawTps = doubleVal(event, "output_tps", fallback: doubleVal(event, "outputTps", fallback: -1))
+        if let speedText = UsageMetricsPresentation.formatOutputTps(rawTps > 0 ? rawTps : nil) {
+            speedLabel.stringValue = speedText
+            speedLabel.isHidden = false
+        } else {
+            speedLabel.stringValue = ""
+            speedLabel.isHidden = true
         }
         let stamp = doubleVal(event,"timestamp_seconds")
         timeLabel.stringValue = stamp > 0 ? Self.dateFormat.string(from:Date(timeIntervalSince1970:stamp)) : L10n.t("usage_event.time_unknown")

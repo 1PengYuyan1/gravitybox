@@ -94,13 +94,16 @@ extension Assistant {
         }
     }
 
-    func fetchUsageSummary(period: String, environmentId: String? = nil, accountId: String? = nil, force: Bool = false, allowCached: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
+    func fetchUsageSummary(period: String, environmentId: String? = nil, accountId: String? = nil, startDate: String? = nil, endDate: String? = nil, force: Bool = false, allowCached: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
         let trimmedEnv = environmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedEnv = trimmedEnv.isEmpty ? "all" : trimmedEnv
         let trimmedAcc = accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedAcc = trimmedAcc.isEmpty ? "all" : trimmedAcc
-        let isDefaultAllFilter = (resolvedEnv == "all" && resolvedAcc == "all")
-        let cacheKey = isDefaultAllFilter ? period : "\(period)|env=\(resolvedEnv)|acc=\(resolvedAcc)"
+        let customS = (startDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let customE = (endDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let periodToken = period == "custom" ? "\(period):\(customS)..\(customE)" : period
+        let isDefaultAllFilter = (resolvedEnv == "all" && resolvedAcc == "all" && period != "custom")
+        let cacheKey = (resolvedEnv == "all" && resolvedAcc == "all") ? periodToken : "\(periodToken)|env=\(resolvedEnv)|acc=\(resolvedAcc)"
         let cacheRevisionMatches = (usageRemoteSyncRevisionByPeriod[cacheKey] ?? statusValue.remoteSyncRevision) == statusValue.remoteSyncRevision
         if !force && allowCached && cacheRevisionMatches,
            !bootstrappedUsagePeriods.contains(cacheKey),
@@ -135,6 +138,10 @@ extension Assistant {
             menuPanelController?.syncHeaderRefreshState()
         }
         var payload: [String: Any] = ["command": "usage_summary", "period": period]
+        if period == "custom" {
+            payload["startDate"] = customS
+            payload["endDate"] = customE
+        }
         if resolvedEnv != "all" { payload["environmentId"] = resolvedEnv }
         if resolvedAcc != "all" { payload["accountId"] = resolvedAcc }
         if force { payload["force"] = true }
@@ -142,7 +149,7 @@ extension Assistant {
             guard let self else { return }
             if self.usagePendingForceByPeriod.remove(cacheKey) != nil {
                 self.usageInFlightByPeriod[cacheKey] = false
-                self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, force: true, allowCached: false)
+                self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, force: true, allowCached: false)
                 return
             }
             self.usageInFlightByPeriod[cacheKey] = false
@@ -193,7 +200,7 @@ extension Assistant {
                             guard let self else { return }
                             self.usageAutoHealPendingPeriods.remove(cacheKey)
                             guard self.reachable && !self.quitting else { return }
-                            self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, force: false, allowCached: false)
+                            self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, force: false, allowCached: false)
                         }
                     }
                     #endif

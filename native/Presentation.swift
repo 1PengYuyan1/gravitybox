@@ -298,6 +298,72 @@ enum UsageMetricsPresentation {
         return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), cacheHitRate)
     }
 
+    static func formatOutputTps(_ value: Double?) -> String? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return String(format: "%.1f tok/s", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    static func thinkingEffortDisplayLabel(_ raw: String?) -> String? {
+        let key = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch key {
+        case "minimal": return "Minimal"
+        case "extra_low", "extralow": return "Extra Low"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh", "extra_high", "extrahigh", "extra": return "XHigh"
+        case "max": return "Max"
+        case "thinking": return "Thinking"
+        default: return nil
+        }
+    }
+
+    static func formatQuotaPct(_ value: Double) -> String {
+        guard value.isFinite else { return "0" }
+        let clamped = max(0, min(100, (value * 10.0).rounded() / 10.0))
+        if abs(clamped - clamped.rounded()) < 0.05 {
+            return "\(Int(clamped.rounded()))"
+        }
+        return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), clamped)
+    }
+
+    static func weeklyHintByPool(from accountPayload: [String: Any]) -> [String: Double] {
+        guard let hint = accountPayload["weeklyOtherClientHint"] as? [String: Any],
+              hint["hasConfirmedOther"] as? Bool == true,
+              let pools = hint["pools"] as? [[String: Any]] else {
+            return [:]
+        }
+        var result: [String: Double] = [:]
+        for p in pools {
+            let key = (p["poolKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty else { continue }
+            let pct: Double
+            if let n = p["confirmedOtherUsedPct"] as? NSNumber { pct = n.doubleValue }
+            else if let d = p["confirmedOtherUsedPct"] as? Double { pct = d }
+            else { continue }
+            if pct >= 1.0 {
+                result[key] = pct
+            }
+        }
+        return result
+    }
+
+    static func weeklyHintSignature(from accountPayload: [String: Any]) -> String {
+        guard let hint = accountPayload["weeklyOtherClientHint"] as? [String: Any],
+              hint["hasConfirmedOther"] as? Bool == true else {
+            return "0"
+        }
+        let pct: Double
+        if let n = hint["confirmedOtherPct"] as? NSNumber { pct = n.doubleValue }
+        else if let d = hint["confirmedOtherPct"] as? Double { pct = d }
+        else { pct = 0 }
+        return "1:\(formatQuotaPct(pct))"
+    }
+
     /// 统一菜单栏与主应用用量页的费用未计价/部分计价口径（基于折叠后的模型列表）。
     static func evaluateCost(
         foldedModels: [[String: Any]],

@@ -62,11 +62,15 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
     private var handlingJumpToPage = false
     var searchDebounce: DispatchWorkItem?
     let period = DesignSegmentedControl(labels: [L10n.t("usage.period.today"), L10n.t("usage.period.7d"), L10n.t("usage.period.30d"), L10n.t("usage.period.all")], trackingMode: .selectOne, target: nil, action: nil)
+    let customRangeBadge = pillBadge("", color: Design.blue)
     let environmentPill = EnvironmentContextPill(style: .headerPill, compact: false, minWidth: 68, maxWidth: 180, height: 26)
     let accountPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
     let filterRow: NSStackView
     var selectedEnvironmentId: String
     var selectedAccountId: String
+    var customStartDate: String?
+    var customEndDate: String?
+    var usingCustomRange = false
     private var availableEnvironments: [[String: Any]] = []
     private var availableAccounts: [[String: Any]] = []
     let status = text(L10n.t("usage_log.loading"), size: 11, color: Design.secondary, wrap: true)
@@ -104,7 +108,14 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             NotificationCenter.default.removeObserver(privacyMaskObserver)
         }
     }
-    init(app: Assistant, period selected: String, environmentId: String? = nil, accountId: String? = nil) {
+    init(
+        app: Assistant,
+        period selected: String,
+        environmentId: String? = nil,
+        accountId: String? = nil,
+        customStartDate: String? = nil,
+        customEndDate: String? = nil
+    ) {
         self.app = app
         let inheritedEnv = environmentId ?? (app.usagePage?.selectedEnvironmentId ?? app.usageFilterScope.rawEnvironmentId)
         let trimmedEnv = inheritedEnv.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -112,6 +123,20 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         let inheritedAcc = accountId ?? (app.usagePage?.selectedAccountId ?? app.usageSelectedAccount)
         let trimmedAcc = inheritedAcc.trimmingCharacters(in: .whitespacesAndNewlines)
         self.selectedAccountId = (trimmedAcc.isEmpty || trimmedAcc == "unattributed") ? "all" : trimmedAcc
+        let s = (customStartDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let e = (customEndDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if selected == "custom", !s.isEmpty, !e.isEmpty {
+            self.customStartDate = s
+            self.customEndDate = e
+            self.usingCustomRange = true
+            customRangeBadge.title = "\(s) – \(e)"
+            customRangeBadge.isHidden = false
+        } else {
+            self.usingCustomRange = false
+            customRangeBadge.isHidden = true
+        }
+        customRangeBadge.identifier = NSUserInterfaceItemIdentifier("usage-log-custom-range-badge")
+        customRangeBadge.label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
         if let latest = app.usagePage?.latestReport {
             self.availableEnvironments = UsageFilterSupport.extractAvailableEnvironments(from: latest)
             self.availableAccounts = UsageFilterSupport.extractAvailableAccounts(from: latest)
@@ -122,7 +147,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         accountPopup.setAccessibilityLabel(L10n.t("usage_log.account.a11y"))
         accountPopup.setContentHuggingPriority(.required, for: .horizontal)
         accountPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        filterRow = horizontal([environmentPill, accountPopup, flexibleSpace()], spacing: 8)
+        filterRow = horizontal([customRangeBadge, environmentPill, accountPopup, flexibleSpace()], spacing: 8)
         filterRow.alignment = .centerY
         filterRow.detachesHiddenViews = true
         filterRow.identifier = NSUserInterfaceItemIdentifier("usage-log-filter-row")
@@ -370,7 +395,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                 .filter { !$0.isEmpty && $0 != "all" && $0 != "unattributed" }
         )
         accountPopup.isHidden = !(realAccountIds.count > 1 || selectedAccountId != "all")
-        filterRow.isHidden = environmentPill.isHidden && accountPopup.isHidden
+        filterRow.isHidden = customRangeBadge.isHidden && environmentPill.isHidden && accountPopup.isHidden
     }
     func show(in window: NSWindow, onDismiss: @escaping () -> Void) {
         self.onDismiss = onDismiss
@@ -392,7 +417,17 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         if let snapshotID { app?.bridge.send(["command":"usage_snapshot_release","snapshotId":snapshotID]) { _ in } }
         snapshotID = nil; closed = true; requestRevision += 1; searchDebounce?.cancel(); sheet.sheetParent?.endSheet(sheet) }
-    @objc func periodChanged() { offset = 0; fetch() }
+    @objc func periodChanged() {
+        if usingCustomRange {
+            usingCustomRange = false
+            customRangeBadge.isHidden = true
+            if let snapshotID { app?.bridge.send(["command": "usage_snapshot_release", "snapshotId": snapshotID]) { _ in } }
+            snapshotID = nil
+            syncFilterControls()
+        }
+        offset = 0
+        fetch()
+    }
     private func applyEnvironmentSelection(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = trimmed.isEmpty ? "all" : trimmed
@@ -518,7 +553,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         previous.isEnabled = false; next.isEnabled = false; exportButton.isEnabled = false
         status.stringValue = L10n.t("usage_log.loading"); status.textColor = Design.secondary; updateEmptyState()
         requestRevision += 1; let revision = requestRevision
-        let requestedPeriod = periods[max(0, min(periods.count - 1, period.selectedSegment))]
+        let requestedCustom = usingCustomRange
+        let requestedPeriod = requestedCustom ? "custom" : periods[max(0, min(periods.count - 1, period.selectedSegment))]
         let requestedEnv = selectedEnvironmentId
         let requestedAcc = selectedAccountId
         var payload: [String:Any] = [
@@ -530,6 +566,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             "environmentId": requestedEnv,
             "accountId": requestedAcc
         ]
+        if requestedCustom, let s = customStartDate, let e = customEndDate {
+            payload["startDate"] = s
+            payload["endDate"] = e
+        }
         if force {
             payload["force"] = true
             payload["pinSnapshot"] = true
@@ -541,7 +581,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         let acquiring = snapshotID == nil || force
         app.bridge.send(payload) { [weak self] response in
             guard let self else { return }
-            let currentPeriod = self.periods[max(0, min(self.periods.count - 1, self.period.selectedSegment))]
+            let currentPeriod = self.usingCustomRange ? "custom" : self.periods[max(0, min(self.periods.count - 1, self.period.selectedSegment))]
             guard !self.closed,
                   let activeApp = self.app,
                   revision == self.requestRevision,
@@ -648,7 +688,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         search.isEnabled = false
         previous.isEnabled = false
         next.isEnabled = false
-        let chosenPeriod = periods[max(0, min(periods.count - 1, period.selectedSegment))]
+        let chosenCustom = usingCustomRange
+        let chosenPeriod = chosenCustom ? "custom" : periods[max(0, min(periods.count - 1, period.selectedSegment))]
         let chosenEnv = selectedEnvironmentId
         let chosenAcc = selectedAccountId
         let query = search.stringValue
@@ -685,6 +726,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                 "offset": collected.count,
                 "limit": 500
             ]
+            if chosenCustom, let s = customStartDate, let e = customEndDate {
+                payload["startDate"] = s
+                payload["endDate"] = e
+            }
             if let snapshotID { payload["snapshotId"] = snapshotID }
             activeApp.bridge.send(payload) { [weak self] result in
                 guard let self, !self.closed else { return }
@@ -723,7 +768,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                         let exportedCount = collected.count
                         let fallbackScope = scope.isEmpty ? L10n.t("usage_log.scope.default") : scope
                         self.status.stringValue = L10n.t("usage_log.export.choose_location", ["count": InterfaceText.formatInteger(exportedCount)])
-                        saveUsageJSON([
+                        var exportDoc: [String: Any] = [
                             "period": chosenPeriod,
                             "query": query,
                             "environmentId": chosenEnv,
@@ -732,7 +777,12 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                             "generatedAt": stamp,
                             "snapshotId": snapshotID ?? "",
                             "rows": collected
-                        ], name: L10n.t("usage_log.export.filename", ["period": chosenPeriod]), window: self.sheet, app: currentApp) { [weak self] saved in
+                        ]
+                        if chosenCustom, let s = customStartDate, let e = customEndDate {
+                            exportDoc["startDate"] = s
+                            exportDoc["endDate"] = e
+                        }
+                        saveUsageJSON(exportDoc, name: L10n.t("usage_log.export.filename", ["period": chosenPeriod]), window: self.sheet, app: currentApp) { [weak self] saved in
                             guard let self, !self.closed else { return }
                             finishExport()
                             if saved {

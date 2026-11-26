@@ -942,8 +942,9 @@ final class AccountsPage: NSObject {
             card.coreQuotaStack.isHidden = true
             card.standaloneQuotaStack.isHidden = true
         } else {
-            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false)
-            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false)
+            let weeklyHintByPool = UsageMetricsPresentation.weeklyHintByPool(from: contractItem)
+            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
+            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
         }
 
         if let readiness = item["credentialReadiness"] as? [String: Any], readiness["state"] as? String == "needs_authorization" {
@@ -1679,8 +1680,9 @@ final class AccountsPage: NSObject {
             let singleErr = app.singleAccountRefreshErrors[id] ?? ""
             let sourceEnv = item["quotaSourceEnvironmentId"] as? String ?? ""
             let freshness = item["quotaFreshness"] as? String ?? ""
+            let hintSig = UsageMetricsPresentation.weeklyHintSignature(from: item)
             if !rev.isEmpty {
-                return "\(id):\(item["name"] as? String ?? ""):\(rev):\(dis):\(vblk):\(credState):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(g5Cd):\(gWCd):\(cWCd):\(aWCd):\(modelsCd):\(QuotaPresentation.fingerprint(item))"
+                return "\(id):\(item["name"] as? String ?? ""):\(rev):\(dis):\(vblk):\(credState):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(g5Cd):\(gWCd):\(cWCd):\(aWCd):\(modelsCd):\(hintSig):\(QuotaPresentation.fingerprint(item))"
             }
             let g5h = item["geminiFiveHourRemaining"] as? Int ?? -1
             let gWk = item["geminiWeeklyRemaining"] as? Int ?? -1
@@ -1701,7 +1703,7 @@ final class AccountsPage: NSObject {
                 let mCd = m["reset_countdown"] as? String ?? (m["resetCountdown"] as? String ?? "")
                 return "\(mName)=\(mPct)=\(mCd)"
             }.joined(separator: ",")
-            return "\(id):\(g5h):\(gWk):\(c5h):\(cWk):\(aWk):\(label):\(tier):\(dis):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(err):\(lastUp):\(modelsKey):\(QuotaPresentation.fingerprint(item))"
+            return "\(id):\(g5h):\(gWk):\(c5h):\(cWk):\(aWk):\(label):\(tier):\(dis):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(err):\(lastUp):\(modelsKey):\(hintSig):\(QuotaPresentation.fingerprint(item))"
         }.joined(separator: "|")
         let remotePart = remoteHosts.map { host in
             "\(host.environmentId):\(host.hostLabel):\(host.primaryRemoteKey):\(host.state.rawValue):\(host.windowCount):\(host.email):\(host.tier):\(host.matchedLocalAccountId ?? ""):\(host.probing ? 1 : 0):\(host.quotaLastUpdated):\(host.observedAt):\(host.lastError):\(QuotaPresentation.fingerprint(host.rawSession))"

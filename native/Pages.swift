@@ -1600,6 +1600,7 @@ final class DashboardPage: NSObject {
         let icon: String
         let placeholder: String
         let stale: Bool
+        var otherClientHintPct: Double? = nil
     }
 
     static func syncQuotaBarRows(_ rows: [[QuotaBarSpec]], into stack: NSStackView, compact: Bool = true, minBarHeight: CGFloat? = nil) {
@@ -1630,7 +1631,8 @@ final class DashboardPage: NSObject {
                             resetText: spec.resetText,
                             icon: spec.icon,
                             unknownPlaceholder: spec.placeholder,
-                            stale: spec.stale
+                            stale: spec.stale,
+                            otherClientHintPct: spec.otherClientHintPct
                         )
                     }
                 }
@@ -1650,7 +1652,8 @@ final class DashboardPage: NSObject {
                 resetText: leftSpec.resetText,
                 icon: leftSpec.icon,
                 unknownPlaceholder: leftSpec.placeholder,
-                stale: leftSpec.stale
+                stale: leftSpec.stale,
+                otherClientHintPct: leftSpec.otherClientHintPct
             )
             if compact { leftBar.useCompactLayout() } else { leftBar.useComfortableLayout() }
             if let minBarHeight { leftBar.heightAnchor.constraint(greaterThanOrEqualToConstant: minBarHeight).isActive = true }
@@ -1664,7 +1667,8 @@ final class DashboardPage: NSObject {
                     resetText: rightSpec.resetText,
                     icon: rightSpec.icon,
                     unknownPlaceholder: rightSpec.placeholder,
-                    stale: rightSpec.stale
+                    stale: rightSpec.stale,
+                    otherClientHintPct: rightSpec.otherClientHintPct
                 )
                 if compact { rightBar.useCompactLayout() } else { rightBar.useComfortableLayout() }
                 if let minBarHeight { rightBar.heightAnchor.constraint(greaterThanOrEqualToConstant: minBarHeight).isActive = true }
@@ -1680,19 +1684,22 @@ final class DashboardPage: NSObject {
         }
     }
 
-    static func syncCoreGroupBars(_ groups: [QuotaPresentation.QuotaGroup], into stack: NSStackView, compact: Bool = true, minBarHeight: CGFloat? = nil) {
+    static func syncCoreGroupBars(_ groups: [QuotaPresentation.QuotaGroup], into stack: NSStackView, compact: Bool = true, minBarHeight: CGFloat? = nil, weeklyHintByPool: [String: Double] = [:]) {
         let now = Date()
         var rows: [[QuotaBarSpec]] = []
         var pendingSingle: QuotaBarSpec? = nil
         for group in groups {
+            let groupHint = weeklyHintByPool[group.key.lowercased()]
             let specs = group.windows.map { win in
-                QuotaBarSpec(
+                let hintPct = win.period.lowercased() == "weekly" ? groupHint : nil
+                return QuotaBarSpec(
                     title: group.barTitle(for: win),
                     percentage: win.percentage,
                     resetText: win.percentage == nil ? "" : win.effectiveResetText(at: now),
                     icon: group.iconName(for: win),
                     placeholder: win.placeholder(availability: group.availability),
-                    stale: win.effectiveStale(at: now)
+                    stale: win.effectiveStale(at: now),
+                    otherClientHintPct: hintPct
                 )
             }
             guard !specs.isEmpty else { continue }
@@ -1722,10 +1729,11 @@ final class DashboardPage: NSObject {
         syncQuotaBarRows(rows, into: stack, compact: compact, minBarHeight: minBarHeight)
     }
 
-    static func syncStandaloneGroupBars(_ groups: [QuotaPresentation.QuotaGroup], into stack: NSStackView, compact: Bool = true, minBarHeight: CGFloat? = nil) {
+    static func syncStandaloneGroupBars(_ groups: [QuotaPresentation.QuotaGroup], into stack: NSStackView, compact: Bool = true, minBarHeight: CGFloat? = nil, weeklyHintByPool: [String: Double] = [:]) {
         let now = Date()
         var specs: [QuotaBarSpec] = []
         for group in groups {
+            let groupHint = weeklyHintByPool[group.key.lowercased()]
             if group.windows.isEmpty {
                 let ph = group.availability == "disabled" ? L10n.t("common.unavailable") : L10n.t("common.unknown")
                 specs.append(QuotaBarSpec(
@@ -1734,17 +1742,20 @@ final class DashboardPage: NSObject {
                     resetText: "",
                     icon: "hexagon",
                     placeholder: ph,
-                    stale: group.quotaState == "stale"
+                    stale: group.quotaState == "stale",
+                    otherClientHintPct: nil
                 ))
             } else {
                 for win in group.windows {
+                    let hintPct = win.period.lowercased() == "weekly" ? groupHint : nil
                     specs.append(QuotaBarSpec(
                         title: group.barTitle(for: win),
                         percentage: win.percentage,
                         resetText: win.percentage == nil ? "" : win.effectiveResetText(at: now),
                         icon: group.iconName(for: win),
                         placeholder: win.placeholder(availability: group.availability),
-                        stale: win.effectiveStale(at: now)
+                        stale: win.effectiveStale(at: now),
+                        otherClientHintPct: hintPct
                     ))
                 }
             }
@@ -2137,10 +2148,11 @@ final class DashboardPage: NSObject {
             self.tierBadge.isHidden = email.isEmpty || tier.isEmpty
 
             // F04: titles state that the percentage is the remaining quota, not a share/total.
-            Self.syncCoreGroupBars(quotaContract.coreGroups, into: coreQuotaStack, compact: true)
+            let weeklyHintByPool = UsageMetricsPresentation.weeklyHintByPool(from: acc)
+            Self.syncCoreGroupBars(quotaContract.coreGroups, into: coreQuotaStack, compact: true, weeklyHintByPool: weeklyHintByPool)
             let standaloneGroups = quotaContract.standaloneGroups
             standaloneDivider.isHidden = standaloneGroups.isEmpty
-            Self.syncStandaloneGroupBars(standaloneGroups, into: standaloneQuotaStack, compact: true)
+            Self.syncStandaloneGroupBars(standaloneGroups, into: standaloneQuotaStack, compact: true, weeklyHintByPool: weeklyHintByPool)
         } else {
             self.renderAccountsError(accountsError, bothFailed: usageFailed)
         }

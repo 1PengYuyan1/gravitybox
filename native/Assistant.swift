@@ -96,6 +96,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var overview: DashboardPage?
     var accountsPage: AccountsPage?
     var usageSelectedPeriod = 0
+    var usageCustomStartDate: String = ""
+    var usageCustomEndDate: String = ""
+    var usageModelEffortSplit: Bool = false
     var usageSelectedEnvironment: String = "all"
     var usageSelectedAccount: String = "all"
     var usageScrollOrigin = NSPoint.zero

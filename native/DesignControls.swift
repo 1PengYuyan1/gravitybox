@@ -1221,6 +1221,8 @@ final class DesignSegmentedControl: NSControl {
     private let compact: Bool
     private let equalWidthSegments: Bool
     private let maxSegmentWidth: CGFloat?
+    private let segmentHorizontalPadding: CGFloat?
+    private let minSegmentWidth: CGFloat?
 
     var segmentCount: Int { segmentButtons.count }
 
@@ -1230,7 +1232,7 @@ final class DesignSegmentedControl: NSControl {
         let btn = segmentButtons[segment]
         btn.title = label
         btn.setAccessibilityLabel(label)
-        btn.updateWidthConstraints(maxWidth: maxSegmentWidth)
+        btn.updateWidthConstraints(maxWidth: maxSegmentWidth, horizontalPadding: segmentHorizontalPadding, minWidth: minSegmentWidth)
         btn.needsDisplay = true
         invalidateIntrinsicContentSize()
         needsLayout = true
@@ -1270,11 +1272,13 @@ final class DesignSegmentedControl: NSControl {
         var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
         private var minWidthConstraint: NSLayoutConstraint?
         private var maxWidthConstraint: NSLayoutConstraint?
+        private var customHorizontalPadding: CGFloat?
+        private var customMinWidth: CGFloat?
 
         var preferredSegmentWidth: CGFloat {
             let fontSize: CGFloat = compact ? 11.5 : 12
-            let hPad: CGFloat = compact ? 18 : 22
-            let minW: CGFloat = compact ? 44 : 54
+            let hPad: CGFloat = customHorizontalPadding ?? (compact ? 18 : 22)
+            let minW: CGFloat = customMinWidth ?? (compact ? 44 : 54)
             let textW = ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]).width) + hPad
             let bounded = max(minW, textW)
             if let maxW = maxWidthConstraint?.constant {
@@ -1283,9 +1287,11 @@ final class DesignSegmentedControl: NSControl {
             return bounded
         }
 
-        init(title: String, index: Int, compact: Bool, maxWidth: CGFloat?, owner: DesignSegmentedControl, action: Selector) {
+        init(title: String, index: Int, compact: Bool, maxWidth: CGFloat?, horizontalPadding: CGFloat? = nil, minWidth: CGFloat? = nil, owner: DesignSegmentedControl, action: Selector) {
             self.index = index
             self.compact = compact
+            self.customHorizontalPadding = horizontalPadding
+            self.customMinWidth = minWidth
             self.owner = owner
             super.init(frame: .zero)
             self.title = title
@@ -1299,7 +1305,7 @@ final class DesignSegmentedControl: NSControl {
             setAccessibilityRole(.radioButton)
             setAccessibilityLabel(title)
             translatesAutoresizingMaskIntoConstraints = false
-            let widthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            let widthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth ?? 44)
             widthConstraint.isActive = true
             self.minWidthConstraint = widthConstraint
             if let maxWidth {
@@ -1307,14 +1313,16 @@ final class DesignSegmentedControl: NSControl {
                 maxC.isActive = true
                 self.maxWidthConstraint = maxC
             }
-            updateWidthConstraints(maxWidth: maxWidth)
+            updateWidthConstraints(maxWidth: maxWidth, horizontalPadding: horizontalPadding, minWidth: minWidth)
         }
         required init?(coder: NSCoder) { fatalError() }
 
-        func updateWidthConstraints(maxWidth: CGFloat?) {
+        func updateWidthConstraints(maxWidth: CGFloat?, horizontalPadding: CGFloat? = nil, minWidth: CGFloat? = nil) {
+            if let horizontalPadding { self.customHorizontalPadding = horizontalPadding }
+            if let minWidth { self.customMinWidth = minWidth }
             let fontSize: CGFloat = compact ? 11.5 : 12
-            let hPad: CGFloat = compact ? 18 : 22
-            let minW: CGFloat = compact ? 44 : 54
+            let hPad: CGFloat = self.customHorizontalPadding ?? (compact ? 18 : 22)
+            let minW: CGFloat = self.customMinWidth ?? (compact ? 44 : 54)
             let w = ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]).width) + hPad
             let resolvedMin = max(minW, w)
             minWidthConstraint?.constant = maxWidth.map { min($0, resolvedMin) } ?? resolvedMin
@@ -1378,13 +1386,17 @@ final class DesignSegmentedControl: NSControl {
         action: Selector? = nil,
         compact: Bool = false,
         equalWidthSegments: Bool = true,
-        maxSegmentWidth: CGFloat? = nil
+        maxSegmentWidth: CGFloat? = nil,
+        segmentHorizontalPadding: CGFloat? = nil,
+        minSegmentWidth: CGFloat? = nil
     ) {
         _ = trackingMode // Retained for NSSegmentedControl drop-in compatibility; single-selection is fixed.
         self.labels = labels
         self.compact = compact
         self.equalWidthSegments = equalWidthSegments
         self.maxSegmentWidth = maxSegmentWidth
+        self.segmentHorizontalPadding = segmentHorizontalPadding
+        self.minSegmentWidth = minSegmentWidth
         super.init(frame: .zero)
         self.target = target
         self.action = action
@@ -1419,7 +1431,7 @@ final class DesignSegmentedControl: NSControl {
         slidePosition = CGFloat(clamped)
         let btnHeight: CGFloat = compact ? 18 : 22
         for (idx, item) in labels.enumerated() {
-            let btn = SegmentButton(title: item, index: idx, compact: compact, maxWidth: maxSegmentWidth, owner: self, action: #selector(segmentClicked(_:)))
+            let btn = SegmentButton(title: item, index: idx, compact: compact, maxWidth: maxSegmentWidth, horizontalPadding: segmentHorizontalPadding, minWidth: minSegmentWidth, owner: self, action: #selector(segmentClicked(_:)))
             btn.isSelectedSegment = (idx == clamped)
             btn.setAccessibilityValue(idx == clamped ? 1 : 0)
             if let tooltips, tooltips.indices.contains(idx) {
