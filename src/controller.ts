@@ -840,12 +840,21 @@ export class Controller {
       }
       if(!this.options.fixture&&this.endpoint&&isRemote){
         const activeApp = this.activeAppPath();
+        const isolatedContextId = session.contextId;
+        if (typeof isolatedContextId !== 'number' || !Number.isSafeInteger(isolatedContextId)) {
+          throw new Error(this.t('cdp.connection_closed'));
+        }
         const bundle=await this.bundleCache.read(
           activeApp,
           this.endpoint.pid,
           this.endpoint.appVersion,
           new URL(frame.url).origin,
-          () => fetchRemoteBundleHashViaCdp(session.cdp, session.contextId!),
+          () => {
+            if (session.detaching || session.contextId !== isolatedContextId) {
+              throw new Error(this.t('cdp.connection_closed'));
+            }
+            return fetchRemoteBundleHashViaCdp(session.cdp, isolatedContextId);
+          },
           session.remoteKey ?? 'remote'
         );
         session.bundleSha256=bundle.hash;
@@ -1501,11 +1510,13 @@ export class Controller {
     if (restorationFailed) this.status.errors.push(this.t('controller.err.window_lost_restore'));
   }
   private async disconnectPages() {
-    for (const session of this.pages.values()) {
-      this.markRemoteSessionDisconnected(session);
-      await this.detach(session);
-    }
+    const staleSessions = [...this.pages.values()];
     this.pages.clear();
+    for (const session of staleSessions) {
+      session.detaching = true;
+      this.markRemoteSessionDisconnected(session);
+    }
+    await Promise.allSettled(staleSessions.map(session => this.detach(session)));
   }
   private async quiescePages() {
     await this.connecting?.catch(() => {});

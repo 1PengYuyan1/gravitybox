@@ -4,6 +4,7 @@ import { bt } from './i18n.js';
 import {
   normalizeModelId,
   stripModelProviderPrefix,
+  THINKING_EFFORT_DISPLAY_TOKENS,
   TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
 } from './model-identity.js';
 
@@ -14,10 +15,14 @@ const MIN_OBSERVED_TOKENS = 1_024;
 const MAX_OBSERVED_TOKENS = 10_000_000;
 const PLACEHOLDER_ENUM_RE = /^MODEL_PLACEHOLDER_M(\d+)$/i;
 const AMBIGUOUS_ORCHESTRATOR_WRAPPER_RE = /^(?:gemini-flash-worker(?:-agy)?|gemini-pro-orchestrator(?:-g1-pro)?|orchestrator)$/i;
-const DISPLAY_EFFORT_SUFFIX_PAREN_RE =
-  /\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|thinking|max)\s*[）)]\s*$/i;
-const DISPLAY_EFFORT_SUFFIX_SPACE_RE =
-  /\s+(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|thinking|max)\s*$/i;
+const DISPLAY_EFFORT_SUFFIX_PAREN_RE = new RegExp(
+  `\\s*[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*[）)]\\s*$`,
+  'i',
+);
+const DISPLAY_EFFORT_SUFFIX_SPACE_RE = new RegExp(
+  `\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*$`,
+  'i',
+);
 
 export interface RemoteModelMetadataSpec {
   displayName?: string;
@@ -383,9 +388,11 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
       || AMBIGUOUS_ORCHESTRATOR_WRAPPER_RE.test(withoutDisabled)
       || AMBIGUOUS_ORCHESTRATOR_WRAPPER_RE.test(baseModelId);
 
+    let preferIncomingBase = false;
     if (!isWrapperOrPlaceholder && isSafeCatalogKey(baseModelId)) {
       const prevBase = observedByBaseKey.get(baseModelId);
-      const nextBase = shouldPreferBaseObservedEntry(prevBase, mergedByEnum)
+      preferIncomingBase = shouldPreferBaseObservedEntry(prevBase, mergedByEnum);
+      const nextBase = preferIncomingBase
         ? mergeObservedEntry(prevBase, mergedByEnum)
         : mergeObservedEntry(mergedByEnum, prevBase!);
       observedByBaseKey.set(baseModelId, nextBase);
@@ -424,8 +431,8 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
       }
     }
 
-    // Display name mapping (skip raw-id-as-label & internal models)
-    if (displayName && entry.isInternal !== true && entry.nonChatSpecialized !== true) {
+    // Display name mapping (skip raw-id-as-label, internal, non-chat & deprecated models)
+    if (displayName && entry.isInternal !== true && entry.nonChatSpecialized !== true && entry.deprecated !== true) {
       if (displayName.toLowerCase() !== modelId.toLowerCase()) {
         observedDisplayNames[modelId] = displayName;
         observedDisplayNames[modelId.toLowerCase()] = displayName;
@@ -436,7 +443,11 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
       }
       if (!isWrapperOrPlaceholder && !isOrchestratorDisplayName(displayName) && isSafeCatalogKey(baseModelId)) {
         const cleanBaseDisp = stripDisplayEffortSuffix(displayName);
-        if (cleanBaseDisp && cleanBaseDisp.toLowerCase() !== baseModelId.toLowerCase()) {
+        if (
+          cleanBaseDisp &&
+          cleanBaseDisp.toLowerCase() !== baseModelId.toLowerCase() &&
+          (!Object.hasOwn(observedDisplayNames, baseModelId) || preferIncomingBase)
+        ) {
           observedDisplayNames[baseModelId] = cleanBaseDisp;
         }
       }

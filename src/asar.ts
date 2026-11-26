@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { bt } from './i18n.js';
 
@@ -23,9 +23,18 @@ export interface ParsedAsarHeaderPrefix {
 /** Parse and validate the 16-byte ASAR preamble before reading its JSON header. */
 export function parseAsarHeaderPrefix(prefix: Buffer, maxHeaderBytes = 16_000_000): ParsedAsarHeaderPrefix {
   if (prefix.length < 16) throw new Error(bt('asar.header_incomplete'));
+  const sizePickleLen = prefix.readUInt32LE(0);
   const headerSize = prefix.readUInt32LE(4);
+  const headerPickleLen = prefix.readUInt32LE(8);
   const jsonSize = prefix.readUInt32LE(12);
-  if (jsonSize <= 0 || jsonSize > maxHeaderBytes) {
+  const validPicklePrefix = sizePickleLen === 4 || (sizePickleLen === 0 && headerPickleLen === 0);
+  if (
+    !validPicklePrefix ||
+    jsonSize <= 0 ||
+    jsonSize > maxHeaderBytes ||
+    headerSize < jsonSize + 8 ||
+    headerSize > maxHeaderBytes + 64
+  ) {
     throw new Error(bt('asar.index_invalid'));
   }
   return { headerSize, jsonSize, dataOffset: 8 + headerSize };
@@ -52,11 +61,21 @@ export function resolveAsarEntryRange(
     throw new Error(bt('asar.offset_invalid'));
   }
   const offset = dataOffset + relOffset;
-  if (offset < dataOffset) throw new Error(bt('asar.offset_invalid'));
+  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(offset + size) || offset < dataOffset) {
+    throw new Error(bt('asar.offset_invalid'));
+  }
   if (options.fileSize !== undefined && offset + size > options.fileSize) {
     throw new Error(bt('asar.offset_invalid'));
   }
   return { size, offset };
+}
+
+function parseValidatedAsarHeaderJson(rawBytes: Buffer): AsarHeader {
+  const parsed = JSON.parse(rawBytes.toString('utf8')) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(bt('asar.index_invalid'));
+  }
+  return parsed as AsarHeader;
 }
 
 /** Synchronously inspect ASAR header and read individual entries without loading the whole archive. */
@@ -68,21 +87,25 @@ export function openAsarSync(asarPath: string, maxHeaderBytes = 16_000_000): {
 } {
   const fd = openSync(asarPath, 'r');
   try {
+    const fileStat = fstatSync(fd);
     const prefix = Buffer.alloc(16);
     if (readSync(fd, prefix, 0, 16, 0) !== 16) {
       throw new Error(bt('asar.header_incomplete'));
     }
     const { jsonSize, dataOffset } = parseAsarHeaderPrefix(prefix, maxHeaderBytes);
+    if (16 + jsonSize > fileStat.size || dataOffset > fileStat.size) {
+      throw new Error(bt('asar.index_invalid'));
+    }
     const headerBytes = Buffer.alloc(jsonSize);
     if (readSync(fd, headerBytes, 0, jsonSize, 16) !== jsonSize) {
       throw new Error(bt('asar.index_invalid'));
     }
-    const header = JSON.parse(headerBytes.toString('utf8')) as AsarHeader;
+    const header = parseValidatedAsarHeaderJson(headerBytes);
     return {
       header,
       dataOffset,
       readEntryBuffer(entry, maxSize, minSize = 1) {
-        const range = resolveAsarEntryRange(entry, dataOffset, maxSize, { minSize });
+        const range = resolveAsarEntryRange(entry, dataOffset, maxSize, { fileSize: fileStat.size, minSize });
         if (!range) return null;
         const buf = Buffer.alloc(range.size);
         if (readSync(fd, buf, 0, range.size, range.offset) !== range.size) {
@@ -125,7 +148,7 @@ export async function openAsarArchive(asarPath: string, maxHeaderBytes = 16_000_
     if (headerRead.bytesRead !== jsonSize) {
       throw new Error(bt('asar.index_invalid'));
     }
-    const header = JSON.parse(headerBytes.toString('utf8')) as AsarHeader;
+    const header = parseValidatedAsarHeaderJson(headerBytes);
     return {
       header,
       dataOffset,

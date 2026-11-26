@@ -70,7 +70,8 @@ import { acquireProcessLease, type ProcessLease } from './process-lock.js';
 import { createHash } from 'node:crypto';
 import { IdempotencyStore, canonicalPayload } from './ipc-idempotency.js';
 export { canonicalPayload } from './ipc-idempotency.js';
-import { loadProxyConfigFromStateDir, redactProxyUrl, resolveEffectiveProxy, setRuntimeProxyConfig } from './proxy.js';
+import { createProxyFetch, loadProxyConfigFromStateDir, redactProxyUrl, resolveEffectiveProxy, setRuntimeProxyConfig } from './proxy.js';
+import { APP_VERSION } from './version.js';
 import {
   appProcesses,
   classifyWindowsProcesses,
@@ -425,6 +426,285 @@ export async function buildDashboardAggregate(deps: DashboardAggregateDeps): Pro
   return { accounts, usage, accountsError, usageError };
 }
 
+export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/Enzoo404/gravitybox/releases/latest';
+export const GITHUB_RELEASES_PAGE_URL = 'https://github.com/Enzoo404/gravitybox/releases';
+
+export interface ReleaseUpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
+  error: string | null;
+}
+
+function normalizeReleaseVersion(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  if (/^v/i.test(cleaned)) cleaned = cleaned.slice(1).trim();
+  const dashIdx = cleaned.indexOf('-');
+  if (dashIdx >= 0) cleaned = cleaned.slice(0, dashIdx);
+  return /^\d+(?:\.\d+){1,3}$/.test(cleaned) ? cleaned : '';
+}
+
+function isNewerSemver(remoteVer: string, currentVer: string): boolean {
+  const r = remoteVer.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const c = currentVer.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const len = Math.max(r.length, c.length, 3);
+  for (let i = 0; i < len; i++) {
+    const rv = r[i] ?? 0;
+    const cv = c[i] ?? 0;
+    if (rv !== cv) return rv > cv;
+  }
+  return false;
+}
+
+function sanitizeHttpsGitHubReleaseUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return GITHUB_RELEASES_PAGE_URL;
+  const trimmed = raw.trim();
+  if (!trimmed) return GITHUB_RELEASES_PAGE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com'))
+    ) {
+      return parsed.href;
+    }
+  } catch {}
+  return GITHUB_RELEASES_PAGE_URL;
+}
+
+const GITHUB_RELEASE_ALLOWED_HOSTS = new Set(['api.github.com', 'github.com']);
+const MAX_RELEASE_CHECK_REDIRECTS = 3;
+
+function isAllowedHttpsGitHubReleaseEndpoint(url: URL): boolean {
+  return (
+    url.protocol === 'https:' &&
+    !url.username &&
+    !url.password &&
+    GITHUB_RELEASE_ALLOWED_HOSTS.has(url.hostname.toLowerCase())
+  );
+}
+
+function isRedirectStatusCode(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+/** 仅追踪尚未到期的未来周配额重置边界，避免已过期周池导致 weeklyUsageCache 永久击穿。 */
+export function computeNextWeeklyCacheResetBoundary(
+  pools: ReadonlyArray<{ resetTimeSec?: number | null }>,
+  nowSec: number,
+  currentMin: number | null = null,
+): number | null {
+  let minResetTimeSec = currentMin;
+  for (const pool of pools) {
+    if (
+      typeof pool.resetTimeSec === 'number' &&
+      Number.isFinite(pool.resetTimeSec) &&
+      pool.resetTimeSec > nowSec
+    ) {
+      if (minResetTimeSec === null || pool.resetTimeSec < minResetTimeSec) {
+        minResetTimeSec = pool.resetTimeSec;
+      }
+    }
+  }
+  return minResetTimeSec;
+}
+
+/** 判断周配额归因缓存是否仍在 TTL 与未来重置边界之内。 */
+export function isWeeklyUsageCacheFresh(
+  entry: { cachedAtMs: number; minResetTimeSec: number | null } | undefined,
+  nowMs: number,
+  nowSec: number,
+  ttlMs: number,
+): boolean {
+  return Boolean(
+    entry &&
+    nowMs - entry.cachedAtMs < ttlMs &&
+    (entry.minResetTimeSec === null || nowSec < entry.minResetTimeSec),
+  );
+}
+
+/** 受控只读 GitHub Release 更新检查：严格 HTTPS-only、禁止降级重定向、超时 8s、零遥测、自动遵循受控代理配置。 */
+export async function checkLatestGitHubRelease(options?: {
+  currentVersion?: string;
+  fetchImpl?: typeof globalThis.fetch;
+  timeoutMs?: number;
+}): Promise<ReleaseUpdateCheckResult> {
+  const currentVersion = normalizeReleaseVersion(options?.currentVersion ?? APP_VERSION) || APP_VERSION;
+  const timeoutMs = Math.max(500, Math.min(8_000, Math.floor(options?.timeoutMs ?? 8_000)));
+  const buildFailure = (error: string): ReleaseUpdateCheckResult => ({
+    ok: false,
+    currentVersion,
+    latestVersion: null,
+    hasUpdate: false,
+    releaseUrl: GITHUB_RELEASES_PAGE_URL,
+    publishedAt: null,
+    error,
+  });
+
+  let currentUrl = new URL(GITHUB_LATEST_RELEASE_URL);
+  if (!isAllowedHttpsGitHubReleaseEndpoint(currentUrl)) {
+    return buildFailure('HTTPS GitHub endpoint required');
+  }
+  const fetchFn = options?.fetchImpl ?? createProxyFetch({ timeoutMs, maxResponseBytes: 512 * 1024 });
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    let response: Response | undefined;
+    for (let hop = 0; hop <= MAX_RELEASE_CHECK_REDIRECTS; hop++) {
+      response = await fetchFn(currentUrl.href, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'GravityBox',
+        },
+        signal,
+      });
+
+      if (response.url) {
+        let finalUrl: URL;
+        try {
+          finalUrl = new URL(response.url);
+        } catch {
+          void response.body?.cancel?.().catch(() => {});
+          return buildFailure('HTTPS GitHub endpoint required');
+        }
+        if (!isAllowedHttpsGitHubReleaseEndpoint(finalUrl)) {
+          void response.body?.cancel?.().catch(() => {});
+          return buildFailure('HTTPS GitHub endpoint required');
+        }
+      }
+
+      if (!isRedirectStatusCode(response.status)) {
+        break;
+      }
+
+      const location = response.headers.get('location')?.trim() ?? '';
+      void response.body?.cancel?.().catch(() => {});
+      if (!location) {
+        return buildFailure(`HTTP ${response.status}`);
+      }
+      if (hop >= MAX_RELEASE_CHECK_REDIRECTS) {
+        return buildFailure('Too many redirects');
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        return buildFailure('Invalid redirect URL');
+      }
+      if (!isAllowedHttpsGitHubReleaseEndpoint(nextUrl)) {
+        return buildFailure('HTTPS GitHub redirect required');
+      }
+      currentUrl = nextUrl;
+    }
+
+    if (!response) {
+      return buildFailure('Too many redirects');
+    }
+    if (!response.ok) {
+      return buildFailure(`HTTP ${response.status}`);
+    }
+    const body = await response.json() as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.draft === true || body.prerelease === true) {
+      return buildFailure(bt('main.response_invalid_format'));
+    }
+    const latestVersion = normalizeReleaseVersion(body.tag_name ?? body.name);
+    if (!latestVersion) {
+      return buildFailure(bt('main.response_invalid_format'));
+    }
+    const releaseUrl = sanitizeHttpsGitHubReleaseUrl(body.html_url);
+    const publishedAt = typeof body.published_at === 'string' && body.published_at.trim()
+      ? body.published_at.trim()
+      : null;
+    return {
+      ok: true,
+      currentVersion,
+      latestVersion,
+      hasUpdate: isNewerSemver(latestVersion, currentVersion),
+      releaseUrl,
+      publishedAt,
+      error: null,
+    };
+  } catch (error) {
+    return buildFailure(sanitizeErrorMessage(error));
+  }
+}
+
+export function sendIpcRequestToEndpoint(
+  endpoint: string,
+  requestPayload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<any> {
+  return new Promise((resolveReply, reject) => {
+    const client = createConnection(endpoint);
+    let buffer = '';
+    let received = 0;
+    let settled = false;
+    const decoder = new StringDecoder('utf8');
+    const finishResolve = (value: any) => {
+      if (!settled) {
+        settled = true;
+        resolveReply(value);
+      }
+    };
+    const finishReject = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+    client.setTimeout(timeoutMs, () => {
+      client.destroy();
+      finishReject(new Error(bt('main.request_timeout')));
+    });
+    client.on('connect', () => client.write(JSON.stringify(requestPayload) + '\n'));
+    client.on('data', bytes => {
+      // CLI 必须与 socket 服务端一样按 UTF-8 流解码：多字节中文可能跨 chunk 边界，
+      // 逐 chunk toString() 会产生 U+FFFD 并损坏 coverage_report/dictionary_export 的 JSON。
+      received += bytes.length;
+      if (received > 4_000_000) {
+        client.destroy();
+        finishReject(new Error(bt('main.response_too_large')));
+        return;
+      }
+      buffer += decoder.write(bytes);
+      if (buffer.includes('\n')) {
+        client.end();
+        try {
+          finishResolve(JSON.parse(buffer.split('\n')[0]!));
+        } catch {
+          finishReject(new Error(bt('main.response_invalid_format')));
+        }
+      }
+    });
+    client.on('end', () => {
+      buffer += decoder.end();
+      if (!settled) {
+        const line = buffer.trim();
+        if (line) {
+          try {
+            finishResolve(JSON.parse(line));
+            return;
+          } catch {}
+        }
+        finishReject(new Error(bt('main.response_invalid_format')));
+      }
+    });
+    client.on('close', () => {
+      if (!settled) {
+        finishReject(new Error(bt('main.assistant_not_running')));
+      }
+    });
+    client.on('error', () => finishReject(new Error(bt('main.assistant_not_running'))));
+  });
+}
+
 export async function request(command: string): Promise<any> {
   const argv = process.argv.slice(2);
   const targetStateDir = resolve(cliOption(argv, '--state-dir', defaultGravityBoxStateDir())!);
@@ -434,21 +714,8 @@ export async function request(command: string): Promise<any> {
   }
   await validateIpcEndpointForClient(target.endpoint);
   const requestPayload = target.authToken ? { command, authToken: target.authToken } : { command };
-  return new Promise((resolveReply, reject) => {
-    const client = createConnection(target.endpoint); let buffer = ''; let received = 0;
-    const decoder = new StringDecoder('utf8');
-    client.setTimeout(['status', 'ping', 'task_list', 'proxy_get'].includes(command) ? 8000 : 120000, () => { client.destroy(); reject(new Error(bt('main.request_timeout'))); });
-    client.on('connect', () => client.write(JSON.stringify(requestPayload) + '\n'));
-    client.on('data', bytes => {
-      // CLI 必须与 socket 服务端一样按 UTF-8 流解码：多字节中文可能跨 chunk 边界，
-      // 逐 chunk toString() 会产生 U+FFFD 并损坏 coverage_report/dictionary_export 的 JSON。
-      received += bytes.length;
-      if (received > 4_000_000) { client.destroy(); reject(new Error(bt('main.response_too_large'))); return; }
-      buffer += decoder.write(bytes);
-      if (buffer.includes('\n')) { client.end(); try { resolveReply(JSON.parse(buffer.split('\n')[0]!)); } catch { reject(new Error(bt('main.response_invalid_format'))); } }
-    });
-    client.on('error', () => reject(new Error(bt('main.assistant_not_running'))));
-  });
+  const timeoutMs = ['status', 'ping', 'task_list', 'proxy_get', 'release_update_check'].includes(command) ? 8000 : 120000;
+  return sendIpcRequestToEndpoint(target.endpoint, requestPayload, timeoutMs);
 }
 async function run() {
   const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -529,10 +796,31 @@ async function run() {
   const accountsManager = new AccountsManager(stateDir, { target });
   const weeklySnapshotStore = new WeeklyQuotaSnapshotStore(stateDir);
   const WEEKLY_USAGE_CACHE_LIMIT = 8;
-  const weeklyUsageCache = new Map<string, { generatedAtSec: number; accounts: AccountWeeklyAttribution[] }>();
+  const WEEKLY_USAGE_CACHE_TTL_MS = 60_000;
+  type WeeklyQuotaUsageAccountItem = AccountWeeklyAttribution & { isActive: boolean };
+  type WeeklyUsageCacheEntry = {
+    generatedAtSec: number;
+    accounts: WeeklyQuotaUsageAccountItem[];
+    cachedAtMs: number;
+    minResetTimeSec: number | null;
+  };
+  const weeklyUsageCache = new Map<string, WeeklyUsageCacheEntry>();
   const weeklyHintDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const weeklyHintLastComputedAt = new Map<string, number>();
-  const setWeeklyUsageCache = (key: string, value: { generatedAtSec: number; accounts: AccountWeeklyAttribution[] }) => {
+  const weeklyHintPurgeGen = new Map<string, number>();
+  const invalidateWeeklyHintForEmail = (rawEmail: string) => {
+    const emailLower = rawEmail.trim().toLowerCase();
+    if (!emailLower) return;
+    const pendingTimer = weeklyHintDebounceTimers.get(emailLower);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      weeklyHintDebounceTimers.delete(emailLower);
+    }
+    weeklyHintLastComputedAt.delete(emailLower);
+    weeklyHintPurgeGen.set(emailLower, (weeklyHintPurgeGen.get(emailLower) ?? 0) + 1);
+    weeklySnapshotStore.setMemoryHint(emailLower, null);
+  };
+  const setWeeklyUsageCache = (key: string, value: WeeklyUsageCacheEntry) => {
     if (weeklyUsageCache.has(key)) weeklyUsageCache.delete(key);
     weeklyUsageCache.set(key, value);
     while (weeklyUsageCache.size > WEEKLY_USAGE_CACHE_LIMIT) {
@@ -726,6 +1014,17 @@ async function run() {
   process.once('exit', () => backendLease?.releaseSync());
   process.once('SIGTERM', earlySignalExit);
   process.once('SIGINT', earlySignalExit);
+  let stopping = false;
+  let storeHandle: DictionaryStore | undefined;
+  let controllerHandle: Controller | undefined;
+  let tasksHandle: Tasks | undefined;
+  let serverHandle: ReturnType<typeof createServer> | undefined;
+  let cleanupIpcHandle: (() => Promise<void>) | undefined;
+  let startupPricingSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicPricingSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let startupQuotaRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicQuotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  let periodicRemoteSyncTimer: ReturnType<typeof setInterval> | undefined;
   try {
   // Preserve the original config once before migrating the retired channel.
   if (configuredChannel === 'insiders') {
@@ -779,6 +1078,7 @@ async function run() {
   setActiveLocale(initialLang.resolvedLocale);
   const initialDictInfo = await resolveDictionaryForLocale(baseDir, initialLang.resolvedLocale);
   const store = new DictionaryStore(initialDictInfo.baseDir, userDir);
+  storeHandle = store;
   let fallback;
   try {
     const cachedRaw = JSON.parse(await readFile(join(channelStateDir, 'last-valid-dictionary.json'), 'utf8'));
@@ -789,7 +1089,6 @@ async function run() {
   }
   catch { fallback = await loadDictionary(initialDictInfo.baseDir); }
   await store.start(fallback);
-  let stopping = false;
   let writeChain = Promise.resolve();
   let statusTasks:Tasks|undefined;
   let syncRemoteTargetStateAndMaybeTriggerSync: () => void = () => {};
@@ -901,6 +1200,7 @@ async function run() {
     reloadDictionary: async () => { await store.reload(); await applyChain; if (store.lastError) throw new Error(store.lastError); },
     onStatus,
   });
+  controllerHandle = controller;
   let lastConnectedRemoteEnvs = new Map<string, { hostLabel: string; state: string; email: string }>();
   const lastRemoteHeartbeatAtMs = new Map<string, number>();
   const remoteLastSyncedAtSec = new Map<string, number>();
@@ -992,16 +1292,19 @@ async function run() {
     const timer = setTimeout(() => {
       weeklyHintDebounceTimers.delete(emailLower);
       if (stopping) return;
+      const runPurgeGen = weeklyHintPurgeGen.get(emailLower) ?? 0;
       weeklyHintLastComputedAt.set(emailLower, Date.now());
       void (async () => {
         try {
           await weeklySnapshotStore.load().catch(() => {});
+          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
           const checkNowMs = Date.now();
           const checkNowSec = Math.floor(checkNowMs / 1000);
           const [index, live] = await Promise.all([
             accountsManager.loadIndex().catch(() => null),
             probeLiveCached().catch(() => null),
           ]);
+          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
           const matchedSummary = (index?.accounts ?? []).find(a => a.email.trim().toLowerCase() === emailLower);
           const saved = matchedSummary ? await accountsManager.getAccount(matchedSummary.id).catch(() => null) : null;
           const liveMatched = live?.email && live.email.trim().toLowerCase() === emailLower ? live : null;
@@ -1028,6 +1331,7 @@ async function run() {
           const evs = qRange
             ? await usageManager.getEventsWithCostsInRange(qRange.startSec, qRange.endSec).catch(() => [])
             : [];
+          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
           const attr = computeAccountWeeklyAttribution({
             accountId: saved?.id ?? null,
             email: emailDisplay,
@@ -1038,6 +1342,7 @@ async function run() {
             nowSec: checkNowSec,
             includeHistory: false,
           });
+          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
           weeklySnapshotStore.setMemoryHint(emailDisplay, attr);
         } catch {}
       })();
@@ -1113,6 +1418,10 @@ async function run() {
       getQuotaOverview: (quota, tsMs) => accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs }),
       formatResetTime,
       resolveUnsavedTier: (live, overview) => resolveUnsavedLiveSubscriptionTier(live, overview),
+      getWeeklyOtherClientHint: email => {
+        const hint = weeklySnapshotStore.getMemoryHint(email);
+        return hint?.hasConfirmedOther ? hint : null;
+      },
     });
   };
   syncRemoteTargetStateAndMaybeTriggerSync = () => {
@@ -1298,7 +1607,7 @@ async function run() {
 
     return buildUnifiedEnvironmentSnapshot({ nowMs, remoteSessionsOverride: sessions }).remoteSessions;
   }
-  const tasks = new Tasks(stateDir, () => onStatus(controller.snapshot()));statusTasks=tasks; await tasks.start();
+  const tasks = new Tasks(stateDir, () => onStatus(controller.snapshot()));statusTasks=tasks;tasksHandle=tasks; await tasks.start();
   usageManager.setOnPricingUpdated(() => {
     onStatus(controller.snapshot());
     void controller.refreshHudForPricingChange().catch(() => {});
@@ -1397,12 +1706,50 @@ async function run() {
     if (live?.email && !currentId) return null;
     return accountsManager.selectBestAccount(config, { currentId, currentEmail: detectedEmail ?? undefined, currentQuota: live?.quota });
   }
+  let shutdownPromise: Promise<void> | null = null;
+  const runShutdownCleanup = () => {
+    if (shutdownPromise) return shutdownPromise;
+    stopping = true;
+    if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
+    if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
+    if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
+    if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
+    for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
+    weeklyHintDebounceTimers.clear();
+    weeklyUsageCache.clear();
+    try { serverHandle?.close(); } catch {}
+    shutdownPromise = (async () => {
+      try {
+        await accountLogin.close().catch(() => {});
+        await tasks.stop().catch(() => {});
+        try { store.close(); } catch {}
+        await controller.stop().catch(() => {});
+        await weeklySnapshotStore.flush().catch(() => {});
+        await liveSnapshotWriteChain.catch(() => {});
+        await writeChain.catch(() => {});
+        await cacheChain.catch(() => {});
+      } finally {
+        await cleanupIpc();
+        await backendLease?.release().catch(() => {});
+      }
+    })();
+    return shutdownPromise;
+  };
   const server = createServer(client => {
     // 首行请求接收前采用 10s 短超时；解析出合法指令后再切换至 120s 长操作超时
     client.setTimeout(10_000, () => client.destroy());
     let input = ''; let received = 0; let handled = false; let parsed: any; let ownsIdempotency=false;
     const reply = (value: unknown) => {
-      if(ownsIdempotency){ownsIdempotency=false;idempotencyStore.complete(String(parsed.idempotencyKey),value);}
+      if (ownsIdempotency) {
+        ownsIdempotency = false;
+        const key = String(parsed.idempotencyKey);
+        if (value && typeof value === 'object' && (value as { ok?: unknown }).ok === false) {
+          idempotencyStore.fail(key, value);
+        } else {
+          idempotencyStore.complete(key, value);
+        }
+      }
       if (client.destroyed) return;
       const withId = (parsed?.id !== undefined && typeof value === 'object' && value !== null)
         ? { id: parsed.id, ...(value as any), ...(parsed.requestId !== undefined ? { requestId: parsed.requestId } : {}) }
@@ -1786,35 +2133,33 @@ async function run() {
           let hasRunningTask = false;
           let taskReason = '';
           let maxLsCpu = 0;
-          try {
-            if (isWindows()) {
-              const stableRoots = new Set<string>([target.appPath]);
-              const insidersRoots = new Set<string>();
-              for (const dir of defaultAntigravityInstallDirs()) {
-                stableRoots.add(join(dir, 'Antigravity'));
-                insidersRoots.add(join(dir, 'Antigravity - Insiders'));
-                insidersRoots.add(join(dir, 'Antigravity Insiders'));
-                insidersRoots.add(join(dir, 'Antigravity-Insiders'));
-              }
-              const procs = await appProcesses([...stableRoots, ...insidersRoots]);
-              const classified = classifyWindowsProcesses(procs, target.appPath);
-              uiRunning = classified.uiRunning;
-              insidersRunning = classified.insidersRunning;
-              detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
-              detachedDaemonKinds = classified.detachedDaemonKinds;
-            } else {
-              const classified = await sampleAntigravityProcesses({
-                appPath: target.appPath,
-                checkInsiders: true,
-                insidersPrefix: '/Applications/Antigravity - Insiders.app/Contents/',
-              });
-              uiRunning = classified.uiRunning;
-              insidersRunning = classified.insidersRunning;
-              detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
-              detachedDaemonKinds = classified.detachedDaemonKinds;
-              maxLsCpu = classified.maxLsCpu;
+          if (isWindows()) {
+            const stableRoots = new Set<string>([target.appPath]);
+            const insidersRoots = new Set<string>();
+            for (const dir of defaultAntigravityInstallDirs()) {
+              stableRoots.add(join(dir, 'Antigravity'));
+              insidersRoots.add(join(dir, 'Antigravity - Insiders'));
+              insidersRoots.add(join(dir, 'Antigravity Insiders'));
+              insidersRoots.add(join(dir, 'Antigravity-Insiders'));
             }
-          } catch {}
+            const procs = await appProcesses([...stableRoots, ...insidersRoots]);
+            const classified = classifyWindowsProcesses(procs, target.appPath);
+            uiRunning = classified.uiRunning;
+            insidersRunning = classified.insidersRunning;
+            detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
+            detachedDaemonKinds = classified.detachedDaemonKinds;
+          } else {
+            const classified = await sampleAntigravityProcesses({
+              appPath: target.appPath,
+              checkInsiders: true,
+              insidersPrefix: '/Applications/Antigravity - Insiders.app/Contents/',
+            });
+            uiRunning = classified.uiRunning;
+            insidersRunning = classified.insidersRunning;
+            detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
+            detachedDaemonKinds = classified.detachedDaemonKinds;
+            maxLsCpu = classified.maxLsCpu;
+          }
           const stableRunning = uiRunning;
           const appRunning = uiRunning || insidersRunning;
           const detachedDaemonCount = detachedDaemons.length;
@@ -1869,13 +2214,18 @@ async function run() {
             activeSshWindowsCount: sshSummary.count,
             activeSshHosts: sshSummary.hosts,
           });
-        })().catch(error => reply({ ok: false, state: 'unknown', error: sanitizeErrorMessage(error) }));
+        })().catch(error => reply({ ok: false, state: 'unknown', safe: false, error: sanitizeErrorMessage(error) }));
         return;
       }
       // 只读及自管理锁的配额刷新命令直接并发响应，不阻塞在全局写锁 commandChain 队列后
       const isReadOnlyAutoSwitch = command === 'auto_switch_best' && parsed.execute !== true;
-      if (['proxy_get', 'maintenance_scan', 'maintenance_history', 'account_recovery_info', 'auto_switch_get', 'usage_snapshot_release', 'usage_events', 'usage_summary', 'usage_ledger_review', 'api_pricing_get', 'pricing_sync_status', 'quota_refresh', 'quota_refresh_start', 'remote_quota_refresh', 'weekly_quota_usage'].includes(command) || isReadOnlyAutoSwitch) {
+      if (['proxy_get', 'maintenance_scan', 'maintenance_history', 'account_recovery_info', 'auto_switch_get', 'usage_snapshot_release', 'usage_events', 'usage_summary', 'usage_ledger_review', 'api_pricing_get', 'pricing_sync_status', 'quota_refresh', 'quota_refresh_start', 'remote_quota_refresh', 'weekly_quota_usage', 'release_update_check'].includes(command) || isReadOnlyAutoSwitch) {
         (async () => {
+          if (command === 'release_update_check') {
+            const result = await checkLatestGitHubRelease();
+            reply(result);
+            return;
+          }
           if (command === 'proxy_get') {
             const resolved = await resolveEffectiveProxy({ forceRefreshSystem: parsed.force === true });
             reply({
@@ -2031,7 +2381,9 @@ async function run() {
           if (command === 'usage_snapshot_release') { usageManager.releaseSnapshot(String(parsed.snapshotId ?? '')); reply({ ok: true }); return; }
           if (command === 'usage_events') {
             const period = ['today', '7d', '30d', 'all', 'custom'].includes(String(parsed.period)) ? String(parsed.period) : 'today';
-            const customRange = period === 'custom'
+            const hasSnapshotId = typeof parsed.snapshotId === 'string' && parsed.snapshotId.trim().length > 0;
+            const hasExplicitDates = parsed.startDate !== undefined || parsed.endDate !== undefined;
+            const customRange = period === 'custom' && (hasExplicitDates || !hasSnapshotId)
               ? parseLocalDateRange(parsed.startDate, parsed.endDate)
               : undefined;
             const force = Boolean(parsed.force);
@@ -2116,7 +2468,8 @@ async function run() {
             ]);
             const detectedEmail = live?.email ?? await accountsManager.detectCurrentAntigravityEmail({ liveEmailHint: null }).catch(() => null);
             const detectedEmailLower = detectedEmail ? detectedEmail.trim().toLowerCase() : null;
-            const remoteCandidates = toRemoteQuotaCandidates(controller.getRemoteSessionsSnapshot(nowMs));
+            const remoteSessionsSnap = controller.getRemoteSessionsSnapshot(nowMs);
+            const remoteCandidates = toRemoteQuotaCandidates(remoteSessionsSnap);
             const isAll = !targetAccountId || targetAccountId === 'all';
             const targetLower = targetAccountId ? targetAccountId.toLowerCase() : '';
 
@@ -2179,15 +2532,38 @@ async function run() {
               }
             }
 
+            for (const rs of remoteSessionsSnap) {
+              if (rs.state === 'disconnected' || !rs.email) continue;
+              const remoteLower = rs.email.trim().toLowerCase();
+              if (!remoteLower || coveredEmails.has(remoteLower)) continue;
+              if (!isAll && remoteLower !== targetLower) continue;
+              const fused = fuseAccountQuotaAcrossEnvironments({
+                email: rs.email,
+                savedQuota: null,
+                liveLocalQuota: null,
+                remoteSessions: remoteCandidates,
+                nowMs,
+              });
+              coveredEmails.add(remoteLower);
+              candidates.push({
+                accountId: null,
+                email: rs.email,
+                name: rs.name ?? null,
+                quota: fused.quota ?? rs.quota ?? null,
+                isActive: Boolean(detectedEmailLower && remoteLower === detectedEmailLower),
+              });
+            }
+
             candidates.sort((a, b) => (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0));
 
             const ledgerRev = usageSnap?.snapshot_id ?? String(usageSnap?.generated_at ?? 0);
             const quotaSig = candidates
-              .map(c => `${c.accountId ?? ''}:${c.email.toLowerCase()}:${c.quota?.last_updated ?? 0}:${c.isActive ? 1 : 0}`)
+              .map(c => `${c.accountId ?? ''}:${c.email.toLowerCase()}:${c.name ?? ''}:${c.quota?.last_updated ?? 0}:${c.isActive ? 1 : 0}`)
               .join(',');
             const cacheKey = `${ledgerRev}|${weeklySnapshotStore.getRevision()}|${targetAccountId || 'all'}|${includeHistory ? '1' : '0'}|${quotaSig}`;
             const cachedWeekly = weeklyUsageCache.get(cacheKey);
-            if (cachedWeekly) {
+            const cacheFresh = isWeeklyUsageCacheFresh(cachedWeekly, nowMs, nowSec, WEEKLY_USAGE_CACHE_TTL_MS);
+            if (cachedWeekly && cacheFresh) {
               setWeeklyUsageCache(cacheKey, cachedWeekly);
               for (const attr of cachedWeekly.accounts) {
                 weeklySnapshotStore.setMemoryHint(attr.email, attr);
@@ -2198,6 +2574,15 @@ async function run() {
                 accounts: cachedWeekly.accounts,
               });
               return;
+            }
+            if (cachedWeekly) {
+              weeklyUsageCache.delete(cacheKey);
+            }
+
+            const purgeGenSnapshot = new Map<string, number>();
+            for (const cand of candidates) {
+              const lower = cand.email.trim().toLowerCase();
+              purgeGenSnapshot.set(lower, weeklyHintPurgeGen.get(lower) ?? 0);
             }
 
             const queryRange = computeWeeklyEventQueryRange({
@@ -2210,8 +2595,10 @@ async function run() {
               ? await usageManager.getEventsWithCostsInRange(queryRange.startSec, queryRange.endSec).catch(() => [])
               : [];
 
-            const accounts: AccountWeeklyAttribution[] = [];
+            const accounts: WeeklyQuotaUsageAccountItem[] = [];
+            let minResetTimeSec: number | null = null;
             for (const cand of candidates) {
+              const emailLower = cand.email.trim().toLowerCase();
               const attr = computeAccountWeeklyAttribution({
                 accountId: cand.accountId,
                 email: cand.email,
@@ -2222,13 +2609,21 @@ async function run() {
                 nowSec,
                 includeHistory,
               });
-              weeklySnapshotStore.setMemoryHint(cand.email, attr);
+              if (!stopping && (weeklyHintPurgeGen.get(emailLower) ?? 0) === (purgeGenSnapshot.get(emailLower) ?? 0)) {
+                weeklySnapshotStore.setMemoryHint(cand.email, attr);
+              }
               if (attr.pools.length > 0) {
-                accounts.push(attr);
+                minResetTimeSec = computeNextWeeklyCacheResetBoundary(attr.pools, nowSec, minResetTimeSec);
+                accounts.push({ ...attr, isActive: Boolean(cand.isActive) });
               }
             }
 
-            setWeeklyUsageCache(cacheKey, { generatedAtSec: nowSec, accounts });
+            setWeeklyUsageCache(cacheKey, {
+              generatedAtSec: nowSec,
+              accounts,
+              cachedAtMs: nowMs,
+              minResetTimeSec,
+            });
             reply({
               ok: true,
               generatedAtSec: nowSec,
@@ -2282,6 +2677,7 @@ async function run() {
           if(command==='metadata_scan_start'){const taskId=tasks.begin('deep-scan',bt('main.task.deep_scan_title'),async(signal,_progress,commit)=>controller.metadataScan(signal,parsed.nativeMenus,commit));reply({ok:true,taskId});return;}
           if (command === 'account_save_current') {
             const acc = await accountsManager.saveCurrentAccount({ homeDir, appSupportDir });
+            weeklyUsageCache.clear();
             reply({
               ok: true,
               account: projectAccountForIpcNormalized(acc, {
@@ -2293,6 +2689,7 @@ async function run() {
           }
           if (command === 'account_import_json') {
             const res = await accountsManager.importAccountsFromJson(parsed.paths ?? parsed.files);
+            weeklyUsageCache.clear();
             await syncActiveAccountToUsageManager(true).catch(() => {});
             reply({
               ok: true,
@@ -2310,6 +2707,7 @@ async function run() {
           }
           if (command === 'account_upsert') {
             const acc = await accountsManager.upsertAccount(parsed.data ?? parsed.account ?? parsed);
+            weeklyUsageCache.clear();
             const identity = await resolveActiveIdentityForIpc();
             const isActive = isIdentityActiveAccount(identity, acc);
             reply({
@@ -2323,6 +2721,7 @@ async function run() {
           }
           if (command === 'account_rename') {
             const acc = await accountsManager.renameAccount(String(parsed.id ?? ''), parsed.name);
+            weeklyUsageCache.clear();
             const identity = await resolveActiveIdentityForIpc();
             const isActive = isIdentityActiveAccount(identity, acc);
             reply({
@@ -2345,6 +2744,7 @@ async function run() {
               await switchService.purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail }).catch(() => {});
             }
             if (deletedEmail) {
+              invalidateWeeklyHintForEmail(deletedEmail);
               await weeklySnapshotStore.purgeAccount(deletedEmail).catch(() => {});
             }
             weeklyUsageCache.clear();
@@ -2396,8 +2796,8 @@ async function run() {
           if (command === 'account_oauth_cancel') { reply({ ok: true, ...accountLogin.cancel(String(parsed.id || '')) }); return; }
           if (command === 'account_add_token_start') {
             const refreshToken = String(parsed.refreshToken || '');
-            const taskId = tasks.begin('account-add', bt('main.task.account_add_title'), async (_signal, _progress, commit) => {
-              commit();
+            const taskId = tasks.begin('account-add', bt('main.task.account_add_title'), async (signal, _progress, _commit) => {
+              signal.throwIfAborted();
               const acc = await accountsManager.addAccountWithRefreshToken(refreshToken);
               return { ok: true, message: bt('main.task.account_add_done', { email: acc.email }) };
             });
@@ -2504,27 +2904,9 @@ async function run() {
           else if (command === 'toggle') {if(!fixture)throw new Error(bt('main.shortcut_removed'));await controller.toggleLanguage();}
           else if (command === 'reload') await store.reload();
           else if (command === 'stop') {
-            stopping = true;
-            clearTimeout(startupPricingSyncTimer);
-            clearInterval(periodicPricingSyncTimer);
-            clearTimeout(startupQuotaRefreshTimer);
-            clearInterval(periodicQuotaRefreshTimer);
-            clearInterval(periodicRemoteSyncTimer);
-            server.close();
-            try {
-              await accountLogin.close().catch(() => {});
-              await tasks.stop().catch(() => {});
-              try { store.close(); } catch {}
-              await controller.stop().catch(() => {});
-              await weeklySnapshotStore.flush().catch(() => {});
-              await writeChain.catch(() => {});
-              await cacheChain.catch(() => {});
-              reply({ ok: true, status: controller.snapshot() });
-            } finally {
-              await cleanupIpc();
-              await backendLease?.release().catch(() => {});
-              setTimeout(() => process.exit(0), 100);
-            }
+            await runShutdownCleanup();
+            reply({ ok: true, status: controller.snapshot() });
+            setTimeout(() => process.exit(0), 50).unref?.();
             return;
           }
           else throw new Error(bt('main.unknown_command'));
@@ -2534,6 +2916,7 @@ async function run() {
       });
     });
   });
+  serverHandle = server;
   let autoPricingSyncInFlight: Promise<void> | null = null;
   maybeScheduleAutoPricingSync = (reason, unpricedKeys) => {
     if (stopping || !usageManager.isAutoRemotePricingSyncEnabled()) return;
@@ -2559,9 +2942,9 @@ async function run() {
       autoPricingSyncInFlight = null;
     });
   };
-  const startupPricingSyncTimer = setTimeout(() => maybeScheduleAutoPricingSync('startup'), 3_000);
+  startupPricingSyncTimer = setTimeout(() => maybeScheduleAutoPricingSync('startup'), 3_000);
   startupPricingSyncTimer.unref();
-  const periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
+  periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
   periodicPricingSyncTimer.unref();
   let autoQuotaRefreshCheckInFlight = false;
   let lastAutoQuotaRefreshStartAt = 0;
@@ -2684,11 +3067,11 @@ async function run() {
       autoQuotaRefreshCheckInFlight = false;
     });
   };
-  const startupQuotaRefreshTimer = setTimeout(() => maybeScheduleAutoQuotaRefresh(), 5_000);
+  startupQuotaRefreshTimer = setTimeout(() => maybeScheduleAutoQuotaRefresh(), 5_000);
   startupQuotaRefreshTimer.unref();
-  const periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
+  periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
   periodicQuotaRefreshTimer.unref();
-  const periodicRemoteSyncTimer = setInterval(() => {
+  periodicRemoteSyncTimer = setInterval(() => {
     if (stopping || fixture) return;
     syncRemoteTargetStateAndMaybeTriggerSync();
     remoteSyncCoordinator.triggerSync();
@@ -2705,6 +3088,7 @@ async function run() {
       process.umask(previousUmask);
     }
   }
+  cleanupIpcHandle = cleanupIpc;
   server.on('error', error => {
     console.error(`[GravityBox] ${sanitizeError(error?.message ?? bt('main.uncaught_exception'))}`);
   });
@@ -2714,30 +3098,14 @@ async function run() {
     await finalizeIpcEndpointAfterListen(socketPath);
   }
   const stop = async (code = 0) => {
-    if (stopping) return; stopping = true;
-    clearTimeout(startupPricingSyncTimer);
-    clearInterval(periodicPricingSyncTimer);
-    clearTimeout(startupQuotaRefreshTimer);
-    clearInterval(periodicQuotaRefreshTimer);
-    clearInterval(periodicRemoteSyncTimer);
-    for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
-    weeklyHintDebounceTimers.clear();
-    weeklyUsageCache.clear();
-    server.close();
-    try {
-      await commandChain.catch(() => {});
-      await accountLogin.close().catch(() => {});
-      await tasks.stop().catch(() => {});
-      try { store.close(); } catch {}
-      await controller.stop().catch(() => {});
-      await weeklySnapshotStore.flush().catch(() => {});
-      await writeChain.catch(() => {});
-      await cacheChain.catch(() => {});
-    } finally {
-      await cleanupIpc();
-      await backendLease?.release().catch(() => {});
-      process.exit(code);
+    if (stopping) {
+      await shutdownPromise?.catch(() => {});
+      return;
     }
+    stopping = true;
+    await commandChain.catch(() => {});
+    await runShutdownCleanup();
+    process.exit(code);
   };
   process.off('SIGTERM', earlySignalExit); process.off('SIGINT', earlySignalExit);
   process.on('SIGTERM', () => void stop()); process.on('SIGINT', () => void stop());
@@ -2783,7 +3151,25 @@ async function run() {
   await controller.start();
   void syncActiveAccountToUsageManager(true).catch(() => {});
   } catch (error) {
-    if (windowsIpcSession) {
+    stopping = true;
+    if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
+    if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
+    if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
+    if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
+    for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
+    weeklyHintDebounceTimers.clear();
+    weeklyUsageCache.clear();
+    try { serverHandle?.close(); } catch {}
+    await accountLogin.close().catch(() => {});
+    await tasksHandle?.stop().catch(() => {});
+    try { storeHandle?.close(); } catch {}
+    await controllerHandle?.stop().catch(() => {});
+    await weeklySnapshotStore.flush().catch(() => {});
+    await liveSnapshotWriteChain.catch(() => {});
+    if (cleanupIpcHandle) {
+      await cleanupIpcHandle().catch(() => {});
+    } else if (windowsIpcSession) {
       await cleanupIpcSession(stateDir, process.pid).catch(() => {});
     }
     await backendLease?.release().catch(() => {});

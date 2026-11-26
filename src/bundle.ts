@@ -425,6 +425,9 @@ export async function fetchRemoteBundleHashViaCdp(
   cdp: Pick<CDP, 'evaluate'>,
   contextId: number
 ): Promise<{ source: string | undefined; hash: string; bytes: number }> {
+  if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId)) {
+    throw new Error(bt('cdp.eval_failed'));
+  }
   const res = await cdp.evaluate(
     `(async () => {
       const resp = await fetch('/main.js', { cache: 'force-cache' });

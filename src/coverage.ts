@@ -130,7 +130,7 @@ export function resolveCoverageTranslation(
 export function coverageScopes(entry: Pick<CoverageEntry, 'sources'>): CoverageScope[] {
   const scopes = new Map<string, CoverageScope>();
   for (const source of entry.sources) {
-    const match = source.match(/^可见界面 (\S+) (\S+)$/);
+    const match = source.match(/^(?:可见界面|Visible UI) (\S+) (\S+)$/);
     if (!match) continue;
     const scope = { route: normalize(match[1]!), kind: normalize(match[2]!) };
     scopes.set(`${scope.route}|${scope.kind}`, scope);
@@ -277,9 +277,12 @@ function collectNativeAsarEntries(
 export function asarSources(buffer: Buffer): CoverageSource[] {
   const { jsonSize, dataOffset } = parseAsarHeaderPrefix(buffer, 8_000_000);
   if (jsonSize + 16 > buffer.length || dataOffset > buffer.length) throw new Error(bt('coverage.err.invalid_resource_index'));
-  const header = JSON.parse(buffer.subarray(16, 16 + jsonSize).toString()) as { files?: Record<string, AsarFileEntry> };
+  const header = JSON.parse(buffer.subarray(16, 16 + jsonSize).toString()) as unknown;
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    throw new Error(bt('coverage.err.invalid_resource_index'));
+  }
   const result: CoverageSource[] = [];
-  for (const { path, entry } of collectNativeAsarEntries(header.files)) {
+  for (const { path, entry } of collectNativeAsarEntries((header as { files?: Record<string, AsarFileEntry> }).files)) {
     const range = resolveAsarEntryRange(entry, dataOffset, 2_000_000, { fileSize: buffer.length });
     if (!range) continue;
     result.push({ id: `app.asar/${path}`, scope: 'native', source: buffer.subarray(range.offset, range.offset + range.size).toString() });

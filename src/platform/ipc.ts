@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { join, posix, resolve, win32 } from 'node:path';
 import { bt } from '../i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser } from './fs.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, unlinkWithRetry } from './fs.js';
 import { resolveWin32HelperPath, verifyPipeServer } from './win32-helper.js';
 
 const NAMED_PIPE_RE = /^\\\\[.?]\\pipe\\/i;
@@ -47,6 +47,9 @@ function normalizeWindowsStateDirForHash(stateDir: string): string {
     resolved = '\\\\' + resolved.slice(8);
   } else if (/^\\\\\?\\/.test(resolved)) {
     resolved = resolved.slice(4);
+  }
+  if (/^[a-zA-Z]:$/.test(resolved)) {
+    resolved += '\\';
   }
   return resolved.toLowerCase();
 }
@@ -147,7 +150,7 @@ export async function writeIpcSession(
     }
     await atomicRenameWithRetry(tempPath, targetPath);
   } finally {
-    await unlink(tempPath).catch(() => {});
+    await unlinkWithRetry(tempPath).catch(() => {});
   }
   return targetPath;
 }
@@ -226,7 +229,7 @@ export async function cleanupIpcSession(stateDir: string, expectedPid?: number):
       // Corrupt/stale file — safe to remove below
     }
   }
-  await unlink(targetPath).catch(() => {});
+  await unlinkWithRetry(targetPath).catch(() => {});
 }
 
 /**

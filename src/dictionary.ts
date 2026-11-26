@@ -1,13 +1,14 @@
 import {withProcessLease} from './process-lock.js';
 import {decodeScopedKey} from './candidates.js';
-import { access, mkdir, readFile, readdir, rename, lstat } from 'node:fs/promises';
-import { watch, type FSWatcher } from 'node:fs';
+import { access, mkdir, open, readFile, readdir, lstat } from 'node:fs/promises';
+import { watch, type FSWatcher, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { atomicJson } from './files.js';
 import { SUPPORTED_BUNDLES, normalizeText as normalize } from './bundle.js';
 import { bt, getActiveLocale } from './i18n.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, safeOpenFlagsNoFollow } from './platform/index.js';
 
 export type DeclarativeTemplateRule = {
   key: string;
@@ -110,7 +111,7 @@ async function migrateLegacyLocked(userDir:string, options:{supportedVersions?:I
         const targetBackup = exists
           ? join(userDir, `${file}.migrated.${Date.now()}-${randomUUID().slice(0, 8)}`)
           : defaultBackup;
-        await rename(join(userDir, file), targetBackup);
+        await atomicRenameWithRetry(join(userDir, file), targetBackup);
       } catch {}
     }
   } catch {}
@@ -365,33 +366,58 @@ function isRepeatableBraceQuantifier(tail: string): boolean {
 }
 
 export function hasNestedQuantifiedGroup(pattern: string): boolean {
-  const groupHasQuantifier: boolean[] = [];
+  const groupState: Array<{ quantified: boolean; alternated: boolean }> = [];
   let inCharClass = false;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
-    if (ch === '\\') { i++; continue; }
+    if (ch === '\\') {
+      const escaped = pattern[i + 1] ?? '';
+      if (!inCharClass) {
+        if ((escaped >= '1' && escaped <= '9') || (escaped === 'k' && pattern[i + 2] === '<')) {
+          return true;
+        }
+      }
+      i++;
+      continue;
+    }
     if (ch === '[') { inCharClass = true; continue; }
     if (ch === ']' && inCharClass) { inCharClass = false; continue; }
     if (inCharClass) continue;
     if (ch === '(') {
-      groupHasQuantifier.push(false);
+      if (
+        pattern[i + 1] === '?' &&
+        (pattern[i + 2] === '=' ||
+          pattern[i + 2] === '!' ||
+          (pattern[i + 2] === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')))
+      ) {
+        return true;
+      }
+      groupState.push({ quantified: false, alternated: false });
+    } else if (ch === '|') {
+      if (groupState.length > 0) {
+        groupState[groupState.length - 1]!.alternated = true;
+      }
     } else if (ch === ')') {
-      const innerQuantified = groupHasQuantifier.pop() ?? false;
+      const state = groupState.pop() ?? { quantified: false, alternated: false };
       const next = pattern[i + 1] ?? '';
       const outerRepeats =
         next === '+' ||
         next === '*' ||
         (next === '{' && isRepeatableBraceQuantifier(pattern.slice(i + 1)));
       const outerOptional = next === '?';
-      if (innerQuantified && (outerRepeats || outerOptional)) return true;
-      if ((innerQuantified || outerRepeats) && groupHasQuantifier.length > 0) {
-        groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      if (state.quantified && (outerRepeats || outerOptional)) return true;
+      if (state.alternated && outerRepeats) return true;
+      if ((state.quantified || outerRepeats) && groupState.length > 0) {
+        groupState[groupState.length - 1]!.quantified = true;
+      }
+      if (state.alternated && groupState.length > 0) {
+        groupState[groupState.length - 1]!.alternated = true;
       }
     } else if (
       (ch === '+' || ch === '*' || (ch === '{' && isRepeatableBraceQuantifier(pattern.slice(i))))
-      && groupHasQuantifier.length > 0
+      && groupState.length > 0
     ) {
-      groupHasQuantifier[groupHasQuantifier.length - 1] = true;
+      groupState[groupState.length - 1]!.quantified = true;
     }
   }
   return false;
@@ -452,15 +478,47 @@ export function dictionaryFromEntries(entries: Record<string, string>, templateR
  */
 const TEMPLATE_RULES_FILE = 'template-rules.json';
 const MAX_LAYER_FILE_CACHE_ENTRIES = 32;
-const layerFileCache = new Map<string, { mtimeMs: number; size: number; validated: Record<string, string> }>();
+const layerFileCache = new Map<string, { mtimeMs: number; size: number; ino: number; dev: number; validated: Record<string, string> }>();
 
-function setLayerFileCacheEntry(filePath: string, entry: { mtimeMs: number; size: number; validated: Record<string, string> }): void {
+function setLayerFileCacheEntry(filePath: string, entry: { mtimeMs: number; size: number; ino: number; dev: number; validated: Record<string, string> }): void {
   layerFileCache.delete(filePath);
   if (layerFileCache.size >= MAX_LAYER_FILE_CACHE_ENTRIES) {
     const oldest = layerFileCache.keys().next().value;
     if (oldest !== undefined) layerFileCache.delete(oldest);
   }
   layerFileCache.set(filePath, entry);
+}
+
+async function readSafeDictionaryFile(
+  filePath: string,
+  file: string,
+  maxBytes: number,
+  checkOwner: boolean,
+): Promise<{ content: string; stat: Stats }> {
+  const st = await lstat(filePath);
+  if (st.isSymbolicLink() || !st.isFile() || (checkOwner && !isOwnedByCurrentUser(st))) {
+    throw new Error(bt('files.refuse_non_user_file'));
+  }
+  if (st.size > maxBytes) {
+    throw new Error(bt('dictionary.err.size_limit', { file }));
+  }
+  const fh = await open(filePath, safeOpenFlagsNoFollow());
+  try {
+    const fst = await fh.stat();
+    if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || (checkOwner && !isOwnedByCurrentUser(fst))) {
+      throw new Error(bt('files.refuse_non_user_file'));
+    }
+    if (fst.size > maxBytes) {
+      throw new Error(bt('dictionary.err.size_limit', { file }));
+    }
+    const content = await fh.readFile('utf8');
+    if (content.length > maxBytes || Buffer.byteLength(content, 'utf8') > maxBytes) {
+      throw new Error(bt('dictionary.err.size_limit', { file }));
+    }
+    return { content, stat: fst };
+  } finally {
+    await fh.close();
+  }
 }
 
 export async function loadDictionaryLayers(baseDir: string, userDir?: string,targetVersion?:string): Promise<LayeredDictionary> {
@@ -472,11 +530,12 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
   const personalGlobals=new Set<string>();
   const sources: Record<string, string> = Object.create(null);
   for (const dir of userDir ? [baseDir, userDir] : [baseDir]) {
+    const checkOwner = Boolean(userDir && dir === userDir);
     const names = (await readdir(dir)).filter(name => name.endsWith('.json')).sort(compareLayers);
     for (const file of names) {
       if (file.toLowerCase() === TEMPLATE_RULES_FILE) {
-        const ruleContent = await readFile(join(dir, file), 'utf8');
-        if (ruleContent.length > 512_000) throw new Error(bt('dictionary.err.size_limit', { file }));
+        const rulePath = join(dir, file);
+        const { content: ruleContent } = await readSafeDictionaryFile(rulePath, file, 512_000, checkOwner);
         let ruleData: unknown;
         try { ruleData = JSON.parse(ruleContent); } catch { throw new Error(bt('dictionary.err.invalid_json', { file })); }
         for (const rule of validateTemplateRules(ruleData)) {
@@ -490,14 +549,19 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
       if(targetVersion&&version&&compareLayers(version+'.json',targetVersion+'.json')>0)continue;
       const filePath = join(dir, file);
       const st = await lstat(filePath);
+      if (st.isSymbolicLink() || !st.isFile() || (checkOwner && !isOwnedByCurrentUser(st))) {
+        throw new Error(bt('files.refuse_non_user_file'));
+      }
+      if (st.size > 2_000_000) {
+        throw new Error(bt('dictionary.err.size_limit', { file }));
+      }
       const cached = layerFileCache.get(filePath);
       let validated: Record<string, string>;
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino && cached.dev === st.dev) {
         setLayerFileCacheEntry(filePath, cached);
         validated = cached.validated;
       } else {
-        const content = await readFile(filePath, 'utf8');
-        if (content.length > 2_000_000) throw new Error(bt('dictionary.err.size_limit', { file }));
+        const { content, stat: fst } = await readSafeDictionaryFile(filePath, file, 2_000_000, checkOwner);
         let data: unknown;
         try { data = JSON.parse(content); } catch { throw new Error(bt('dictionary.err.invalid_json', { file })); }
         validated = validateEntries(data, file);
@@ -509,7 +573,7 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
           if (seen.has(key)) throw new Error(bt('dictionary.err.duplicate_json_key', { file }));
           seen.add(key);
         }
-        setLayerFileCacheEntry(filePath, { mtimeMs: st.mtimeMs, size: st.size, validated });
+        setLayerFileCacheEntry(filePath, { mtimeMs: fst.mtimeMs, size: fst.size, ino: fst.ino, dev: fst.dev, validated });
       }
       if(dir===userDir&&file==='个人覆盖.json')for(const key of Object.keys(validated))if(!decodeScopedKey(key))personalGlobals.add(key.toLowerCase());
       for (const [key, value] of Object.entries(validated)) {
@@ -573,20 +637,24 @@ export class DictionaryStore extends EventEmitter {
    */
   async selectVersion(version:string):Promise<Dictionary>{
     const next=version==='fixture'?undefined:(version.match(/^(\d+\.\d+\.\d+)/)?.[1]??undefined);
-    if(next===this.targetVersion){
-      if(!this.current)throw new Error(bt('dictionary.err.not_ready'));
+    const run=this.chain.then(async ():Promise<Dictionary>=>{
+      if(next===this.targetVersion){
+        if(!this.current)throw new Error(bt('dictionary.err.not_ready'));
+        return this.current;
+      }
+      const previous=this.targetVersion;
+      this.targetVersion=next;
+      await this.reloadInternal();
+      if(this.lastError){
+        /* 回滚到上一次成功的目标版本；失败由抛出的错误显式暴露，current/layerCounts 保持上一份有效值。 */
+        this.targetVersion=previous;
+        throw new Error(bt('dictionary.err.load_version_failed', { version, error: this.lastError }));
+      }
+      if(!this.current){this.targetVersion=previous;throw new Error(bt('dictionary.err.not_ready'));}
       return this.current;
-    }
-    const previous=this.targetVersion;
-    this.targetVersion=next;
-    await this.reload();
-    if(this.lastError){
-      /* 回滚到上一次成功的目标版本；失败由抛出的错误显式暴露，current/layerCounts 保持上一份有效值。 */
-      this.targetVersion=previous;
-      throw new Error(bt('dictionary.err.load_version_failed', { version, error: this.lastError }));
-    }
-    if(!this.current){this.targetVersion=previous;throw new Error(bt('dictionary.err.not_ready'));}
-    return this.current;
+    });
+    this.chain=run.then(()=>undefined,()=>undefined);
+    return run;
   }
   /**
    * 不抛错的版本切换：显式返回 ok:false + error，同时给出仍可用的上一份有效词典。
@@ -660,16 +728,20 @@ export class DictionaryStore extends EventEmitter {
     // into directory-creation events before a fresh FSEvents watch is fully active.
     this.timer = setTimeout(() => void this.reload(), 150);
   }
+  private async reloadInternal(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const layered = await loadDictionaryLayers(this.baseDir, this.userDir, this.targetVersion);
+      const next = layered.dictionary;
+      if (!this.closed) this.acceptLayers(layered);
+      if (!this.closed && next.version !== this.current?.version) { this.current = next; this.emit('updated', next); }
+      if (!this.closed) { this.lastError = undefined; this.emit('valid'); }
+    } catch (error) {
+      if (!this.closed) { this.lastError = (error as Error).message; this.emit('invalid', this.lastError); }
+    }
+  }
   reload(): Promise<void> {
-    this.chain = this.chain.then(async () => {
-      if (this.closed) return;
-      try {
-        const layered = await loadDictionaryLayers(this.baseDir, this.userDir,this.targetVersion); const next=layered.dictionary;
-        if(!this.closed)this.acceptLayers(layered);
-        if (!this.closed && next.version !== this.current?.version) { this.current = next; this.emit('updated', next); }
-        if (!this.closed) { this.lastError = undefined; this.emit('valid'); }
-      } catch (error) { if (!this.closed) { this.lastError = (error as Error).message; this.emit('invalid', this.lastError); } }
-    });
+    this.chain = this.chain.then(() => this.reloadInternal());
     return this.chain;
   }
   close() { this.closed = true; clearTimeout(this.timer); for (const watcher of this.watchers) watcher.close(); }

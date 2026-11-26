@@ -1,4 +1,4 @@
-import { constants, cpSync, existsSync, renameSync, rmSync, type Stats } from 'node:fs';
+import { constants, cpSync, existsSync, lstatSync, renameSync, rmSync, type Stats } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { trashMove, type Win32HelperOptions } from './win32-helper.js';
 
@@ -36,6 +36,7 @@ export interface AtomicRenameRetryOptions {
   signal?: AbortSignal;
   platform?: NodeJS.Platform;
   renameFn?: (src: string, dest: string) => void;
+  cpFn?: typeof cpSync;
   rmFn?: (
     targetPath: string,
     options: { recursive: boolean; force: boolean; maxRetries?: number; retryDelay?: number },
@@ -93,8 +94,8 @@ export async function atomicRenameWithRetry(
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (code === 'EXDEV' && options.allowCrossDevice) {
-        const destExisted = existsSync(dest);
         const rmFn = options.rmFn ?? rmSync;
+        const cpFn = options.cpFn ?? cpSync;
         const rmOpts =
           platform === 'win32'
             ? {
@@ -104,12 +105,49 @@ export async function atomicRenameWithRetry(
                 retryDelay: Math.max(20, baseDelayMs),
               }
             : { recursive: true, force: true };
+        const suffix = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        const staging = `${dest}.exdev-${suffix}.tmp`;
+        const sameVolumeOpts: AtomicRenameRetryOptions = {
+          maxRetries,
+          baseDelayMs,
+          signal: options.signal,
+          platform,
+          allowCrossDevice: false,
+        };
         try {
-          cpSync(src, dest, { recursive: true, force: true, errorOnExist: false });
-        } catch (cpError) {
-          if (!destExisted) {
-            try { rmFn(dest, rmOpts); } catch {}
+          for (let cpAttempt = 0; ; cpAttempt++) {
+            options.signal?.throwIfAborted();
+            try {
+              cpFn(src, staging, { recursive: true, force: true, errorOnExist: true });
+              break;
+            } catch (cpErr) {
+              const cpCode = (cpErr as NodeJS.ErrnoException | undefined)?.code;
+              if (cpAttempt >= maxRetries || !cpCode || !WINDOWS_RETRYABLE_RENAME_CODES.has(cpCode)) {
+                throw cpErr;
+              }
+              try { rmFn(staging, rmOpts); } catch {}
+              const delayMs = Math.min(300, baseDelayMs * (2 ** cpAttempt)) + Math.floor(Math.random() * 15);
+              await sleep(delayMs, options.signal);
+            }
           }
+          const destIsDir = existsSync(dest) && lstatSync(dest).isDirectory();
+          if (destIsDir) {
+            const backup = `${dest}.exdev-bak-${suffix}.tmp`;
+            await atomicRenameWithRetry(dest, backup, sameVolumeOpts);
+            try {
+              await atomicRenameWithRetry(staging, dest, sameVolumeOpts);
+            } catch (commitErr) {
+              try {
+                await atomicRenameWithRetry(backup, dest, sameVolumeOpts);
+              } catch {}
+              throw commitErr;
+            }
+            try { rmFn(backup, rmOpts); } catch {}
+          } else {
+            await atomicRenameWithRetry(staging, dest, sameVolumeOpts);
+          }
+        } catch (cpError) {
+          try { rmFn(staging, rmOpts); } catch {}
           throw cpError;
         }
         rmFn(src, rmOpts);

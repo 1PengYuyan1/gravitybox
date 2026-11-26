@@ -24,6 +24,11 @@ import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
 import { buildRemoteEnvironmentId } from './remote-usage-sync.js';
 import type { RemoteSessionState } from './controller.js';
+import type { WeeklyOtherClientHint } from './weekly-quota-attribution.js';
+
+export type ProjectedEnvironmentNode = EnvironmentNode & {
+  weeklyOtherClientHint?: WeeklyOtherClientHint | null;
+};
 
 /** 套餐枚举统一收口；空值/未知值一律回落到“待确认”，空串不得穿透 IPC。 */
 export function normalizeSubscriptionTier(value: unknown): string {
@@ -31,6 +36,7 @@ export function normalizeSubscriptionTier(value: unknown): string {
   if (typeof value !== 'string') return pending;
   const raw = value.trim();
   if (!raw) return pending;
+  const tokenized = raw.replace(/[_-]+/g, ' ');
   const upper = raw.toUpperCase();
   if (upper === 'FREE') return 'FREE';
   if (upper === 'PRO') return 'PRO';
@@ -38,12 +44,12 @@ export function normalizeSubscriptionTier(value: unknown): string {
   if (upper === 'ENTERPRISE') return 'ENTERPRISE';
   if (upper === 'TEAM' || upper === 'TEAMS' || upper === 'BUSINESS' || upper === 'WORKSPACE') return 'TEAM';
   if (upper === 'PLUS') return 'PLUS';
-  if (/\bULTRA\b/i.test(raw)) return 'ULTRA';
-  if (/\bENTERPRISE\b/i.test(raw)) return 'ENTERPRISE';
-  if (/\b(?:TEAM|TEAMS|BUSINESS|WORKSPACE)\b/i.test(raw)) return 'TEAM';
-  if (/\bPLUS\b/i.test(raw)) return 'PLUS';
-  if (/\bPRO\b/i.test(raw) || /\bAI\s+PREMIUM\b/i.test(raw)) return 'PRO';
-  if (/\b(?:FREE|STARTER|TRIAL)\b/i.test(raw)) return 'FREE';
+  if (/\bULTRA\b/i.test(tokenized)) return 'ULTRA';
+  if (/\bENTERPRISE\b/i.test(tokenized)) return 'ENTERPRISE';
+  if (/\b(?:TEAM|TEAMS|BUSINESS|WORKSPACE)\b/i.test(tokenized)) return 'TEAM';
+  if (/\bPLUS\b/i.test(tokenized)) return 'PLUS';
+  if (/\bPRO\b/i.test(tokenized) || /\bAI\s+PREMIUM\b/i.test(tokenized)) return 'PRO';
+  if (/\b(?:FREE|STARTER|TRIAL)\b/i.test(tokenized)) return 'FREE';
   return pending;
 }
 
@@ -204,29 +210,43 @@ export function projectAccountForIpcNormalized(
 }
 
 export interface UsageProjectionEnvironmentsSnapshot {
-  environments: EnvironmentNode[];
+  environments: ProjectedEnvironmentNode[];
   environmentsRevision: number;
   remoteSyncRevision?: number;
   focusedEnvironmentId: string;
 }
+
+const EMPTY_CUSTOM_USAGE_PERIOD: TokenUsagePeriod = {
+  totals: {
+    input_tokens: 0,
+    output_tokens: 0,
+    cached_tokens: 0,
+    cache_write_tokens: 0,
+    total_tokens: 0,
+    request_count: 0,
+  },
+  by_model: [],
+  by_model_effort: [],
+  estimated_usd: 0,
+  priced_models: 0,
+  unpriced_models: 0,
+};
 
 export function projectSingleUsagePeriod(
   usage: TokenUsageSummary,
   periodInput: unknown,
   environmentsSnapshot?: UsageProjectionEnvironmentsSnapshot
 ) {
-  const isCustomPeriod = periodInput === 'custom' && Boolean(usage.custom);
-  const periodKey: 'today' | 'last_7_days' | 'last_30_days' | 'all_time' | 'custom' =
-    periodInput === 'today'
-      ? 'today'
+  const isCustomRequest = periodInput === 'custom';
+  const p: TokenUsagePeriod = isCustomRequest
+    ? (usage.custom ?? EMPTY_CUSTOM_USAGE_PERIOD)
+    : periodInput === 'today'
+      ? usage.today
       : periodInput === '7d'
-        ? 'last_7_days'
+        ? usage.last_7_days
         : periodInput === '30d'
-          ? 'last_30_days'
-          : isCustomPeriod
-            ? 'custom'
-            : 'all_time';
-  const p: TokenUsagePeriod = usage[periodKey] ?? usage.all_time;
+          ? usage.last_30_days
+          : usage.all_time;
   const projectModelRow = (m: ModelTokenUsage) => ({
     model: m.model,
     ...(m.thinking_effort ? { thinkingEffort: m.thinking_effort, thinking_effort: m.thinking_effort } : {}),
@@ -269,7 +289,9 @@ export function projectSingleUsagePeriod(
   const availableAccounts = usage.available_accounts ?? [];
   const selectedEnvironmentId = usage.selected_environment_id ?? 'all';
   const availableEnvironments = usage.available_environments ?? [];
-  const environmentBreakdown = p.environment_breakdown ?? usage.environment_breakdown;
+  const environmentBreakdown = isCustomRequest
+    ? usage.custom?.environment_breakdown
+    : (p.environment_breakdown ?? usage.environment_breakdown);
   const offlineSshHosts = environmentBreakdown?.offline_ssh_hosts ?? usage.environment_breakdown?.offline_ssh_hosts ?? [];
   const remoteSyncRevision = environmentsSnapshot?.remoteSyncRevision ?? usage.remote_sync_revision ?? 0;
   const environments = environmentsSnapshot?.environments ?? usage.environments;
@@ -694,11 +716,12 @@ export interface EnvironmentRegistryBuildInput {
     live: { tier?: string | null; accountType?: 'consumer' | 'enterprise_vertex' | 'unknown' | null },
     overview: QuotaOverview | null | undefined
   ) => string;
+  getWeeklyOtherClientHint?: (email: string) => WeeklyOtherClientHint | null;
   localLabel?: string;
 }
 
 export interface EnvironmentRegistrySnapshot {
-  environments: EnvironmentNode[];
+  environments: ProjectedEnvironmentNode[];
   environmentsRevision: number;
   remoteSyncRevision: number;
   focusedEnvironmentId: string;
@@ -854,7 +877,7 @@ export class EnvironmentRegistry {
       }
     }
 
-    const sshNodes: EnvironmentNode[] = [];
+    const sshNodes: ProjectedEnvironmentNode[] = [];
     const remoteSessionsPayload: Array<{ sortPriority: number; lastFocusedAt: number; payload: Record<string, unknown> }> = [];
 
     for (const grp of groupedByEnvId.values()) {
@@ -862,6 +885,10 @@ export class EnvironmentRegistry {
       const matchedId = s.email && input.matchAccountId
         ? input.matchAccountId(s.email)
         : s.matchedLocalAccountId;
+      const rawHint = s.email && input.getWeeklyOtherClientHint
+        ? input.getWeeklyOtherClientHint(s.email)
+        : null;
+      const weeklyOtherClientHint = rawHint?.hasConfirmedOther ? rawHint : null;
       const overview = s.quota
         ? ((s.quotaOverview as QuotaOverview | null) ?? input.getQuotaOverview?.(s.quota, nowMs) ?? null)
         : null;
@@ -921,6 +948,7 @@ export class EnvironmentRegistry {
         lastQuotaObservedAt,
         lastUsageSyncedAt,
         lastError: s.lastError || '',
+        ...(weeklyOtherClientHint ? { weeklyOtherClientHint } : {}),
       });
 
       remoteSessionsPayload.push({
@@ -956,6 +984,7 @@ export class EnvironmentRegistry {
           staleGroups: overview?.staleGroups ?? [],
           stale_groups: overview?.staleGroups ?? [],
           models: overview?.models ?? [],
+          ...(weeklyOtherClientHint ? { weeklyOtherClientHint } : {}),
           ...contract,
         },
       });
@@ -1036,7 +1065,12 @@ export class EnvironmentRegistry {
       input.receiptSyncTimes?.get('local') ??
       null;
 
-    const localNode: EnvironmentNode = {
+    const rawLocalHint = localEmail && input.getWeeklyOtherClientHint
+      ? input.getWeeklyOtherClientHint(localEmail)
+      : null;
+    const localWeeklyHint = rawLocalHint?.hasConfirmedOther ? rawLocalHint : null;
+
+    const localNode: ProjectedEnvironmentNode = {
       environmentId: 'local',
       kind: 'local',
       hostLabel: localDisplayLabel,
@@ -1053,6 +1087,7 @@ export class EnvironmentRegistry {
       lastQuotaObservedAt: localLastQuotaObservedAt,
       lastUsageSyncedAt: localLastUsageSyncedAt && localLastUsageSyncedAt > 0 ? localLastUsageSyncedAt : null,
       lastError: localLastError,
+      ...(localWeeklyHint ? { weeklyOtherClientHint: localWeeklyHint } : {}),
     };
 
     sshNodes.sort((a, b) => {
@@ -1099,6 +1134,9 @@ export class EnvironmentRegistry {
         quotaLastUpdated: (n.quota as Record<string, unknown> | null)?.last_updated ?? null,
         fiveHour: (n.quota as Record<string, unknown> | null)?.fiveHourRemaining ?? null,
         weekly: (n.quota as Record<string, unknown> | null)?.weeklyRemaining ?? null,
+        weeklyHint: n.weeklyOtherClientHint?.hasConfirmedOther
+          ? `${n.weeklyOtherClientHint.confirmedOtherPct}:${n.weeklyOtherClientHint.updatedAtSec}`
+          : null,
       })),
     ]);
     if (signature !== this.lastSignature) {

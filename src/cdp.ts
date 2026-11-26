@@ -11,15 +11,31 @@ export function assertLoopback(raw: string, protocols: string[] = ['ws:']): URL 
 
 export class CDP extends EventEmitter {
   private socket?: WebSocket;
+  private cancelConnect?: () => void;
   private sequence = 0;
   private pending = new Map<number, { resolve: (result: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   constructor(readonly url: string) { super(); assertLoopback(url); }
   async connect(): Promise<void> {
     const socket = this.socket = new WebSocket(this.url);
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { socket.close(); reject(new Error(bt('cdp.connect_timeout'))); }, 4000);
-      socket.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-      socket.addEventListener('error', () => { clearTimeout(timer); reject(new Error(bt('cdp.connect_failed'))); }, { once: true });
+      let settled = false;
+      const done = (fn: () => void) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (this.cancelConnect === abortHandshake) this.cancelConnect = undefined;
+          fn();
+        }
+      };
+      const abortHandshake = () => done(() => {
+        try { socket.close(); } catch {}
+        reject(new Error(bt('cdp.connection_closed')));
+      });
+      this.cancelConnect = abortHandshake;
+      const timer = setTimeout(() => done(() => { socket.close(); reject(new Error(bt('cdp.connect_timeout'))); }), 4000);
+      socket.addEventListener('open', () => done(resolve), { once: true });
+      socket.addEventListener('error', () => done(() => reject(new Error(bt('cdp.connect_failed')))), { once: true });
+      socket.addEventListener('close', () => done(() => reject(new Error(bt('cdp.connection_closed')))), { once: true });
     });
     socket.addEventListener('message', (event) => {
       try {
@@ -59,5 +75,5 @@ export class CDP extends EventEmitter {
     for (const waiter of this.pending.values()) { clearTimeout(waiter.timer); waiter.reject(new Error(bt('cdp.connection_closed'))); }
     this.pending.clear();
   }
-  close() { this.rejectAll(); this.socket?.close(); this.removeAllListeners(); }
+  close() { this.cancelConnect?.(); this.rejectAll(); try { this.socket?.close(); } catch {} this.removeAllListeners(); }
 }
