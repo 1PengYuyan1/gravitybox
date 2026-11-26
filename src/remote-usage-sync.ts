@@ -129,6 +129,7 @@ export interface SyncRemoteSessionUsageOptions {
   onIdentityObserved?: (info: RemoteIdentityObservedInfo) => void;
   knownParentExecutionIds?: ReadonlySet<string>;
   onParentExecutionIdsObserved?: (executionIds: ReadonlySet<string>) => void;
+  orphanParentNotFoundCounts?: Map<string, number>;
   nowMs?: number;
   maxTrajectories?: number;
   concurrency?: number;
@@ -553,11 +554,10 @@ export class RemoteAccountObservationStore {
     const last = rec.segments.at(-1);
     if (last && last.disconnectedAt === undefined) {
       if (last.accountKey === accountKey) {
-        if (nowSec >= last.startedAt) {
+        if (nowSec >= last.lastObservedAt) {
           last.lastObservedAt = Math.max(last.lastObservedAt, nowSec);
-        } else {
-          last.startedAt = nowSec;
         }
+        // 时钟回拨（nowSec < last.lastObservedAt）时不倒拉 startedAt，避免与历史闭合段重叠破坏归属状态机
         if (accountId && !last.accountId) last.accountId = accountId;
         if (email && !last.email) last.email = email;
         if (accountType !== 'unknown' && last.accountType === 'unknown') {
@@ -566,9 +566,10 @@ export class RemoteAccountObservationStore {
       } else {
         // 连接期检测到账号变化时立即截断上一段观测窗口，避免跨切号窗口继续向后延展。
         last.disconnectedAt = last.lastObservedAt;
+        const nextStart = Math.max(nowSec, last.disconnectedAt);
         rec.segments.push({
-          startedAt: nowSec,
-          lastObservedAt: nowSec,
+          startedAt: nextStart,
+          lastObservedAt: nextStart,
           accountKey,
           ...(accountId ? { accountId } : {}),
           ...(email ? { email } : {}),
@@ -576,9 +577,12 @@ export class RemoteAccountObservationStore {
         });
       }
     } else {
+      const nextStart = last
+        ? Math.max(nowSec, last.disconnectedAt ?? last.lastObservedAt)
+        : nowSec;
       rec.segments.push({
-        startedAt: nowSec,
-        lastObservedAt: nowSec,
+        startedAt: nextStart,
+        lastObservedAt: nextStart,
         accountKey,
         ...(accountId ? { accountId } : {}),
         ...(email ? { email } : {}),
@@ -586,7 +590,12 @@ export class RemoteAccountObservationStore {
       });
     }
 
-    rec.segments.sort((a, b) => a.startedAt - b.startedAt);
+    rec.segments.sort((a, b) => {
+      const aOpen = a.disconnectedAt === undefined ? 1 : 0;
+      const bOpen = b.disconnectedAt === undefined ? 1 : 0;
+      if (aOpen !== bOpen) return aOpen - bOpen;
+      return a.startedAt - b.startedAt;
+    });
     if (rec.segments.length > this.maxSegmentsPerEnvironment) {
       rec.segments = rec.segments.slice(-this.maxSegmentsPerEnvironment);
     }
@@ -923,6 +932,23 @@ function isGenerationBeforeOrAtForkCutoff(
   );
 }
 
+const ORPHAN_PARENT_NOT_FOUND_MAX_RETRIES = 3;
+
+function isPermanentParentNotFoundResult(res: {
+  ok: boolean;
+  reason?: string;
+  status?: number;
+  error?: string;
+  authExpired?: boolean;
+}): boolean {
+  if (res.ok || res.authExpired || res.reason === 'auth_expired' || res.reason === 'timeout') {
+    return false;
+  }
+  if (res.status === 404) return true;
+  const text = `${res.reason ?? ''} ${res.error ?? ''}`;
+  return /\bnot[_\s-]?found\b|\b404\b|does not exist|no such (?:cascade|trajectory)/i.test(text);
+}
+
 function shouldSyncTrajectory(
   prevReceipt: RemoteUsageSyncReceipt | undefined,
   lastModifiedSec: number,
@@ -1127,11 +1153,15 @@ export async function syncRemoteSessionUsage(
   const newlyObservedNonSideQuestionExecIds = new Set<string>();
   const parentExecIdsByCascadeId = new Map<string, Set<string>>();
   const scannedFullFromZeroCascadeIds = new Set<string>();
+  const permanentlyMissingParentCascadeIds = new Set<string>();
   const scannedBatches: Array<{
+    sourceId: string;
     isSideQuestion: boolean;
     hasForkCutoff: boolean;
     parentCascadeIds: string[];
     events: RemoteGenerationEvent[];
+    receipt: RemoteUsageSyncReceipt;
+    isComplete: boolean;
   }> = [];
 
   const recordCascadeExecutionIds = (
@@ -1197,7 +1227,7 @@ export async function syncRemoteSessionUsage(
       firstError = firstError ?? 'auth_expired';
     }
     recordCascadeExecutionIds(cascadeIdLower, genRecords, !sideQuestion);
-    if (genFetchOffset === 0 && genComplete && cascadeIdLower) {
+    if (genFetchOffset === 0 && genComplete && !genRes.authExpired && cascadeIdLower) {
       scannedFullFromZeroCascadeIds.add(cascadeIdLower);
     }
 
@@ -1309,7 +1339,7 @@ export async function syncRemoteSessionUsage(
 
       const genIdx = genFetchOffset + i;
       const linkedStep = resolveLinkedStep(rec, stepsByIdx, stepsByExecId);
-      const isLatestRecord = i === genRecords.length - 1;
+      const isLatestRecord = genComplete && i === genRecords.length - 1;
       const rawTs =
         extractGenRecordTimestampSeconds(rec) ??
         extractStepTimestampSeconds(linkedStep) ??
@@ -1370,11 +1400,26 @@ export async function syncRemoteSessionUsage(
     if (finalized || abortedByBudget || options.signal?.aborted) return;
 
     const isComplete = genComplete && stepsComplete && !genRes.authExpired;
+    let firstUnresolvedTsGenIdx: number | undefined;
+    if (!stepsComplete) {
+      for (const ev of localEvents) {
+        if (ev.timestamp_seconds <= 0) {
+          firstUnresolvedTsGenIdx =
+            firstUnresolvedTsGenIdx === undefined
+              ? ev.generation_index
+              : Math.min(firstUnresolvedTsGenIdx, ev.generation_index);
+        }
+      }
+    }
     const confirmedGenEnd =
       typeof genRes.nextOffset === 'number' && Number.isSafeInteger(genRes.nextOffset) && genRes.nextOffset >= genFetchOffset
         ? genRes.nextOffset
         : genFetchOffset + genRecords.length;
-    const nextCursorOffset = Math.max(prevCursor, confirmedGenEnd);
+    const boundedGenEnd =
+      firstUnresolvedTsGenIdx !== undefined
+        ? Math.min(confirmedGenEnd, firstUnresolvedTsGenIdx)
+        : confirmedGenEnd;
+    const nextCursorOffset = Math.max(prevCursor, boundedGenEnd);
     const nextStepOffset = isComplete
       ? Math.max(prevStepOffset, stepCount, maxFetchedStepOffset)
       : Math.max(prevStepOffset, maxFetchedStepOffset);
@@ -1401,12 +1446,14 @@ export async function syncRemoteSessionUsage(
     }
 
     scannedBatches.push({
+      sourceId: remoteSourceId,
       isSideQuestion: sideQuestion,
       hasForkCutoff: Boolean(forkCutoff),
       parentCascadeIds,
       events: localEvents,
+      receipt: nextReceipt,
+      isComplete,
     });
-    nextReceipts.push(nextReceipt);
   };
 
   const runWorkers = async (): Promise<void> => {
@@ -1452,13 +1499,23 @@ export async function syncRemoteSessionUsage(
           firstError = firstError ?? 'auth_expired';
           break;
         }
+        if (isPermanentParentNotFoundResult(parentGenRes)) {
+          permanentlyMissingParentCascadeIds.add(parentCidLower);
+        }
         continue;
+      }
+      if (parentGenRes.authExpired) {
+        authExpired = true;
+        firstError = firstError ?? 'auth_expired';
+        break;
       }
       const parentGenRecords = Array.isArray(parentGenRes.data) ? parentGenRes.data : [];
       const parentSummary = summaryByCascadeIdLower.get(parentCidLower);
       const isParentNonSideQuestion = !parentSummary || !isSideQuestionTrajectory(parentSummary);
       recordCascadeExecutionIds(parentCidLower, parentGenRecords, isParentNonSideQuestion);
-      scannedFullFromZeroCascadeIds.add(parentCidLower);
+      if (parentGenRes.complete !== false) {
+        scannedFullFromZeroCascadeIds.add(parentCidLower);
+      }
     }
   };
 
@@ -1497,6 +1554,55 @@ export async function syncRemoteSessionUsage(
 
   const events: RemoteGenerationEvent[] = [];
   for (const batch of scannedBatches) {
+    const needsParentDedup =
+      batch.isSideQuestion &&
+      !batch.hasForkCutoff &&
+      batch.parentCascadeIds.length > 0 &&
+      batch.events.some(ev => Boolean(ev.execution));
+    if (needsParentDedup) {
+      const unresolvedParents = batch.parentCascadeIds.filter(
+        cid => !scannedFullFromZeroCascadeIds.has(cid.toLowerCase())
+      );
+      if (unresolvedParents.length > 0) {
+        const retryMap = options.orphanParentNotFoundCounts;
+        let allOrphanExhausted = Boolean(retryMap);
+        for (const cid of unresolvedParents) {
+          const cidLower = cid.toLowerCase();
+          if (!permanentlyMissingParentCascadeIds.has(cidLower)) {
+            allOrphanExhausted = false;
+            continue;
+          }
+          if (retryMap) {
+            const key = `${batch.sourceId}:${cidLower}`;
+            const nextCount = (retryMap.get(key) ?? 0) + 1;
+            retryMap.set(key, nextCount);
+            if (nextCount < ORPHAN_PARENT_NOT_FOUND_MAX_RETRIES) {
+              allOrphanExhausted = false;
+            }
+          }
+        }
+        if (!allOrphanExhausted) {
+          // 延迟至下轮重扫：不提交未去重的克隆父事件，也不推进侧边提问游标
+          if (batch.isComplete) {
+            trajectoriesScanned = Math.max(0, trajectoriesScanned - 1);
+            trajectoriesFailed++;
+          }
+          firstError = firstError ?? 'side_question_parent_dedup_incomplete';
+          continue;
+        }
+        if (retryMap) {
+          for (const cid of unresolvedParents) {
+            retryMap.delete(`${batch.sourceId}:${cid.toLowerCase()}`);
+          }
+        }
+      } else if (options.orphanParentNotFoundCounts) {
+        for (const cid of batch.parentCascadeIds) {
+          options.orphanParentNotFoundCounts.delete(`${batch.sourceId}:${cid.toLowerCase()}`);
+        }
+      }
+    }
+
+    nextReceipts.push(batch.receipt);
     if (!batch.isSideQuestion || batch.hasForkCutoff) {
       events.push(...batch.events);
       continue;
@@ -1567,6 +1673,7 @@ export class RemoteUsageSyncCoordinator {
   private readonly onCommitted?: (info: { revision: number; eventsSaved: number; receiptsUpdated: number }) => void;
   private readonly lastIdentityVerifiedAtByEnv = new Map<string, number>();
   private readonly knownExecutionIdsByEnv = new Map<string, Set<string>>();
+  private readonly orphanParentNotFoundCountsByEnv = new Map<string, Map<string, number>>();
   private inFlight?: Promise<RemoteSyncRoundResult>;
   private revision = 0;
 
@@ -1671,11 +1778,14 @@ export class RemoteUsageSyncCoordinator {
     signal?: AbortSignal;
   }): Promise<RemoteSyncRoundResult> {
     const rawTargets = this.getTargets();
+    const stateRank = (s?: RemoteRpcTargetLike['state']) =>
+      s === 'connected' || s === undefined ? 3 : s === 'unverified' ? 2 : s === 'auth_expired' ? 1 : 0;
     const dedupByEnv = new Map<string, RemoteRpcTargetLike>();
     for (const target of rawTargets) {
       const hostLabel = cleanHostLabel(target.hostLabel) || 'ssh-host';
       const envId = target.environmentId || buildRemoteEnvironmentId(hostLabel);
-      if (!dedupByEnv.has(envId)) {
+      const existing = dedupByEnv.get(envId);
+      if (!existing || stateRank(target.state) > stateRank(existing.state)) {
         dedupByEnv.set(envId, { ...target, hostLabel, environmentId: envId });
       }
     }
@@ -1715,6 +1825,15 @@ export class RemoteUsageSyncCoordinator {
               ? { ...rawTarget, lastIdentityVerifiedAt: effectiveLastVerified }
               : rawTarget;
 
+          let orphanCounts = this.orphanParentNotFoundCountsByEnv.get(envId);
+          if (!orphanCounts) {
+            orphanCounts = new Map<string, number>();
+            this.orphanParentNotFoundCountsByEnv.set(envId, orphanCounts);
+          }
+          if (orphanCounts.size > 500) {
+            orphanCounts.clear();
+          }
+
           results[idx] = await syncRemoteSessionUsage({
             target: targetForSync,
             receipts: receiptsSnapshot,
@@ -1722,6 +1841,7 @@ export class RemoteUsageSyncCoordinator {
             resolveMatchedLocalAccountId: this.resolveMatchedLocalAccountId,
             identityVerifyCooldownMs: this.identityVerifyCooldownMs,
             knownParentExecutionIds: this.knownExecutionIdsByEnv.get(envId),
+            orphanParentNotFoundCounts: orphanCounts,
             onParentExecutionIdsObserved: ids => {
               this.recordKnownParentExecutionIds(envId, ids);
             },

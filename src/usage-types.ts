@@ -2,8 +2,6 @@ import type { ApiPricing } from './pricing.js';
 import {
   normalizeModelId,
   stripModelProviderPrefix,
-  THINKING_EFFORT_SUFFIX_RE,
-  TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
   type ThinkingEffortLevel,
 } from './model-identity.js';
 export type { ThinkingEffortLevel };
@@ -287,7 +285,11 @@ export function isUnknownModelName(name: string | null | undefined): boolean {
   return clean === CANONICAL_UNKNOWN_MODEL || clean.toLowerCase() === 'unknown model';
 }
 
-const ORCHESTRATOR_THINKING_SUFFIX_RE = THINKING_EFFORT_SUFFIX_RE;
+// 1A-05 思考档位后缀对齐（长后缀在前，待与 model-identity.ts 合并后统一改回导入）
+const THINKING_EFFORT_SUFFIX_TOKENS =
+  'extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking';
+const ORCHESTRATOR_THINKING_SUFFIX_RE = new RegExp(`(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}))+$`, 'i');
+const USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE = new RegExp(`(?:-(?:tiered|${THINKING_EFFORT_SUFFIX_TOKENS}))+$`, 'i');
 const NON_GEMINI_ORCHESTRATOR_CODENAMES = new Set([
   'opus', 'sonnet', 'haiku', 'claude', 'gpt', 'openai', 'anthropic',
   'o1', 'o3', 'o4', 'o5', 'llama', 'mistral', 'deepseek', 'qwen', 'grok', 'command',
@@ -302,8 +304,8 @@ function normalizeDisplayLabelEffort(lbl: string): string {
   let out = lbl.trim();
   for (let i = 0; i < 3; i += 1) {
     const next = out
-      .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|thinking|max)\s*[）)]\s*$/i, '')
-      .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|thinking|max)\s*$/i, '')
+      .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|extrahigh|extralow|x[\s-]*high|x[\s-]*low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\s*[）)]\s*$/i, '')
+      .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|extrahigh|extralow|x[\s-]*high|x[\s-]*low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\s*$/i, '')
       .trim();
     if (!next || next === out) break;
     out = next;
@@ -356,12 +358,12 @@ function resolveUnderlyingModelFromLabel(
     if (obsClean && !PLACEHOLDER_ID_RE.test(obsClean) && !AMBIGUOUS_ORCHESTRATOR_ID_RE.test(obsClean)) {
       const obsAlias = getEffectiveModelPriceAlias(obsClean);
       if (obsAlias) return obsAlias;
-      const obsNorm = normalizeModelId(obsClean).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+      const obsNorm = normalizeModelId(obsClean).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
       if (obsNorm) return getEffectiveModelPriceAlias(obsNorm) ?? obsNorm;
     }
   }
 
-  const normPhrase = normalizeModelId(phrase).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+  const normPhrase = normalizeModelId(phrase).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
   if (normPhrase) {
     const normAlias = getEffectiveModelPriceAlias(normPhrase);
     if (normAlias && !AMBIGUOUS_ORCHESTRATOR_ID_RE.test(normAlias)) return normAlias;
@@ -521,7 +523,7 @@ export function resolveDatabaseModelFullName(
     if (obsId && !PLACEHOLDER_ID_RE.test(obsId) && !AMBIGUOUS_ORCHESTRATOR_ID_RE.test(obsId)) {
       const obsAlias = getEffectiveModelPriceAlias(obsId);
       if (obsAlias) return obsAlias;
-      const obsNorm = normalizeModelId(obsId).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+      const obsNorm = normalizeModelId(obsId).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
       if (obsNorm) return getEffectiveModelPriceAlias(obsNorm) ?? obsNorm;
     }
     if (entry.displayName) {
@@ -547,7 +549,7 @@ export function resolveDatabaseModelFullName(
       const normalizedLabel = normalizeDisplayLabelEffort(unwrapOrchestratorModelPhrase(cleanLabel) || cleanLabel);
       const labelAlias = getEffectiveModelPriceAlias(normalizedLabel);
       if (labelAlias) return labelAlias;
-      const normId = normalizeModelId(normalizedLabel).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+      const normId = normalizeModelId(normalizedLabel).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
       if (normId && normId !== 'gemini-flash') return normId;
     }
     if (!cleanLabel && observedEntry) {

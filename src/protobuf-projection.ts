@@ -129,12 +129,16 @@ export function projectProtobuf(
   if(!Number.isSafeInteger(size)||size<0)throw Error(bt('proto.err.invalid_length'));
   let cache:Buffer=Buffer.alloc(0),cacheStart=-1,bytesRead=0,fields=0,outputBytes=0;
   const started=performance.now();
-  function read(offset:number,length:number):Buffer {
+  function read(offset:number,length:number,headerOnly=false):Buffer {
     if(performance.now()-started>limits.maxMs)throw Error(bt('proto.err.time_budget'));
     if(offset<0||length<0||offset+length>size)throw Error(bt('proto.err.out_of_bounds'));
+    if(length===0)return Buffer.alloc(0);
     if(offset>=cacheStart&&offset+length<=cacheStart+cache.length)return cache.subarray(offset-cacheStart,offset-cacheStart+length);
-    const minChunk=limits.chunkBytes&&limits.chunkBytes>0?limits.chunkBytes:65536;
-    const take=Math.min(size-offset,Math.max(length,minChunk));
+    const baseMinChunk=limits.chunkBytes&&limits.chunkBytes>0?limits.chunkBytes:65536;
+    const jumped=cacheStart>=0&&offset>cacheStart+cache.length;
+    const effectiveMinChunk=headerOnly&&jumped?Math.min(baseMinChunk,256):baseMinChunk;
+    const remainingBudget=Math.max(0,limits.maxReadBytes-bytesRead);
+    const take=Math.min(size-offset,Math.max(length,Math.min(effectiveMinChunk,remainingBudget)));
     if(bytesRead+take>limits.maxReadBytes)throw Error(bt('proto.err.byte_budget'));
     const chunk=readChunk(offset,take);bytesRead+=chunk.byteLength;
     if(chunk.byteLength!==take)throw Error(bt('proto.err.incomplete_read'));
@@ -142,7 +146,7 @@ export function projectProtobuf(
     return cache.subarray(0,length);
   }
   function varint(offset:number,end:number):[bigint,number] {
-    const bytes=read(offset,Math.min(10,end-offset));let n=0n;
+    const bytes=read(offset,Math.min(10,end-offset),true);let n=0n;
     for(let i=0;i<bytes.length;i++){const byte=bytes[i]!;if(i===9&&byte>1)throw Error(bt('proto.err.varint_overflow'));n|=BigInt(byte&127)<<BigInt(i*7);if(!(byte&128))return[n,offset+i+1];}
     throw Error(bt('proto.err.varint_incomplete'));
   }
@@ -162,15 +166,23 @@ export function projectProtobuf(
       if(cursor>end)throw Error(bt('proto.err.field_length_oob'));
       const child=wanted[field];if(!child)continue;
       let selected:Buffer;
-      if(child!==true){if(wire!==2)throw Error(bt('proto.err.wire_type_mismatch'));const inner=project(contentStart,cursor,child,depth+1);selected=Buffer.concat([encodeVarint(tagNumber),encodeVarint(inner.length),inner]);}
-      else {
+      if(child!==true){
+        if(wire!==2)throw Error(bt('proto.err.wire_type_mismatch'));
+        const inner=project(contentStart,cursor,child,depth+1);
+        const header=Buffer.concat([encodeVarint(tagNumber),encodeVarint(inner.length)]);
+        outputBytes+=header.length;
+        if(outputBytes>limits.maxOutputBytes)throw Error(bt('proto.err.output_budget'));
+        selected=Buffer.concat([header,inner]);
+      } else {
         if(cursor-fieldStart>limits.maxFieldBytes){
           if(limits.skipOversizedLeafFields)continue;
           throw Error(bt('proto.err.field_bytes_limit'));
         }
         selected=Buffer.from(read(fieldStart,cursor-fieldStart));
+        outputBytes+=selected.length;
+        if(outputBytes>limits.maxOutputBytes)throw Error(bt('proto.err.output_budget'));
       }
-      outputBytes+=selected.length;if(outputBytes>limits.maxOutputBytes)throw Error(bt('proto.err.output_budget'));result.push(selected);
+      result.push(selected);
     }
     return Buffer.concat(result);
   }

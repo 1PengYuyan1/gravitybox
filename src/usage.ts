@@ -103,6 +103,7 @@ export class UsageStatsManager {
   private rateLocksLoaded = false;
   private rateLocksLoading?: Promise<void>;
   private rateLocksDirty = false;
+  private pendingRemovedLockKeys = new Set<string>();
   private rateLocksUnavailable = false;
   private rateLocksFileFatal = false;
   private priceRefMap = new Map<string, ApiPricing>();
@@ -383,6 +384,7 @@ export class UsageStatsManager {
       this.rateLocksLoaded = false;
       this.rateLocksFileFatal = false;
       this.rateLocks = Object.create(null);
+      this.pendingRemovedLockKeys.clear();
       this.clearSummaryCache(); this.snapshots.clear();
       return result;
     });
@@ -391,7 +393,7 @@ export class UsageStatsManager {
   async restoreRevalueHistory(previewId: string, confirmed = false) {
     return this.mutateHistoricalPricing(async () => {
       const result = await this.ledger.revalue({ action: 'restore', previewId, confirmed, prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
-      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null);
+      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null); this.pendingRemovedLockKeys.clear();
       this.clearSummaryCache(); this.snapshots.clear();
       return result;
     });
@@ -428,6 +430,7 @@ export class UsageStatsManager {
         if (!price) throw Error(bt('usage.err.rate_ledger_invalid_entry'));
         if (value.price) hasLegacyInlinePrice = true;
         this.rateLocks[key] = { usd: value.usd, price };
+        this.pendingRemovedLockKeys.delete(key);
       }
       if (hasLegacyInlinePrice || !data.profiles) {
         this.rateLocksDirty = true;
@@ -445,17 +448,33 @@ export class UsageStatsManager {
     if (!localFileFatal) {
       try {
         const indexed = await this.ledger.locks();
-        for (const [key, value] of Object.entries(indexed)) this.rateLocks[key] = { usd: value.usd, price: this.cachedPriceRef(value.price) };
+        for (const [key, value] of Object.entries(indexed)) {
+          this.rateLocks[key] = { usd: value.usd, price: this.cachedPriceRef(value.price) };
+          this.pendingRemovedLockKeys.delete(key);
+        }
         this.rateLocksUnavailable = false;
         this.rateLocksLoaded = true;
-      } catch {
-        // 瞬时超时/工作线程退避失败：保持 rateLocksLoaded = false 允许下轮重试，并暂禁覆盖写盘防止删空历史锁
-        this.rateLocksUnavailable = true;
+      } catch (error) {
+        const msg = (error as Error)?.message ?? String(error);
+        if (msg.includes('RATE_LOCKS_EXCEED_MEMORY_LIMIT')) {
+          // rate_locks 超出 50,000 内存安全上限：自动切入大账本索引聚合模式，绝不截断写回销毁历史锁
+          this.largeLedger = true;
+          this.largeLedgerBaselinePresent = true;
+          this.rateLocks = Object.create(null);
+          this.pendingRemovedLockKeys.clear();
+          this.rateLocksDirty = false;
+          this.rateLocksUnavailable = false;
+          this.rateLocksLoaded = true;
+        } else {
+          // 瞬时超时/工作线程退避失败：保持 rateLocksLoaded = false 允许下轮重试，并暂禁覆盖写盘防止删空历史锁
+          this.rateLocksUnavailable = true;
+        }
       }
     }
   }
 
   private async saveRateLocks(): Promise<void> {
+    if (this.largeLedger) return;
     const profiles: ApiPricing[] = [];
     const profileMap = new Map<string, number>();
     const getProfileIndex = (price: ApiPricing): number => {
@@ -473,8 +492,12 @@ export class UsageStatsManager {
       slimEntries[key] = { usd: val.usd, p: getProfileIndex(val.price) };
     }
     const payload = { version: 1, profiles, entries: slimEntries };
-    await this.ledger.saveLocks(this.rateLocks);
+    const removeKeys = [...this.pendingRemovedLockKeys];
+    await this.ledger.saveLocks(this.rateLocks, removeKeys.length > 0 ? { removeKeys } : undefined);
     await atomicText(this.rateLocksPath, JSON.stringify(payload) + '\n');
+    for (const key of removeKeys) {
+      this.pendingRemovedLockKeys.delete(key);
+    }
   }
 
   private lockedCost(event: GenerationEvent, price: ApiPricing | null): number | null {
@@ -488,7 +511,9 @@ export class UsageStatsManager {
         if (!event.source_id) return existing.usd;
         const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, existing.price, cw);
         if (!this.rateLocks[event.event_key!] || this.rateLocks[event.event_key!]!.usd !== usd) {
-          this.rateLocks[event.event_key!] = { usd, price: existing.price }; this.rateLocksDirty = true;
+          this.rateLocks[event.event_key!] = { usd, price: existing.price };
+          this.pendingRemovedLockKeys.delete(event.event_key!);
+          this.rateLocksDirty = true;
         }
         return usd;
       }
@@ -498,6 +523,7 @@ export class UsageStatsManager {
     const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, price, cw);
     if (event.event_key) {
       this.rateLocks[event.event_key] = { usd, price: this.cachedPriceRef(price) };
+      this.pendingRemovedLockKeys.delete(event.event_key);
       this.rateLocksDirty = true;
     }
     return usd;
@@ -718,11 +744,39 @@ export class UsageStatsManager {
         (last.email || '').toLowerCase() === (nextEntry.email || '').toLowerCase() &&
         (last.id || '') === (nextEntry.id || '');
       if (!isSameAsLast) {
+        const needsSort = Boolean(last && nowSec < last.at);
         this.observationTimeline.push(nextEntry);
+        if (needsSort) {
+          this.observationTimeline.sort((a, b) => a.at - b.at);
+        }
         if (this.observationTimeline.length > 500) {
           this.observationTimeline = this.observationTimeline.slice(-500);
         }
         this.saveObservationTimeline();
+      }
+    } else if (ctx) {
+      const last = this.observationTimeline[this.observationTimeline.length - 1];
+      if (
+        last &&
+        ((nextEmail && (last.email || '').trim().toLowerCase() === nextEmail) ||
+          (!nextEmail && nextId && (last.id || '') === nextId))
+      ) {
+        let enriched = false;
+        if (!last.id && nextId) {
+          last.id = nextId;
+          enriched = true;
+        }
+        if (!last.email && ctx.email) {
+          last.email = ctx.email;
+          enriched = true;
+        }
+        if (nextType !== 'unknown' && (!last.account_type || last.account_type === 'unknown')) {
+          last.account_type = nextType;
+          enriched = true;
+        }
+        if (enriched) {
+          this.saveObservationTimeline();
+        }
       }
     }
     this.currentAccountContext = ctx
@@ -744,7 +798,7 @@ export class UsageStatsManager {
     await this.loadObservationTimeline();
     try {
       const totalCount = await this.ledger.count();
-      this.largeLedger = totalCount > 50_000;
+      if (totalCount > 50_000) this.largeLedger = true;
       this.largeLedgerBaselinePresent = totalCount > 0;
       for (const event of this.largeLedger ? [] : await this.ledger.load()) {
         if (event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db') {
@@ -889,9 +943,18 @@ export class UsageStatsManager {
       for (const [key, value] of Object.entries(indexed)) {
         if (!this.rateLocksDirty || !this.rateLocks[key]) {
           this.rateLocks[key] = { usd: value.usd, price: this.cachedPriceRef(value.price) };
+          this.pendingRemovedLockKeys.delete(key);
         }
       }
-    } catch {
+    } catch (error) {
+      const msg = (error as Error)?.message ?? String(error);
+      if (msg.includes('RATE_LOCKS_EXCEED_MEMORY_LIMIT')) {
+        this.largeLedger = true;
+        this.largeLedgerBaselinePresent = true;
+        this.rateLocks = Object.create(null);
+        this.pendingRemovedLockKeys.clear();
+        this.rateLocksDirty = false;
+      }
       // ignore transient sync error; next load will refresh
     }
   }
@@ -1012,6 +1075,32 @@ export class UsageStatsManager {
           if (!key) continue;
           const prev = this.usageLedgerEvents.get(key);
           if (prev && (prev.source_observed_at ?? 0) > (ev.source_observed_at ?? 0)) {
+            const enriches =
+              (prev.streaming_duration_seconds === undefined && ev.streaming_duration_seconds !== undefined) ||
+              (prev.ttft_seconds === undefined && ev.ttft_seconds !== undefined) ||
+              (!prev.thinking_effort && Boolean(ev.thinking_effort)) ||
+              (prev.thinking_effort === 'thinking' && Boolean(ev.thinking_effort) && ev.thinking_effort !== 'thinking') ||
+              (prev.timestamp_seconds <= 0 && ev.timestamp_seconds > 0) ||
+              ev.total_tokens > prev.total_tokens;
+            if (!enriches) continue;
+            const enriched: LedgerEvent = ev.total_tokens > prev.total_tokens
+              ? this.mergeLedgerEventRecord(prev, { ...ev, source_observed_at: prev.source_observed_at })
+              : {
+                  ...prev,
+                  ...(prev.timestamp_seconds <= 0 && ev.timestamp_seconds > 0 ? { timestamp_seconds: ev.timestamp_seconds } : {}),
+                  ...((!prev.thinking_effort && ev.thinking_effort) ||
+                    (prev.thinking_effort === 'thinking' && ev.thinking_effort && ev.thinking_effort !== 'thinking')
+                    ? { thinking_effort: ev.thinking_effort }
+                    : {}),
+                  ...(prev.streaming_duration_seconds === undefined && ev.streaming_duration_seconds !== undefined
+                    ? { streaming_duration_seconds: ev.streaming_duration_seconds }
+                    : {}),
+                  ...(prev.ttft_seconds === undefined && ev.ttft_seconds !== undefined
+                    ? { ttft_seconds: ev.ttft_seconds }
+                    : {}),
+                };
+            this.setLedgerEventInMap(key, enriched);
+            this.pendingLedgerEvents.delete(key);
             continue;
           }
           const merged = this.mergeLedgerEventRecord(prev, ev);
@@ -1077,6 +1166,7 @@ export class UsageStatsManager {
         this.pendingLedgerEvents.delete(oldKey);
         if (this.rateLocks[oldKey] && !this.rateLocks[key]) {
           this.rateLocks[key] = this.rateLocks[oldKey]!;
+          this.pendingRemovedLockKeys.delete(key);
           this.rateLocksDirty = true;
         }
         if (!previous) {
@@ -1114,7 +1204,38 @@ export class UsageStatsManager {
         }
       }
     }
-    if (sameKeyPrev && (sameKeyPrev.source_observed_at ?? 0) > (event.source_observed_at ?? 0) && migratedFromKeys.length === 0) return;
+    if (sameKeyPrev && (sameKeyPrev.source_observed_at ?? 0) > (event.source_observed_at ?? 0) && migratedFromKeys.length === 0) {
+      const enriches =
+        (sameKeyPrev.streaming_duration_seconds === undefined && event.streaming_duration_seconds !== undefined) ||
+        (sameKeyPrev.ttft_seconds === undefined && event.ttft_seconds !== undefined) ||
+        (!sameKeyPrev.thinking_effort && Boolean(event.thinking_effort)) ||
+        (sameKeyPrev.thinking_effort === 'thinking' && Boolean(event.thinking_effort) && event.thinking_effort !== 'thinking') ||
+        (sameKeyPrev.timestamp_seconds <= 0 && event.timestamp_seconds > 0) ||
+        event.total_tokens > sameKeyPrev.total_tokens;
+      if (!enriches) return;
+      const next: LedgerEvent = event.total_tokens > sameKeyPrev.total_tokens
+        ? this.mergeLedgerEventRecord(sameKeyPrev, { ...event, source_observed_at: sameKeyPrev.source_observed_at })
+        : {
+            ...sameKeyPrev,
+            ...(sameKeyPrev.timestamp_seconds <= 0 && event.timestamp_seconds > 0 ? { timestamp_seconds: event.timestamp_seconds } : {}),
+            ...((!sameKeyPrev.thinking_effort && event.thinking_effort) ||
+              (sameKeyPrev.thinking_effort === 'thinking' && event.thinking_effort && event.thinking_effort !== 'thinking')
+              ? { thinking_effort: event.thinking_effort }
+              : {}),
+            ...(sameKeyPrev.streaming_duration_seconds === undefined && event.streaming_duration_seconds !== undefined
+              ? { streaming_duration_seconds: event.streaming_duration_seconds }
+              : {}),
+            ...(sameKeyPrev.ttft_seconds === undefined && event.ttft_seconds !== undefined
+              ? { ttft_seconds: event.ttft_seconds }
+              : {}),
+          };
+      if (ledgerEventsEqual(sameKeyPrev, next)) return;
+      this.setLedgerEventInMap(key, next);
+      if (this.usageLedgerEvents.size > 50_000) this.largeLedger = true;
+      this.pendingLedgerEvents.set(key, next);
+      this.usageLedgerDirty = true;
+      return;
+    }
     const next = this.mergeLedgerEventRecord(previous, event);
     if (sameKeyPrev && migratedFromKeys.length === 0 && ledgerEventsEqual(sameKeyPrev, next)) return;
     this.setLedgerEventInMap(key, next);
@@ -1184,15 +1305,21 @@ export class UsageStatsManager {
             if (oldSet.size === 0) this.legacyKeyIndex.delete(ev.legacy_event_key);
           }
           delete this.rateLocks[ev.legacy_event_key];
+          this.pendingRemovedLockKeys.add(ev.legacy_event_key);
         }
         delete this.rateLocks[key];
+        this.pendingRemovedLockKeys.add(key);
       }
     }
     for (const { key, legacyKey } of keysToRemove) {
       this.deleteLedgerEventFromMap(key);
       this.pendingLedgerEvents.delete(key);
       delete this.rateLocks[key];
-      if (legacyKey) delete this.rateLocks[legacyKey];
+      this.pendingRemovedLockKeys.add(key);
+      if (legacyKey) {
+        delete this.rateLocks[legacyKey];
+        this.pendingRemovedLockKeys.add(legacyKey);
+      }
       removedAny = true;
     }
     if (removedAny) {
@@ -1654,6 +1781,27 @@ export class UsageStatsManager {
 
     await this.loadRateLocks();
     if (this.rateLocksUnavailable) return 0;
+    if (this.largeLedger) {
+      if (this.ledgerUnavailable || this.archivedUnavailable) return 0;
+      const dbPaths = await this.discoverDatabaseFiles();
+      const aggregated = await this.ledger.aggregate({
+        prices: await this.getBillingPricingTable(),
+        accountId: 'all',
+        environmentId: 'all',
+        environments: this.onlineRemoteEnvironments,
+        remoteSyncRevision: this.remoteSyncRevision,
+        accounts: this.knownAccounts,
+        liveFiles: dbPaths.map(path => basename(path)),
+        now: Math.floor(Date.now() / 1000),
+      });
+      const healed = (aggregated as typeof aggregated & { healed_unpriced_count?: number }).healed_unpriced_count ?? 0;
+      this.clearSummaryCache();
+      this.snapshots.clear();
+      if (healed > 0) {
+        await this.getUsageSummary(true);
+      }
+      return healed;
+    }
     const unpricedKeys: string[] = [];
     const beforeValidLockedKeys = new Set<string>();
     for (const [key, value] of Object.entries(this.rateLocks)) {
@@ -1675,6 +1823,7 @@ export class UsageStatsManager {
     }
     for (const key of unpricedKeys) {
       delete this.rateLocks[key];
+      this.pendingRemovedLockKeys.add(key);
     }
     if (unpricedKeys.length > 0) {
       this.rateLocksDirty = true;
@@ -1755,9 +1904,13 @@ export class UsageStatsManager {
     const envKey = environmentId || 'all';
     const cacheKey = this.getSummaryCacheKey(accKey, envKey, period === 'custom' ? customRange : undefined);
     if (!snapshotId || force) await this.getUsageSummary(force, accountId, environmentId, period === 'custom' ? customRange : undefined);
-    const snapshot = (!force && snapshotId)
+    let snapshot = (!force && snapshotId)
       ? this.snapshots.get(snapshotId)
       : this.snapshots.get(this.cachedSummariesByAccount.get(cacheKey)?.data.snapshot_id ?? '');
+    if (!snapshotId && (!snapshot || snapshot.expires < Date.now())) {
+      const refreshed = await this.getUsageSummary(true, accountId, environmentId, period === 'custom' ? customRange : undefined);
+      snapshot = this.snapshots.get(refreshed.snapshot_id ?? '');
+    }
     if (!snapshot || snapshot.expires<Date.now()) throw Error(bt('usage.err.snapshot_expired'));
     if (pin) snapshot.pins++;
     if (snapshot.pins > 0) snapshot.expires = Date.now()+600000;
@@ -2032,8 +2185,20 @@ export class UsageStatsManager {
     this.pruneSnapshots();
   }
   private pruneSnapshots() {
+    const now = Date.now();
+    const activeSummarySnapshotIds = new Set<string>();
+    for (const entry of this.cachedSummariesByAccount.values()) {
+      if (entry.expiresAt > now && entry.data.snapshot_id) {
+        activeSummarySnapshotIds.add(entry.data.snapshot_id);
+      }
+    }
+    const maxUnpinned = Math.max(16, MAX_CUSTOM_SUMMARY_CACHE_ENTRIES + 8);
     for (const [id, snapshot] of this.snapshots) {
-      if (snapshot.expires < Date.now() || snapshot.pins === 0 && this.snapshots.size > 4) this.snapshots.delete(id);
+      if (snapshot.expires < now) {
+        this.snapshots.delete(id);
+      } else if (snapshot.pins === 0 && !activeSummarySnapshotIds.has(id) && this.snapshots.size > maxUnpinned) {
+        this.snapshots.delete(id);
+      }
     }
   }
 
@@ -2110,6 +2275,7 @@ export class UsageStatsManager {
     let cachedDatabasesCount = 0;
     let diagnostics: NonNullable<TokenUsageSummary['database_diagnostics']> = [];
     let allCacheHits = false;
+    let clearedMemoryDuringLargeScan = false;
 
     if (reuseRecentLargeScan) {
       const meta = this.lastLargeLedgerScanMeta!;
@@ -2129,6 +2295,12 @@ export class UsageStatsManager {
 
       let nextDatabase=0;
       allCacheHits = dbPaths.length > 0;
+      let flushGate: Promise<void> = Promise.resolve();
+      const runBatchFlush = (fn: () => Promise<void>): Promise<void> => {
+        const next = flushGate.catch(() => {}).then(fn);
+        flushGate = next;
+        return next;
+      };
       await Promise.all(Array.from({length:Math.min(8,dbPaths.length)},async()=>{
       while(nextDatabase<dbPaths.length) {
         if(signal.aborted){allCacheHits=false;break;}
@@ -2145,28 +2317,36 @@ export class UsageStatsManager {
             for (const event of res.events) this.upsertLedger(event);
           }
           if (this.pendingLedgerEvents.size >= 10_000) {
-            await this.saveUsageLedger();
-            if (this.ledgerUnavailable) {
-              for (const ev of res.events) allEvents.push(ev);
-            } else {
-              this.clearLedgerEventsMap();
-            }
+            await runBatchFlush(async () => {
+              if (this.pendingLedgerEvents.size < 10_000 || this.ledgerUnavailable) return;
+              await this.saveUsageLedger();
+              if (!this.ledgerUnavailable) {
+                this.clearLedgerEventsMap();
+                clearedMemoryDuringLargeScan = true;
+              }
+            });
           }
         } else {
           for (const ev of res.events) allEvents.push(ev);
           if (allEvents.length > 50_000 && !this.ledgerUnavailable) {
-            await this.loadUsageLedger();
-            if (!this.ledgerUnavailable) {
-              this.largeLedger = true;
-              const batch = allEvents.splice(0, allEvents.length);
-              for (const event of batch) this.upsertLedger(event);
-              await this.saveUsageLedger();
-              if (this.ledgerUnavailable) {
-                for (const ev of batch) allEvents.push(ev);
-              } else {
-                this.clearLedgerEventsMap();
+            await runBatchFlush(async () => {
+              if (allEvents.length <= 50_000 || this.ledgerUnavailable) return;
+              await this.loadUsageLedger();
+              if (!this.ledgerUnavailable) {
+                this.largeLedger = true;
+                const batch = allEvents.splice(0, allEvents.length);
+                for (const event of batch) this.upsertLedger(event);
+                await this.saveUsageLedger();
+                if (this.ledgerUnavailable) {
+                  for (const ev of batch) {
+                    if (!ev.event_key || !this.pendingLedgerEvents.has(ev.event_key)) allEvents.push(ev);
+                  }
+                } else {
+                  this.clearLedgerEventsMap();
+                  clearedMemoryDuringLargeScan = true;
+                }
               }
-            }
+            });
           }
         }
         generationsScanned += res.generationsScanned;
@@ -2179,6 +2359,10 @@ export class UsageStatsManager {
           category: res.hasError ? category(res.error) : bt('usage.diag.read'), lastSuccessAt: cached?.lastSuccessAt });
       }
       }));
+      await flushGate.catch(() => {});
+      if (this.ledgerUnavailable && this.pendingLedgerEvents.size > 0) {
+        for (const ev of this.pendingLedgerEvents.values()) allEvents.push(ev);
+      }
 
       for(const path of dbPaths.slice(nextDatabase)) {
         allCacheHits = false;
@@ -2222,11 +2406,18 @@ export class UsageStatsManager {
     if (this.autoRemotePricingSync && Date.now() >= this.nextAutoSyncAt) {
       void this.syncRemotePricing().catch(() => {});
     }
-    if (this.largeLedger && !this.ledgerUnavailable) {
+    const runLargeLedgerAggregate = async (): Promise<TokenUsageSummary | null> => {
       if (!reuseRecentLargeScan) {
         void this.savePersistentFileCache();
         for (const event of allEvents) this.upsertLedger(event);
         await this.saveUsageLedger();
+        if (this.ledgerUnavailable) {
+          const existingKeys = new Set(allEvents.map(ev => ev.event_key).filter(Boolean));
+          for (const ev of this.pendingLedgerEvents.values()) {
+            if (!ev.event_key || !existingKeys.has(ev.event_key)) allEvents.push(ev);
+          }
+          return null;
+        }
         this.lastLargeLedgerScanAtMs = Date.now();
         this.lastLargeLedgerScanMeta = {
           dbPathsCount: dbPaths.length,
@@ -2299,6 +2490,10 @@ export class UsageStatsManager {
       this.clearLedgerEventsMap();
       this.pruneSnapshots();
       return result;
+    };
+    if (this.largeLedger && !this.ledgerUnavailable) {
+      const largeResult = await runLargeLedgerAggregate();
+      if (largeResult) return largeResult;
     }
 
     const liveEventsCount = allEvents.length;
@@ -2350,18 +2545,19 @@ export class UsageStatsManager {
 
     const existingAccCache = this.cachedSummariesByAccount.get(cacheKey);
     const calNowKey = this.calendarKey();
-    if ((allEvents.length === 0 || (dbPaths.length > 0 && cachedDatabasesCount === dbPaths.length)) && failedDatabasesCount > 0 && existingAccCache?.data && this.periodKey === calNowKey) {
+    const incompleteLargeFallback = clearedMemoryDuringLargeScan && this.ledgerUnavailable;
+    if ((incompleteLargeFallback || ((allEvents.length === 0 || (dbPaths.length > 0 && cachedDatabasesCount === dbPaths.length)) && failedDatabasesCount > 0)) && existingAccCache?.data && this.periodKey === calNowKey) {
       if (existingAccCache.data.snapshot_id && this.snapshots.has(existingAccCache.data.snapshot_id)) {
         this.snapshots.get(existingAccCache.data.snapshot_id)!.expires = Date.now() + 600000;
       }
-      const fallbackWarnings = existingAccCache.data.pricing_warnings ?? [...this.pricingWarnings, ...this.storageWarnings];
+      const fallbackWarnings = [...new Set([...(existingAccCache.data.pricing_warnings ?? []), ...this.pricingWarnings, ...this.storageWarnings])];
       return {
         ...existingAccCache.data,
         failed_databases_count: failedDatabasesCount,
         has_error: true,
         hasError: true, availability: 'cached', database_diagnostics: diagnostics, last_attempt_at: Math.floor(Date.now()/1000),
         pricing_warnings: fallbackWarnings,
-        pricing_warning_codes: existingAccCache.data.pricing_warning_codes ?? buildPricingWarningCodes(fallbackWarnings),
+        pricing_warning_codes: buildPricingWarningCodes(fallbackWarnings),
       };
     }
 
@@ -2371,6 +2567,10 @@ export class UsageStatsManager {
     }
     const rawPricing = await this.getBillingPricingTable();
     await this.loadRateLocks();
+    if (this.largeLedger && !this.ledgerUnavailable) {
+      const largeResult = await runLargeLedgerAggregate();
+      if (largeResult) return largeResult;
+    }
     if (this.rateLocksUnavailable && !this.pricingWarnings.some(w => /费率账本|rate ledger/i.test(w))) this.pricingWarnings.push(bt('usage.warn.rate_ledger_unreadable_no_reprice'));
     if (!this.syncReceiptsCache && !this.ledgerUnavailable) {
       await this.getSyncReceipts();
@@ -2561,16 +2761,22 @@ export class UsageStatsManager {
     });
 
 
-    if (this.rateLocksDirty) {
+    if (incompleteLargeFallback) {
+      summary.availability = 'unavailable';
+      summary.has_error = true;
+      summary.hasError = true;
+    }
+
+    if (this.rateLocksDirty && !incompleteLargeFallback) {
       // Commit before exposing a new summary: never report an unlocked historical amount.
       await this.saveRateLocks();
       this.rateLocksDirty = false;
     }
     this.periodKey=calKey;
-    if (aggKey) {
+    if (aggKey && !incompleteLargeFallback) {
       this.lastAggregationKeysByAccount.set(cacheKey, aggKey);
     }
-    this.setSummaryCacheEntry(cacheKey, summary, Date.now() + (failedDatabasesCount > 0 ? 2000 : 30000), customRange);
+    this.setSummaryCacheEntry(cacheKey, summary, Date.now() + ((failedDatabasesCount > 0 || incompleteLargeFallback) ? 2000 : 30000), customRange);
     if (!this.snapshots.has(summary.snapshot_id!)) {
       this.snapshots.set(summary.snapshot_id!, { events: allEvents, prices: pricing, rawPricing, summary, expires: Date.now()+600000, pins: 0 });
     } else {

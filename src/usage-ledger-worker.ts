@@ -638,6 +638,8 @@ function runRequest(payload: {
         return {};
     if (!existsSync(path) && operation === 'receipts')
         return {};
+    if (!existsSync(path) && operation === 'version')
+        return JSON.stringify([0, 0]);
     if (!existsSync(path) && operation === 'events')
         throw Error(bt('ledger.err.snapshot_unavailable'));
     if (!existsSync(path) && operation === 'load')
@@ -687,14 +689,19 @@ function runRequest(payload: {
     }
     if (!existsSync(path) && operation === 'purge-forked-clones')
         return { deleted: 0 };
+    const isReadOnlyOp = ['load', 'locks', 'receipts', 'version', 'range'].includes(operation);
     if (existsSync(path))
         regular(path);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    if (!existsSync(path))
-        writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
-    const db = new DatabaseSync(path, { readOnly: ['load', 'locks', 'receipts', 'version', 'range'].includes(operation) });
+    if (!isReadOnlyOp) {
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        if (!existsSync(path))
+            writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+    }
+    const db = new DatabaseSync(path, { readOnly: isReadOnlyOp });
     try {
         db.exec('PRAGMA busy_timeout=3000;');
+        const isEmptyUninitializedDb = (conn: DatabaseSync, uv: number) =>
+            uv === 0 && Number(conn.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()?.n ?? 0) === 0;
         if (operation === 'range') {
             const startSec = Number.isFinite(options?.startSec) ? Math.floor(Number(options.startSec)) : 0;
             const endSec = Number.isFinite(options?.endSec) ? Math.ceil(Number(options.endSec)) : Number.MAX_SAFE_INTEGER;
@@ -832,7 +839,9 @@ function runRequest(payload: {
             return [...byKey.values()].sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
         }
         if (operation === 'load') {
-            if (Number(db.prepare('PRAGMA user_version').get()?.user_version) !== 2)
+            const uv = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+            if (isEmptyUninitializedDb(db, uv)) return [...result.values()];
+            if (uv !== 2)
                 throw Error(bt('ledger.err.unsupported_version'));
             const hasAliases = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='event_aliases'").get()?.ok);
             const loadSql = hasAliases
@@ -849,7 +858,7 @@ function runRequest(payload: {
         }
         const version = Number(db.prepare('PRAGMA user_version').get()?.user_version);
         if (operation === 'receipts') {
-            if (version === 0 && Number(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()?.n) === 0) {
+            if (isEmptyUninitializedDb(db, version)) {
                 return {};
             }
             if (version !== 2)
@@ -871,14 +880,21 @@ function runRequest(payload: {
                 ])
             );
         }
-        if (version !== 0 && version !== 2 || version === 0 && Number(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()?.n) > 0)
+        if (version !== 0 && version !== 2 || version === 0 && !isEmptyUninitializedDb(db, version))
             throw Error(bt('ledger.err.unsupported_structure'));
-        if (operation === 'version')
+        if (operation === 'version') {
+            if (isEmptyUninitializedDb(db, version)) return JSON.stringify([0, 0]);
             return JSON.stringify([db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n, db.prepare('SELECT COALESCE(MAX(version),0) AS n FROM rate_changes').get()?.n]);
+        }
         if (operation === 'locks') {
+            if (isEmptyUninitializedDb(db, version)) return {};
             if (version !== 2)
                 throw Error(bt('ledger.err.rate_index_unsupported'));
-            return Object.fromEntries(db.prepare('SELECT event_key,usd,unit_price FROM rate_locks LIMIT 50001').all().map(row => {
+            const lockRows = db.prepare('SELECT event_key,usd,unit_price FROM rate_locks LIMIT 50001').all();
+            if (lockRows.length > 50000) {
+                throw Error('RATE_LOCKS_EXCEED_MEMORY_LIMIT');
+            }
+            return Object.fromEntries(lockRows.map(row => {
                 const price = JSON.parse(String(row.unit_price));
                 if (!Number.isFinite(row.usd) || Number(row.usd) < 0 || !['input', 'output', 'cached'].every(key => Number.isFinite(price[key]) && price[key] >= 0))
                     throw Error(bt('ledger.err.rate_index_corrupt'));
@@ -954,8 +970,19 @@ function runRequest(payload: {
             if (operation === 'prune')
                 return { pruned: true };
         }
-        if (operation === 'count')
-            return Number(db.prepare('SELECT COUNT(*) AS count FROM events').get()?.count) + legacyEvents.length;
+        if (operation === 'count') {
+            const dbCount = Number(
+                db.prepare('SELECT COUNT(*) AS count FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').get()?.count ?? 0
+            );
+            if (legacyEvents.length === 0) return dbCount;
+            const checkExists = db.prepare('SELECT 1 AS ok FROM events WHERE event_key=? UNION ALL SELECT 1 AS ok FROM event_aliases WHERE legacy_key=? LIMIT 1');
+            let unimported = 0;
+            for (const ev of legacyEvents) {
+                if (isSyntheticRecoveredDb(ev.db_file) || !ev.event_key) continue;
+                if (!checkExists.get(ev.event_key, ev.event_key)) unimported++;
+            }
+            return dbCount + unimported;
+        }
         if (operation === 'purge-forked-clones') {
             const rawTargets = Array.isArray(options?.targets) ? options.targets : [];
             const targets: Array<{ dbFile: string; excludedSet: Set<number> }> = [];
@@ -1061,38 +1088,48 @@ function runRequest(payload: {
             const put = db.prepare('INSERT INTO rate_locks VALUES(?,?,?) ON CONFLICT(event_key) DO UPDATE SET unit_price=excluded.unit_price,usd=excluded.usd');
             const remove = db.prepare('DELETE FROM rate_locks WHERE event_key=?');
             let minSeq = Number.POSITIVE_INFINITY;
+            let changed = false;
             db.exec('BEGIN IMMEDIATE');
             try {
-                const existing = new Map<string, string>();
-                for (const row of db.prepare('SELECT event_key,unit_price FROM rate_locks').iterate() as Iterable<any>) {
-                    existing.set(String(row.event_key), String(row.unit_price));
+                const existing = new Map<string, { unit_price: string; usd: number }>();
+                for (const row of db.prepare('SELECT event_key,unit_price,usd FROM rate_locks').iterate() as Iterable<any>) {
+                    existing.set(String(row.event_key), { unit_price: String(row.unit_price), usd: Number(row.usd) });
                 }
                 for (const [key, entry] of Object.entries<any>(options.entries)) {
                     if (!Number.isFinite(entry.usd) || entry.usd < 0 || !entry.price)
                         throw Error(bt('ledger.err.invalid_rate_lock'));
                     const price = JSON.stringify(compactUnitPrice(entry.price));
-                    if (existing.get(key) !== price) {
+                    const prev = existing.get(key);
+                    if (!prev || prev.unit_price !== price || prev.usd !== Number(entry.usd)) {
+                        changed = true;
                         const seq = sequence.get(key)?.seq;
                         if (typeof seq === 'number')
                             minSeq = Math.min(minSeq, seq);
+                        put.run(key, price, entry.usd);
                     }
-                    put.run(key, price, entry.usd);
                 }
-                for (const key of existing.keys()) {
-                    if (!Object.hasOwn(options.entries, key)) {
+                const removeKeys: string[] = Array.isArray(options?.removeKeys) ? options.removeKeys : [];
+                for (const key of removeKeys) {
+                    if (existing.has(key) && !Object.hasOwn(options.entries, key)) {
                         remove.run(key);
+                        changed = true;
                         const seq = sequence.get(key)?.seq;
                         if (typeof seq === 'number')
                             minSeq = Math.min(minSeq, seq);
                     }
                 }
-                if (Number.isFinite(minSeq))
-                    db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(minSeq);
+                if (changed) {
+                    const effectiveMinSeq = Number.isFinite(minSeq) ? minSeq : 0;
+                    db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(effectiveMinSeq);
+                }
                 db.exec('COMMIT');
             }
             catch (error) {
                 safeRollback(db);
                 throw error;
+            }
+            if (changed) {
+                invalidateAggregateIndexCache(getDbIdentity(path));
             }
             return { saved: Object.keys(options.entries).length };
         }
@@ -1139,6 +1176,7 @@ function runRequest(payload: {
 
         let locksWritten = 0;
         let copiedLocks = 0;
+        let aliasesWritten = 0;
         let receiptsWritten = 0;
         let changedRateMinSeq = Number.POSITIVE_INFINITY;
         const extraPriceKeys = billingPrices ? Object.keys(billingPrices) : [];
@@ -1179,6 +1217,10 @@ function runRequest(payload: {
                 if (!rawLock || Number(rawLock.usd) !== nextUsd) {
                     saveRateLock.run(finalKey, lockPriceJson!, nextUsd);
                     locksWritten++;
+                    const seqRow = firstSequence.get(finalKey) as { seq?: number } | undefined;
+                    if (typeof seqRow?.seq === 'number') {
+                        changedRateMinSeq = Math.min(changedRateMinSeq, seqRow.seq);
+                    }
                 }
                 return;
             }
@@ -1217,16 +1259,18 @@ function runRequest(payload: {
                 const match = matches[i]!;
                 if (match.event_key === targetKey) continue;
                 copiedLocks += Number(copyLock.run(targetKey, match.event_key).changes ?? 0);
-                alias.run(match.event_key, targetKey);
-                redirectAlias.run(targetKey, match.event_key);
+                aliasesWritten += Number(alias.run(match.event_key, targetKey).changes ?? 0);
+                aliasesWritten += Number(redirectAlias.run(targetKey, match.event_key).changes ?? 0);
             }
-            if (legacyKey && legacyKey !== targetKey) alias.run(legacyKey, targetKey);
+            if (legacyKey && legacyKey !== targetKey) {
+                aliasesWritten += Number(alias.run(legacyKey, targetKey).changes ?? 0);
+            }
             deleteSelfAlias.run(targetKey);
         };
         db.exec('BEGIN IMMEDIATE');
         try {
             for (const rawEvent of eventList) {
-                const event: LedgerEvent = { ...rawEvent };
+                let event: LedgerEvent = { ...rawEvent };
                 const existingCanonical = selectCanonicalByAlias.get(event.event_key!, event.event_key!) as { event_key: string; payload: string; observed_at: number } | undefined;
                 if (existingCanonical) {
                     try {
@@ -1250,7 +1294,7 @@ function runRequest(payload: {
                                 }
                             }
                             if (event.legacy_event_key && event.legacy_event_key !== existingCanonical.event_key) {
-                                alias.run(event.legacy_event_key, existingCanonical.event_key);
+                                aliasesWritten += Number(alias.run(event.legacy_event_key, existingCanonical.event_key).changes ?? 0);
                             }
                             deleteSelfAlias.run(existingCanonical.event_key);
                             applyRateLockForEvent(existingCanonical.event_key, mergedCanonical);
@@ -1265,36 +1309,62 @@ function runRequest(payload: {
                     ? findMatchingLegacyRows(byLegacyKey, event.legacy_event_key, event.event_key!, event.db_file)
                     : [];
                 if (sameKeyStored) {
-                    if (Number(sameKeyStored.observed_at) > (event.source_observed_at ?? 0) && legacyMatches.length === 0) {
+                    const old = JSON.parse(String(sameKeyStored.payload)) as LedgerEvent;
+                    const storedObservedAt = Number(sameKeyStored.observed_at ?? 0);
+                    const incomingObservedAt = event.source_observed_at ?? 0;
+                    const isOlderObservation = storedObservedAt > incomingObservedAt;
+                    const enrichesOlderObservation =
+                        (old.streaming_duration_seconds === undefined && event.streaming_duration_seconds !== undefined) ||
+                        (old.ttft_seconds === undefined && event.ttft_seconds !== undefined) ||
+                        (!old.thinking_effort && Boolean(event.thinking_effort)) ||
+                        (old.thinking_effort === 'thinking' && Boolean(event.thinking_effort) && event.thinking_effort !== 'thinking') ||
+                        (old.timestamp_seconds <= 0 && event.timestamp_seconds > 0) ||
+                        event.total_tokens > old.total_tokens;
+                    if (isOlderObservation && legacyMatches.length === 0 && !enrichesOlderObservation) {
                         try {
-                            applyRateLockForEvent(event.event_key!, JSON.parse(String(sameKeyStored.payload)) as LedgerEvent);
+                            applyRateLockForEvent(event.event_key!, old);
                         } catch {}
                         continue;
                     }
-                    const old = JSON.parse(String(sameKeyStored.payload)) as LedgerEvent;
                     for (const legacyMatch of legacyMatches) {
                         mergeLegacyMetadataIntoEvent(event, legacyMatch.parsed);
                     }
-                    mergeLegacyMetadataIntoEvent(event, old);
                     const maxObserved = Math.max(
-                        event.source_observed_at ?? 0,
-                        Number(sameKeyStored.observed_at ?? 0),
+                        incomingObservedAt,
+                        storedObservedAt,
                         ...legacyMatches.map(m => m.observed_at)
                     );
-                    if (Number(sameKeyStored.observed_at) > (event.source_observed_at ?? 0)) {
-                        // 当前事件观测更旧时，不覆写新观测的 payload，仅完成孤立旧别名归并
-                        bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
-                        applyRateLockForEvent(event.event_key!, old);
-                        continue;
-                    }
-                    const comparable = { ...event, source_observed_at: old.source_observed_at };
-                    if (JSON.stringify(comparable) === String(sameKeyStored.payload)) {
-                        if (maxObserved > Number(sameKeyStored.observed_at)) {
-                            updateObserved.run(maxObserved, event.event_key!);
+                    if (isOlderObservation) {
+                        if (!enrichesOlderObservation) {
+                            // 当前事件观测更旧且无补全增量时，不覆写新观测的 payload，仅完成孤立旧别名归并
+                            bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
+                            applyRateLockForEvent(event.event_key!, old);
+                            continue;
                         }
-                        bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
-                        applyRateLockForEvent(event.event_key!, old);
-                        continue;
+                        const enriched: LedgerEvent = event.total_tokens > old.total_tokens
+                            ? { ...event }
+                            : { ...old };
+                        if (event.total_tokens > old.total_tokens) {
+                            mergeLegacyMetadataIntoEvent(enriched, old, { preserveTargetEnvironment: true });
+                        } else {
+                            mergeLegacyMetadataIntoEvent(enriched, event, { preserveTargetEnvironment: true });
+                        }
+                        enriched.source_observed_at = maxObserved;
+                        event = enriched;
+                    } else {
+                        mergeLegacyMetadataIntoEvent(event, old);
+                        const comparable = { ...event, source_observed_at: old.source_observed_at };
+                        if (JSON.stringify(comparable) === String(sameKeyStored.payload)) {
+                            if (maxObserved > storedObservedAt) {
+                                updateObserved.run(maxObserved, event.event_key!);
+                            }
+                            bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
+                            applyRateLockForEvent(event.event_key!, old);
+                            continue;
+                        }
+                        if (maxObserved > (event.source_observed_at ?? 0)) {
+                            event.source_observed_at = maxObserved;
+                        }
                     }
                 } else if (legacyMatches.length > 0) {
                     // 换机、备份恢复或底层文件索引变更导致 source_id 变化时，归并全部同 legacy_event_key + db_file 旧版本
@@ -1316,6 +1386,8 @@ function runRequest(payload: {
             }
             if (Number.isFinite(changedRateMinSeq)) {
                 db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(changedRateMinSeq);
+            } else if (locksWritten > 0) {
+                db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(0);
             }
             for (const rec of receiptList) {
                 upsertReceipt.run(
@@ -1336,6 +1408,9 @@ function runRequest(payload: {
             throw error;
         }
         if (process.platform !== 'win32') chmodSync(path, 0o600);
+        if (locksWritten > 0 || copiedLocks > 0 || aliasesWritten > 0) {
+            invalidateAggregateIndexCache(getDbIdentity(path));
+        }
         if (locksWritten > 0 || (copiedLocks > 0 && existsSync(ratesPath))) {
             writeRateLocksJsonMirror(db, ratesPath);
             refreshImportedRatesStamp(path);

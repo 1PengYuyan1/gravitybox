@@ -68,6 +68,7 @@ export class UsageLedger {
         this.worker = null;
         if (w) {
             w.removeAllListeners();
+            w.on('error', () => {});
             const term = w.terminate().then(() => undefined, () => undefined);
             this.pendingTerminate = term;
             term.finally(() => {
@@ -179,10 +180,18 @@ export class UsageLedger {
         price: any;
     }>> { return this.request('locks'); }
     receipts(): Promise<Record<string, SyncReceipt>> { return this.request('receipts'); }
-    async saveLocks(entries: Record<string, {
-        usd: number;
-        price: unknown;
-    }>): Promise<void> { await this.request('save-locks', undefined, { entries }); }
+    async saveLocks(
+        entries: Record<string, {
+            usd: number;
+            price: unknown;
+        }>,
+        options?: { removeKeys?: string[] }
+    ): Promise<void> {
+        await this.request('save-locks', undefined, {
+            entries,
+            ...(options?.removeKeys && options.removeKeys.length > 0 ? { removeKeys: options.removeKeys } : {}),
+        });
+    }
     revalue(options: AggregateOptions & {
         action: 'preview' | 'apply' | 'restore';
         mode?: 'force_all' | 'unpriced_only';

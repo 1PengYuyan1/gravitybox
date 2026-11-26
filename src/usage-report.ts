@@ -582,8 +582,9 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       const mName = stats.model;
       const { currentPrice, canonicalKey } = getCurrentModelMeta(mName);
       const isPriced = stats.unpricedTokens === 0;
+      const isPartial = stats.unpricedTokens > 0 && stats.unpricedTokens < stats.total;
       const speed = stats.speedTracker.summary();
-      if (isPriced || stats.cost > 0) {
+      if (isPriced || isPartial) {
         if (countPricingStatus) {
           if (isPriced) pricedCount++; else unpricedCount++;
         }

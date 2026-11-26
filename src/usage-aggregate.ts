@@ -422,14 +422,17 @@ function loadOrBuildLedgerIndex(
         const evEnv = normalizeEventEnvironment(event);
         const hasRawLock = Boolean(row.unit_price);
         let lockPriceStr: string | null = hasRawLock ? String(row.unit_price) : null;
+        let lockedUsd: number | null = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
         if (!ignoreLegacyRates && !hasRawLock && event.legacy_event_key) {
             const legacyRow = selectLock.get(event.legacy_event_key);
             if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
                 lockPriceStr = String(legacyRow.unit_price);
+                if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
+                    lockedUsd = Number(legacyRow.usd);
+                }
             }
         }
         const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
-        const lockedUsd = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
         rows.push({ event, evEnv, isSynthetic, lockedPrice, lockedUsd, hasRawLock });
     }
     rows.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
@@ -525,6 +528,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         let locked: ApiPricing | null = rowItem.lockedPrice;
         let existingUsd: number | null = rowItem.lockedUsd;
         let hasRawLock = rowItem.hasRawLock;
+        let hasLegacyDryLock = false;
         if (dryRunLocks) {
             const dry = dryRunLocks.get(event.event_key);
             if (dry) {
@@ -535,6 +539,8 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 const legacyDry = dryRunLocks.get(event.legacy_event_key);
                 if (legacyDry) {
                     locked = JSON.parse(legacyDry.unit_price) as ApiPricing;
+                    if (existingUsd === null && legacyDry.usd !== undefined) existingUsd = Number(legacyDry.usd);
+                    hasLegacyDryLock = true;
                 }
             }
         }
@@ -560,7 +566,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         const cost = canReuseLocked && !event.source_id && existingUsd !== null && existingUsd !== undefined
             ? Number(existingUsd)
             : calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, price, cw);
-        if (allowWriteLock && (!hasRawLock || zeroSentinel || lockedMissingCw || existingUsd === null || Number(existingUsd) !== cost)) {
+        if (allowWriteLock && !(dryRunLocks && hasLegacyDryLock && canReuseLocked) && (!hasRawLock || zeroSentinel || lockedMissingCw || existingUsd === null || Number(existingUsd) !== cost)) {
             const { intervals: _intervals, ...compactPrice } = price as any;
             const compactJson = JSON.stringify(compactPrice);
             if (dryRunLocks) {
@@ -596,11 +602,14 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             const dryEntry = event.event_key ? dryRunLocks?.get(event.event_key) : undefined;
             const hasRawLock = Boolean(dryEntry);
             let lockedPrice: ApiPricing | null = dryEntry ? JSON.parse(dryEntry.unit_price) as ApiPricing : null;
+            let lockedUsd = dryEntry && dryEntry.usd !== null && dryEntry.usd !== undefined ? Number(dryEntry.usd) : null;
             if (!lockedPrice && !options.ignoreLegacyRates && event.legacy_event_key) {
                 const lr = dryRunLocks?.get(event.legacy_event_key);
-                if (lr && lr.unit_price) lockedPrice = JSON.parse(lr.unit_price) as ApiPricing;
+                if (lr && lr.unit_price) {
+                    lockedPrice = JSON.parse(lr.unit_price) as ApiPricing;
+                    if (lockedUsd === null && lr.usd !== null && lr.usd !== undefined) lockedUsd = Number(lr.usd);
+                }
             }
-            const lockedUsd = dryEntry && dryEntry.usd !== null && dryEntry.usd !== undefined ? Number(dryEntry.usd) : null;
             list.push({
                 event,
                 evEnv,
@@ -896,10 +905,11 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         rateRevision,
         ...(customRange ? { customRange } : {}),
     };
+    const tzOffset = today.getTimezoneOffset();
     const customHashPart = customRange ? [`custom:${customRange.startDate}:${customRange.endDate}`] : [];
     const hashInput = selectedEnvId === 'all'
-        ? [revision, accountId, formatLocalDate(today), options.prices, ...customHashPart]
-        : [revision, accountId, selectedEnvId, formatLocalDate(today), options.prices, ...customHashPart];
+        ? [revision, rateRevision, accountId, formatLocalDate(today), tzOffset, options.prices, ...customHashPart]
+        : [revision, rateRevision, accountId, selectedEnvId, formatLocalDate(today), tzOffset, options.prices, ...customHashPart];
     const hash = createHash('sha256').update(JSON.stringify(hashInput)).digest('hex').slice(0, 20);
     snapshot.snapshotId = hash;
     if (!dryRunLocks) {
@@ -1053,15 +1063,39 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     }
     const where = conditions.join(' AND ');
     const total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_revisions r WHERE ${where}`).get(...params)?.count);
-    const rows = db.prepare(`SELECT r.payload,l.unit_price FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset).map(row => {
+    const selectLegacyLock = db.prepare('SELECT unit_price, usd FROM rate_locks WHERE event_key=?');
+    const rows = db.prepare(`SELECT r.payload,l.unit_price,l.usd FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset).map(row => {
         const event = JSON.parse(String(row.payload)) as LedgerEvent;
         const rawModel = event.model;
         const thinkingEffort =
             normalizeThinkingEffort(event.thinking_effort) ??
             (rawModel ? extractThinkingEffort(rawModel) : undefined);
         event.model = resolveDatabaseModelFullName(rawModel, null);
-        const price = row.unit_price ? JSON.parse(String(row.unit_price)) as ApiPricing : null;
-        const cost = event.timestamp_seconds > 0 ? calculateLockedEventUsd(event, price) : null;
+        let price = row.unit_price ? JSON.parse(String(row.unit_price)) as ApiPricing : null;
+        let existingUsd = row.usd !== null && row.usd !== undefined && Number.isFinite(Number(row.usd)) ? Number(row.usd) : null;
+        if (!price && event.legacy_event_key) {
+            const leg = selectLegacyLock.get(event.legacy_event_key) as { unit_price?: string; usd?: number } | undefined;
+            if (leg?.unit_price) {
+                price = JSON.parse(String(leg.unit_price)) as ApiPricing;
+                if (existingUsd === null && leg.usd !== null && leg.usd !== undefined && Number.isFinite(Number(leg.usd))) {
+                    existingUsd = Number(leg.usd);
+                }
+            }
+        }
+        const cw = event.cache_write_tokens ?? 0;
+        const lockedMissingCw = Boolean(
+            price &&
+            cw > 0 &&
+            (() => {
+                const eff = resolveContextTierPricing(price, event.input_tokens + event.cached_tokens + cw);
+                return !Number.isFinite(eff.cacheWrite) || eff.cacheWrite! < 0;
+            })()
+        );
+        const cost = event.timestamp_seconds > 0
+            ? (!event.source_id && existingUsd !== null && price && !isUnpricedZeroSentinel(price) && !lockedMissingCw
+                ? existingUsd
+                : calculateLockedEventUsd(event, price))
+            : null;
         const env = normalizeEventEnvironment(event);
         const outputTpsRaw = computeEventOutputTps(event);
         const outputTps = outputTpsRaw !== null ? roundOutputTps(outputTpsRaw) : null;

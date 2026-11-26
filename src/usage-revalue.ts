@@ -166,7 +166,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
             const newPriceMissingCw = cw > 0 && (!Number.isFinite(effectiveNewPrice.cacheWrite) || effectiveNewPrice.cacheWrite! < 0);
             if (newPriceMissingCw) {
                 unknown++;
-                if (options.mode === 'unpriced_only') continue;
+                continue;
             }
             const unpriced = !lock || zeroSentinel || lockedMissingCw;
             if (options.mode !== 'unpriced_only' || unpriced) {
@@ -181,7 +181,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
             accountId: 'all',
             environmentId: 'all',
             accounts: [],
-            ignoreLegacyRates: true,
+            ignoreLegacyRates: false,
             dryRunRateLocks: candidateLocks,
         }).all_time.estimated_usd;
         const candidateDb = new DatabaseSync(candidate);
@@ -254,11 +254,16 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
             // 忽略 DETACH 二次异常，避免掩盖原始事务错误
         }
     }
+    const tmpReceipt = `${receiptPath}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(tmpReceipt, JSON.stringify({ ...receipt, phase: options.action === 'restore' ? 'restored' : 'applied', appliedFeesDigest: feesDigest(db), completedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(tmpReceipt, 0o600);
+    renameFileSyncWithRetry(tmpReceipt, receiptPath);
     if (options.action === 'restore') {
         const beforeRatesPath = join(reviews, options.previewId + '-rates-before.json');
         if (existsSync(beforeRatesPath)) {
             const tmpRates = `${ratesPath}.${process.pid}.${randomUUID()}.tmp`;
             writeFileSync(tmpRates, readFileSync(beforeRatesPath), { mode: 0o600 });
+            if (process.platform !== 'win32') chmodSync(tmpRates, 0o600);
             renameFileSyncWithRetry(tmpRates, ratesPath);
         } else if (receipt.rateDigest === null && existsSync(ratesPath)) {
             unlinkSync(ratesPath);
@@ -266,7 +271,6 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
     } else if (existsSync(ratesPath)) {
         writeRateLocksJsonMirror(db, ratesPath);
     }
-    writeFileSync(receiptPath, JSON.stringify({ ...receipt, phase: options.action === 'restore' ? 'restored' : 'applied', appliedFeesDigest: feesDigest(db), completedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
     return { before: receipt.before, after: options.action === 'restore' ? receipt.before : receipt.after, previewId: receipt.previewId, backupPath: receipt.backup,
         message: options.action === 'restore' ? bt('revalue.msg.restored') : bt('revalue.msg.applied') };
 }

@@ -32,7 +32,7 @@ export function parseProtobufDurationSeconds(buf: Buffer | Uint8Array | null | u
     const tagRes = ProtobufReader.readVarint(rawBuf, offset);
     if (!tagRes) return undefined;
     const [tag, afterTag] = tagRes;
-    if (!Number.isSafeInteger(tag) || tag <= 0) return undefined;
+    if (!Number.isSafeInteger(tag) || tag < 8 || tag > 0xffffffff) return undefined;
     const fieldNum = tag >>> 3;
     const wireType = tag & 0x07;
     if (wireType === 0) {
@@ -48,7 +48,7 @@ export function parseProtobufDurationSeconds(buf: Buffer | Uint8Array | null | u
       offset = cursor.pos;
     }
   }
-  if (!Number.isFinite(seconds) || !Number.isFinite(nanos) || seconds < 0 || nanos < 0 || seconds > MAX_DURATION_SECONDS) {
+  if (!Number.isFinite(seconds) || !Number.isFinite(nanos) || seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 || seconds > MAX_DURATION_SECONDS) {
     return undefined;
   }
   const total = seconds + nanos / 1e9;
@@ -240,17 +240,20 @@ export async function discoverDatabaseFiles(
     try {
       const st = await lstat(archivePath);
       if (st.isFile() && !st.isSymbolicLink()) {
+        const wal = await lstat(archivePath + '-wal').catch(() => null);
+        const walMtimeMs = wal?.mtimeMs ?? 0;
+        const walSize = wal?.size ?? 0;
         discoveredStats.set(archivePath, {
           dev: st.dev,
           ino: st.ino,
           birthtimeMs: st.birthtimeMs,
           mtimeMs: st.mtimeMs,
           size: st.size,
-          walMtimeMs: 0,
-          walSize: 0,
+          walMtimeMs,
+          walSize,
           at: now,
         });
-        list.push({ path: archivePath, mtime: st.mtimeMs });
+        list.push({ path: archivePath, mtime: Math.max(st.mtimeMs, walMtimeMs) });
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') issue(archivePath, error); }
   }
@@ -615,7 +618,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       error: bt('scanner.err.changed_across_batches'),
     };
   }
-  const observedAt = performance.timeOrigin + performance.now();
+  const observedAt = Date.now();
   for (const event of events) event.source_observed_at = observedAt;
   await ctx.loadUsageLedger();
   for (const event of events) {
