@@ -2,8 +2,28 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 /**
+ * Deliberately self-mapped raw `response_model` variant IDs (per commit 8e89394 &
+ * `native/Presentation.swift#ModelDisplayName`): preserved verbatim as raw slugs
+ * instead of folding into their base display names.
+ */
+export const RAW_RESPONSE_MODEL_VARIANTS = new Set([
+  'gemini-3.8-flash-control',
+  'gemini-3.8-flash-n',
+  'gemini-3.8-flash-tiered',
+  'gemini-3.8-flash-exp-a',
+  'gemini-3.7-flash-tiered',
+  'gemini-3.7-flash-safety-le',
+  'gemini-3.6-flash-tiered',
+  'gemini-3.6-flash-exp-a',
+  'gemini-3-flash-a',
+  'gemini-4-argon-trial',
+  'gemini-4-carbon-trial',
+]);
+
+/**
  * Validates internal metadata integrity of `assets/model-catalog.json`:
- * every priced model must have a human-readable display name (not degraded to raw slug ID)
+ * every priced model must have a display name (non-whitelisted models may not degrade
+ * to raw slug ID, while whitelisted raw `response_model` variants must remain verbatim)
  * and a valid Antigravity host-bounded context capacity (never a blind 1M/2M API window).
  */
 export function validateCatalogMetadata(catalog) {
@@ -13,9 +33,12 @@ export function validateCatalogMetadata(catalog) {
   const errors = [];
   for (const key of Object.keys(prices)) {
     const name = names[key];
+    const isRawVariant = RAW_RESPONSE_MODEL_VARIANTS.has(key);
     if (typeof name !== 'string' || !name.trim()) {
       errors.push(`计价模型缺少展示名称 names[${key}]`);
-    } else if (name.trim() === key) {
+    } else if (isRawVariant && name.trim() !== key) {
+      errors.push(`白名单 raw response_model 变体不得折叠为基座名：names[${key}] === "${name}"`);
+    } else if (!isRawVariant && name.trim() === key) {
       errors.push(`计价模型展示名称退化为原始 ID：names[${key}] === "${key}"`);
     }
     const cap = capacities[key];
@@ -25,7 +48,12 @@ export function validateCatalogMetadata(catalog) {
     }
   }
   for (const [key, name] of Object.entries(names)) {
-    if (typeof name !== 'string' || !name.trim() || name.trim() === key) {
+    const isRawVariant = RAW_RESPONSE_MODEL_VARIANTS.has(key);
+    if (typeof name !== 'string' || !name.trim()) {
+      errors.push(`目录名称为空或无效：names[${key}]`);
+    } else if (isRawVariant && name.trim() !== key) {
+      errors.push(`白名单 raw response_model 变体不得折叠为基座名：names[${key}] === "${name}"`);
+    } else if (!isRawVariant && name.trim() === key) {
       errors.push(`目录名称无效或退化为原始 ID：names[${key}]`);
     }
   }

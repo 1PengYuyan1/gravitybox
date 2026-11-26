@@ -34,7 +34,7 @@ import {
 import { resolveVerifiedWinBinaryHashes } from '../tools/verify.mjs';
 import { scanContentForPrivacy, scanDirectoryForPrivacy } from '../tools/check-privacy.mjs';
 import { copyExecutableFile } from '../tools/package-mac.mjs';
-import { validateCatalogMetadata } from '../tools/sync-pricing-feed.mjs';
+import { RAW_RESPONSE_MODEL_VARIANTS, validateCatalogMetadata } from '../tools/sync-pricing-feed.mjs';
 import { checkDocs } from '../tools/check-docs.mjs';
 import { parseBenchmarkArgs } from '../tools/benchmark-usage.mjs';
 import { extractFromRunningApp } from '../tools/extract-ui-strings.mjs';
@@ -595,13 +595,37 @@ test('IT-10: package-mac copyExecutableFile 复制 0o555 只读二进制后显�
   assert.equal(st.mode & 0o777, 0o755);
 });
 
-test('IT-11: assets/model-catalog.json 元数据完整（0 原始 ID 名称、0 缺名、0 缺容量、无 1M/2M 虚假容量）', async () => {
+test('IT-11: assets/model-catalog.json 元数据完整（白名单 raw 变体原样自映射、非白名单 0 原始 ID 名称、0 缺名、0 缺容量、无 1M/2M 虚假容量）', async () => {
   const catalog = JSON.parse(await readFile(join(repoRoot, 'assets/model-catalog.json'), 'utf8'));
   assert.doesNotThrow(() => validateCatalogMetadata(catalog));
 
+  // 刻意保留原样自映射的 raw response_model 变体（8e89394 / ModelDisplayName 契约）
+  for (const rawKey of [
+    'gemini-3.8-flash-control',
+    'gemini-3.8-flash-n',
+    'gemini-3.8-flash-exp-a',
+    'gemini-4-argon-trial',
+    'gemini-4-carbon-trial',
+    'gemini-3.8-flash-tiered',
+    'gemini-3.7-flash-tiered',
+    'gemini-3.7-flash-safety-le',
+    'gemini-3.6-flash-tiered',
+    'gemini-3.6-flash-exp-a',
+    'gemini-3-flash-a',
+  ]) {
+    assert.equal(RAW_RESPONSE_MODEL_VARIANTS.has(rawKey), true, `${rawKey} 应在 RAW_RESPONSE_MODEL_VARIANTS 白名单内`);
+    assert.equal(catalog.names[rawKey], rawKey, `raw response_model 变体 ${rawKey} 必须保留自映射`);
+  }
+  assert.equal(catalog.names['gemini-3-flash'], 'Gemini 3 Flash');
+  assert.equal(catalog.names['gemini-pro-default'], 'Gemini Pro');
+
   for (const key of Object.keys(catalog.prices)) {
     assert.equal(typeof catalog.names[key], 'string', `缺少 names[${key}]`);
-    assert.notEqual(catalog.names[key], key, `names[${key}] 不得退化为原始 ID`);
+    if (RAW_RESPONSE_MODEL_VARIANTS.has(key)) {
+      assert.equal(catalog.names[key], key, `白名单 raw 变体 names[${key}] 应保持原样自映射`);
+    } else {
+      assert.notEqual(catalog.names[key], key, `非白名单模型 names[${key}] 不得退化为原始 ID`);
+    }
     const cap = catalog.capacities[key];
     const ceiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 200_000;
     assert.ok(Number.isSafeInteger(cap) && cap >= 4_096 && cap <= ceiling, `capacities[${key}]=${cap} 超出宿主基准`);
@@ -614,6 +638,14 @@ test('IT-11: assets/model-catalog.json 元数据完整（0 原始 ID 名称、0 
       prices: { 'gemini-test': { model: 'gemini-test', input: 1, output: 2, cached: 0.1 } },
     }),
     /退化为原始 ID/
+  );
+  assert.throws(
+    () => validateCatalogMetadata({
+      names: { 'gemini-3.8-flash-n': 'Gemini 3.8 Flash' },
+      capacities: { 'gemini-3.8-flash-n': 200_000 },
+      prices: { 'gemini-3.8-flash-n': { model: 'gemini-3.8-flash-n', input: 1, output: 2, cached: 0.1 } },
+    }),
+    /白名单 raw response_model 变体不得折叠为基座名/
   );
   assert.throws(
     () => validateCatalogMetadata({
