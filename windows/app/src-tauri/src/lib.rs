@@ -11,8 +11,8 @@ use config::load_config;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
 use tray::{
-    hide_tray_window, is_tray_autohide_suppressed, is_within_tray_show_grace, mark_tray_hidden_now,
-    setup_tray, show_main_window_and_focus, show_tray_popover,
+    hide_tray_window, is_tray_autohide_suppressed, is_within_tray_show_grace, setup_tray,
+    show_main_window_and_focus, show_tray_popover,
 };
 
 #[cfg(windows)]
@@ -140,7 +140,6 @@ pub fn run() {
                         WindowEvent::Focused(false) => {
                             if !is_within_tray_show_grace() && !is_tray_autohide_suppressed() {
                                 hide_tray_window(&handle);
-                                mark_tray_hidden_now();
                             }
                         }
                         _ => {}

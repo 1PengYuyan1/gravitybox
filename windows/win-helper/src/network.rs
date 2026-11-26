@@ -19,6 +19,7 @@ use crate::process::{
 };
 use crate::util::{
     TokenUserBuffer, exe_matches_filter, path_file_name_lower, process_has_same_user_sid,
+    query_process_creation_time,
 };
 
 #[derive(Serialize, Debug)]
@@ -135,6 +136,14 @@ fn query_extended_tcp_table_raw(af: u32) -> Result<(Vec<u32>, usize), HelperErro
     ))
 }
 
+fn is_ipv4_loopback(addr: Ipv4Addr) -> bool {
+    addr.is_loopback()
+}
+
+fn is_ipv6_loopback(addr: Ipv6Addr) -> bool {
+    addr.is_loopback() || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+}
+
 fn query_ipv4_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
     let (buf, raw_byte_len) = query_extended_tcp_table_raw(AF_INET as u32)?;
     let byte_len = raw_byte_len.min(buf.len() * 4);
@@ -166,7 +175,7 @@ fn query_ipv4_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
         rows.push(TcpListenRow {
             pid: row.dwOwningPid,
             local_address: addr.to_string(),
-            is_loopback: addr == Ipv4Addr::LOCALHOST,
+            is_loopback: is_ipv4_loopback(addr),
             port,
         });
     }
@@ -204,7 +213,7 @@ fn query_ipv6_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
         rows.push(TcpListenRow {
             pid: row.dwOwningPid,
             local_address: addr.to_string(),
-            is_loopback: addr == Ipv6Addr::LOCALHOST,
+            is_loopback: is_ipv6_loopback(addr),
             port,
         });
     }
@@ -273,7 +282,14 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
             (String::new(), None)
         };
         if csrf_token.is_none() {
-            csrf_token = resolve_descendant_csrf_token(pid, &ports, &entries);
+            let ls_creation_time = query_process_creation_time(handle.as_raw());
+            csrf_token = resolve_descendant_csrf_token(
+                pid,
+                &ports,
+                &entries,
+                self_sid,
+                ls_creation_time,
+            );
         }
 
         processes.push(LanguageServerProcess {
@@ -352,6 +368,20 @@ mod tests {
     fn tcp_table_num_entries_is_at_offset_zero() {
         assert_eq!(offset_of!(MIB_TCPTABLE_OWNER_PID, dwNumEntries), 0);
         assert_eq!(offset_of!(MIB_TCP6TABLE_OWNER_PID, dwNumEntries), 0);
+    }
+
+    #[test]
+    fn loopback_detection_covers_127_slash_8_and_ipv4_mapped_ipv6() {
+        assert!(is_ipv4_loopback(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_ipv4_loopback(Ipv4Addr::new(127, 1, 2, 3)));
+        assert!(!is_ipv4_loopback(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!is_ipv4_loopback(Ipv4Addr::new(192, 168, 1, 10)));
+
+        assert!(is_ipv6_loopback(Ipv6Addr::LOCALHOST));
+        assert!(is_ipv6_loopback(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped()));
+        assert!(is_ipv6_loopback(Ipv4Addr::new(127, 2, 3, 4).to_ipv6_mapped()));
+        assert!(!is_ipv6_loopback(Ipv6Addr::UNSPECIFIED));
+        assert!(!is_ipv6_loopback(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()));
     }
 
     #[test]

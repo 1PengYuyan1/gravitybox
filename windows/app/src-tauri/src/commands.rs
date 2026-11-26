@@ -4,7 +4,7 @@ use crate::antigravity::{
 };
 use crate::autostart;
 use crate::backend::BackendManager;
-use crate::config::{atomic_replace_file, load_config, save_config, UiConfig};
+use crate::config::{atomic_replace_file, load_config, save_config_patch, UiConfig};
 use crate::ipc_pipe::{normalize_windows_path, strip_verbatim_prefix};
 use crate::tray::{
     hide_tray_window, set_tray_autohide_suppressed as set_tray_autohide_flag,
@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,15 +27,86 @@ pub struct AppInfo {
     pub antigravity: AntigravityInfo,
 }
 
+fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
+    let cmd = payload.get("command").and_then(|v| v.as_str())?.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    if cmd == "auto_switch_best" {
+        return if payload.get("execute").and_then(|v| v.as_bool()) == Some(true) {
+            Some(cmd)
+        } else {
+            None
+        };
+    }
+    let is_mutating = matches!(
+        cmd,
+        "account_save_current"
+            | "account_import_json"
+            | "account_upsert"
+            | "account_rename"
+            | "account_delete"
+            | "account_reorder"
+            | "account_switch"
+            | "account_switch_rollback"
+            | "account_recovery_clear"
+            | "account_add_token_start"
+            | "proxy_set"
+            | "auto_switch_set"
+            | "auto_switch_execute"
+            | "quota_refresh"
+            | "quota_refresh_all"
+            | "quota_refresh_start"
+            | "remote_quota_refresh"
+            | "maintenance_clean"
+            | "maintenance_clear"
+            | "maintenance_smart_clear"
+            | "maintenance_restore"
+            | "language_set"
+            | "hud_set"
+            | "set_application_channel"
+            | "pause"
+            | "restore"
+            | "resume"
+            | "reapply"
+            | "toggle"
+            | "reload"
+            | "shortcut_set"
+            | "pricing_sync_set"
+            | "pricing_sync_check"
+            | "api_pricing_revalue"
+            | "api_pricing_revalue_rollback"
+            | "usage_revalue"
+            | "usage_revalue_rollback"
+    ) || cmd.starts_with("config_")
+        || cmd.starts_with("language_")
+        || cmd.starts_with("hud_")
+        || (cmd.starts_with("pricing_sync_") && cmd != "pricing_sync_status")
+        || (cmd.starts_with("usage_revalue") && !cmd.ends_with("_preview"));
+
+    if is_mutating { Some(cmd) } else { None }
+}
+
 #[tauri::command]
 pub async fn backend_request(
+    app: AppHandle,
     backend: State<'_, Arc<BackendManager>>,
     payload: Value,
 ) -> Result<Value, String> {
+    let mutating_cmd = is_backend_mutating_command(&payload).map(str::to_string);
     let mgr = Arc::clone(backend.inner());
-    tokio::task::spawn_blocking(move || mgr.request(payload))
+    let res = tokio::task::spawn_blocking(move || mgr.request(payload))
         .await
-        .map_err(|e| format!("后台任务调度失败: {}", e))?
+        .map_err(|e| format!("后台任务调度失败: {}", e))??;
+    if let Some(cmd) = mutating_cmd {
+        if res.get("ok").and_then(|v| v.as_bool()) != Some(false) {
+            let _ = app.emit(
+                "backend-data-changed",
+                serde_json::json!({ "command": cmd }),
+            );
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -153,9 +224,8 @@ fn validate_external_url(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-#[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    let validated = validate_external_url(&url)?;
+fn open_external_url_sync(url: &str) -> Result<(), String> {
+    let validated = validate_external_url(url)?;
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -186,6 +256,13 @@ pub fn open_external_url(url: String) -> Result<(), String> {
         let _ = validated;
         Err("Unsupported platform".to_string())
     }
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || open_external_url_sync(&url))
+        .await
+        .map_err(|e| format!("打开外部链接任务失败: {}", e))?
 }
 
 fn resolve_explorer_exe() -> PathBuf {
@@ -319,9 +396,8 @@ fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, Strin
     Ok(p)
 }
 
-#[tauri::command]
-pub fn open_folder(path: String) -> Result<(), String> {
-    let p = validate_dir_path(&path)?;
+fn open_folder_sync(path: &str) -> Result<(), String> {
+    let p = validate_dir_path(path)?;
     #[cfg(windows)]
     {
         Command::new(resolve_explorer_exe())
@@ -337,13 +413,12 @@ pub fn open_folder(path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let p = is_safe_local_windows_path(&path).ok_or_else(|| "无效的文件或目录路径".to_string())?;
+fn reveal_in_explorer_sync(path: &str) -> Result<(), String> {
+    let p = is_safe_local_windows_path(path).ok_or_else(|| "无效的文件或目录路径".to_string())?;
     if !p.exists() {
         if let Some(parent) = p.parent() {
             if parent.is_dir() {
-                return open_folder(parent.to_string_lossy().to_string());
+                return open_folder_sync(&parent.to_string_lossy());
             }
         }
         return Err(format!("路径不存在: {}", p.display()));
@@ -374,8 +449,7 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn open_recycle_bin() -> Result<(), String> {
+fn open_recycle_bin_sync() -> Result<(), String> {
     #[cfg(windows)]
     {
         Command::new(resolve_explorer_exe())
@@ -388,6 +462,27 @@ pub fn open_recycle_bin() -> Result<(), String> {
     {
         Err("Unsupported platform".to_string())
     }
+}
+
+#[tauri::command]
+pub async fn open_folder(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || open_folder_sync(&path))
+        .await
+        .map_err(|e| format!("打开目录任务失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || reveal_in_explorer_sync(&path))
+        .await
+        .map_err(|e| format!("定位文件任务失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn open_recycle_bin() -> Result<(), String> {
+    tokio::task::spawn_blocking(open_recycle_bin_sync)
+        .await
+        .map_err(|e| format!("打开回收站任务失败: {}", e))?
 }
 
 #[tauri::command]
@@ -411,14 +506,17 @@ pub fn load_ui_config(backend: State<'_, Arc<BackendManager>>) -> UiConfig {
 }
 
 #[tauri::command]
-pub fn save_ui_config(
+pub async fn save_ui_config(
     app: AppHandle,
     backend: State<'_, Arc<BackendManager>>,
-    config: UiConfig,
-) -> Result<(), String> {
-    save_config(&backend.state_dir, &config)?;
-    let _ = app.emit("ui-config-changed", &config);
-    Ok(())
+    config: Value,
+) -> Result<UiConfig, String> {
+    let state_dir = backend.state_dir.clone();
+    let merged = tokio::task::spawn_blocking(move || save_config_patch(&state_dir, config))
+        .await
+        .map_err(|e| format!("保存配置任务失败: {}", e))??;
+    let _ = app.emit("ui-config-changed", &merged);
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -438,30 +536,26 @@ pub fn sync_tray_language(app: AppHandle, is_english: bool) {
 }
 
 #[tauri::command]
-pub fn set_window_dark_mode(app: AppHandle, is_dark: bool) {
+pub fn set_window_dark_mode(window: WebviewWindow, is_dark: bool) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         let value: i32 = if is_dark { 1 } else { 0 };
-        for label in ["main", "tray"] {
-            if let Some(win) = app.get_webview_window(label) {
-                if let Ok(hwnd) = win.hwnd() {
-                    unsafe {
-                        DwmSetWindowAttribute(
-                            hwnd.0 as _,
-                            DWMWA_USE_IMMERSIVE_DARK_MODE,
-                            &value as *const i32 as *const _,
-                            std::mem::size_of::<i32>() as u32,
-                        );
-                    }
-                }
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd.0 as _,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &value as *const i32 as *const _,
+                    std::mem::size_of::<i32>() as u32,
+                );
             }
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, is_dark);
+        let _ = (window, is_dark);
     }
 }
 
@@ -510,12 +604,15 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
 }
 
 #[tauri::command]
-pub fn save_json_file(
+pub async fn save_json_file(
     backend: State<'_, Arc<BackendManager>>,
     path: String,
     content: Value,
 ) -> Result<(), String> {
-    save_json_file_checked(&path, content, &backend.state_dir)
+    let state_dir = backend.state_dir.clone();
+    tokio::task::spawn_blocking(move || save_json_file_checked(&path, content, &state_dir))
+        .await
+        .map_err(|e| format!("保存 JSON 文件任务失败: {}", e))?
 }
 
 #[tauri::command]
@@ -639,5 +736,70 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_dir_all(&root_tmp);
+    }
+
+    #[test]
+    fn backend_mutating_command_classification_excludes_reads_and_includes_writes() {
+        for read_cmd in [
+            "ping",
+            "status",
+            "task_list",
+            "dashboard_summary",
+            "account_list",
+            "account_get",
+            "account_switch_preflight",
+            "account_recovery_info",
+            "account_export_backup",
+            "proxy_get",
+            "auto_switch_get",
+            "maintenance_scan",
+            "maintenance_history",
+            "usage_summary",
+            "usage_events",
+            "weekly_quota_usage",
+            "pricing_sync_status",
+            "api_pricing_revalue_preview",
+            "release_update_check",
+        ] {
+            assert_eq!(
+                is_backend_mutating_command(&serde_json::json!({ "command": read_cmd })),
+                None,
+                "read command must not emit backend-data-changed: {read_cmd}"
+            );
+        }
+        assert_eq!(
+            is_backend_mutating_command(&serde_json::json!({ "command": "auto_switch_best", "execute": false })),
+            None
+        );
+        assert_eq!(
+            is_backend_mutating_command(&serde_json::json!({ "command": "auto_switch_best", "execute": true })),
+            Some("auto_switch_best")
+        );
+
+        for write_cmd in [
+            "account_switch",
+            "account_delete",
+            "account_rename",
+            "account_import_json",
+            "proxy_set",
+            "auto_switch_set",
+            "auto_switch_execute",
+            "maintenance_clean",
+            "maintenance_clear",
+            "maintenance_restore",
+            "config_set",
+            "language_set",
+            "hud_set",
+            "pricing_sync_check",
+            "pricing_sync_set",
+            "api_pricing_revalue",
+            "usage_revalue",
+        ] {
+            assert_eq!(
+                is_backend_mutating_command(&serde_json::json!({ "command": write_cmd })),
+                Some(write_cmd),
+                "write command must emit backend-data-changed: {write_cmd}"
+            );
+        }
     }
 }

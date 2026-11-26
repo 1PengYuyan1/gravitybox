@@ -231,10 +231,16 @@ fn run_win_helper_with_timeout(
     let val: Value = serde_json::from_str(first_line)
         .map_err(|e| format!("win-helper JSON 解析失败: {}", e))?;
     if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let code = val.get("code").and_then(|v| v.as_str()).unwrap_or("");
         let err = val
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or("win-helper 执行失败");
+        if code.eq_ignore_ascii_case("ACCESS_DENIED")
+            && !err.to_ascii_lowercase().contains("access denied")
+        {
+            return Err(format!("ACCESS_DENIED: {}", err));
+        }
         return Err(err.to_string());
     }
     Ok(val)
@@ -295,26 +301,65 @@ fn is_crashpad_entry(item: &Value) -> bool {
     exe.ends_with("chrome_crashpad_handler.exe") || cmd.contains("chrome_crashpad_handler")
 }
 
-pub fn is_antigravity_running(resource_dir: Option<&Path>) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AntigravityProbeState {
+    Running,
+    Stopped,
+    AccessDenied,
+    Unknown,
+}
+
+fn classify_probe_helper_error(err: &str) -> AntigravityProbeState {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("access denied") || lower.contains("access_denied") {
+        AntigravityProbeState::AccessDenied
+    } else {
+        AntigravityProbeState::Unknown
+    }
+}
+
+pub fn probe_antigravity_running(resource_dir: Option<&Path>) -> AntigravityProbeState {
     let install_dir = resolve_antigravity_dir();
     let prefix = install_dir.to_string_lossy().to_string();
-    if let Some(helper) = resolve_win_helper_exe(resource_dir) {
-        if let Ok(val) = run_win_helper(&helper, &["app-processes", "--prefix", &prefix]) {
-            if let Some(arr) = val.get("processes").and_then(|v| v.as_array()) {
-                return arr.iter().any(|item| !is_crashpad_entry(item));
+    let Some(helper) = resolve_win_helper_exe(resource_dir) else {
+        return AntigravityProbeState::Unknown;
+    };
+    match run_win_helper(&helper, &["app-processes", "--prefix", &prefix]) {
+        Ok(val) => {
+            let running = val
+                .get("processes")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|item| !is_crashpad_entry(item)))
+                .unwrap_or(false);
+            if running {
+                AntigravityProbeState::Running
+            } else {
+                AntigravityProbeState::Stopped
             }
         }
+        Err(err) => classify_probe_helper_error(&err),
     }
-    false
+}
+
+pub fn is_antigravity_running(resource_dir: Option<&Path>) -> bool {
+    matches!(
+        probe_antigravity_running(resource_dir),
+        AntigravityProbeState::Running | AntigravityProbeState::AccessDenied
+    )
 }
 
 fn has_ui_antigravity_running(resource_dir: Option<&Path>) -> bool {
     let install_dir = resolve_antigravity_dir();
     let prefix = install_dir.to_string_lossy().to_string();
-    if let Some(helper) = resolve_win_helper_exe(resource_dir) {
-        if let Ok(val) = run_win_helper(&helper, &["app-processes", "--prefix", &prefix]) {
-            if let Some(arr) = val.get("processes").and_then(|v| v.as_array()) {
-                return arr.iter().any(|item| {
+    let Some(helper) = resolve_win_helper_exe(resource_dir) else {
+        return false;
+    };
+    match run_win_helper(&helper, &["app-processes", "--prefix", &prefix]) {
+        Ok(val) => val
+            .get("processes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter().any(|item| {
                     if is_crashpad_entry(item) {
                         return false;
                     }
@@ -326,11 +371,11 @@ fn has_ui_antigravity_running(resource_dir: Option<&Path>) -> bool {
                         .unwrap_or("")
                         .to_ascii_lowercase()
                         .ends_with("antigravity.exe")
-                });
-            }
-        }
+                })
+            })
+            .unwrap_or(false),
+        Err(err) => classify_probe_helper_error(&err) == AntigravityProbeState::AccessDenied,
     }
-    false
 }
 
 pub fn read_antigravity_version(resource_dir: Option<&Path>) -> String {
@@ -375,6 +420,10 @@ pub fn get_antigravity_info(resource_dir: Option<&Path>) -> AntigravityInfo {
         running,
         debug_port_ready,
     }
+}
+
+fn has_control_char(s: &str) -> bool {
+    s.chars().any(|c| (c as u32) < 0x20 || (c as u32) == 0x7f)
 }
 
 fn has_control_or_whitespace(s: &str) -> bool {
@@ -519,7 +568,7 @@ pub(crate) fn parse_windows_proxy_server_value(
     raw_override: &str,
 ) -> Option<(String, String, String)> {
     let trimmed = raw_server.trim();
-    if trimmed.is_empty() || has_control_or_whitespace(trimmed) {
+    if trimmed.is_empty() || has_control_char(trimmed) {
         return None;
     }
     let mut http_url: Option<String> = None;
@@ -553,7 +602,7 @@ fn read_windows_system_proxy_env() -> Option<(String, String, String)> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-        REG_DWORD, REG_SZ,
+        REG_DWORD, REG_EXPAND_SZ, REG_SZ,
     };
 
     struct RegGuard(HKEY);
@@ -622,7 +671,11 @@ fn read_windows_system_proxy_env() -> Option<(String, String, String)> {
                 &mut len,
             )
         };
-        if probe != ERROR_SUCCESS || reg_type != REG_SZ || len < 2 || len > 32_768 {
+        if probe != ERROR_SUCCESS
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+            || len < 2
+            || len > 32_768
+        {
             return None;
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2)];
@@ -637,7 +690,7 @@ fn read_windows_system_proxy_env() -> Option<(String, String, String)> {
                 &mut actual_len,
             )
         };
-        if res != ERROR_SUCCESS || reg_type != REG_SZ {
+        if res != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
             return None;
         }
         let valid_u16s = ((actual_len as usize) / 2).min(buf.len());
@@ -824,6 +877,20 @@ pub fn quit_antigravity_detailed(
 /// 3. Once all processes exit, waits 400ms, removes stale regular-file `DevToolsActivePort`,
 ///    relaunches `Antigravity.exe --remote-debugging-port=0` (injecting configured proxy env if enabled),
 ///    and polls for up to 15s until the debugging port is ready.
+fn check_probe_state_before_relaunch(state: AntigravityProbeState) -> Result<bool, String> {
+    match state {
+        AntigravityProbeState::AccessDenied => Err(format_close_failure_message(
+            "uipi_access_denied",
+            SAFE_CLOSE_TIMEOUT_MS,
+        )),
+        AntigravityProbeState::Running => Ok(true),
+        AntigravityProbeState::Stopped => Ok(false),
+        AntigravityProbeState::Unknown => {
+            Err("无法确认 Antigravity 运行状态，已中止安全重启以避免冲突".to_string())
+        }
+    }
+}
+
 pub fn safe_relaunch_antigravity(
     resource_dir: Option<&Path>,
     state_dir: Option<&Path>,
@@ -837,7 +904,8 @@ pub fn safe_relaunch_antigravity(
     }
     let _flight_guard = RelaunchFlightGuard;
 
-    if is_antigravity_running(resource_dir) {
+    let needs_close = check_probe_state_before_relaunch(probe_antigravity_running(resource_dir))?;
+    if needs_close {
         let outcome =
             quit_antigravity_detailed(resource_dir, SAFE_CLOSE_TIMEOUT_MS, confirm_background_exit)?;
         if !outcome.closed {
@@ -997,7 +1065,45 @@ mod tests {
         assert_eq!(hs, "http://127.0.0.1:7891");
         assert_eq!(np, "127.0.0.1,localhost,::1,*.corp.local,10.*");
 
+        // VC-P2-31: Semicolon-delimited ProxyServer strings with surrounding spaces must parse
+        let (h2, hs2, _) = parse_windows_proxy_server_value(
+            "http=127.0.0.1:7890; https=127.0.0.1:7891",
+            "",
+        )
+        .expect("proxy server with spaces after semicolon must parse");
+        assert_eq!(h2, "http://127.0.0.1:7890");
+        assert_eq!(hs2, "http://127.0.0.1:7891");
+
+        // Intra-value spaces and control characters must still be rejected
+        assert!(parse_windows_proxy_server_value("http=127.0.0.1:7890 extra", "").is_none());
         assert!(parse_windows_proxy_server_value("socks=127.0.0.1:7892", "").is_none());
         assert!(parse_windows_proxy_server_value("127.0.0.1:7890\nINJECT=1", "").is_none());
+    }
+
+    #[test]
+    fn probe_state_fails_closed_on_access_denied_and_unknown() {
+        assert_eq!(
+            classify_probe_helper_error("access denied opening matching process pid 123 (Antigravity.exe)"),
+            AntigravityProbeState::AccessDenied
+        );
+        assert_eq!(
+            classify_probe_helper_error("ACCESS_DENIED: elevated process"),
+            AntigravityProbeState::AccessDenied
+        );
+        assert_eq!(
+            classify_probe_helper_error("win-helper 执行超时"),
+            AntigravityProbeState::Unknown
+        );
+
+        let uipi_err = check_probe_state_before_relaunch(AntigravityProbeState::AccessDenied)
+            .expect_err("AccessDenied must abort before deleting DevToolsActivePort");
+        assert!(uipi_err.contains("管理员"));
+
+        let unk_err = check_probe_state_before_relaunch(AntigravityProbeState::Unknown)
+            .expect_err("Unknown must abort before deleting DevToolsActivePort");
+        assert!(unk_err.contains("中止安全重启"));
+
+        assert!(check_probe_state_before_relaunch(AntigravityProbeState::Running).unwrap());
+        assert!(!check_probe_state_before_relaunch(AntigravityProbeState::Stopped).unwrap());
     }
 }

@@ -581,6 +581,8 @@ pub fn resolve_descendant_csrf_token(
     ls_pid: u32,
     ls_ports: &[u16],
     snapshot: &[ProcessSnapshotEntry],
+    self_sid: *mut c_void,
+    ls_creation_time: Option<u64>,
 ) -> Option<String> {
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     for entry in snapshot {
@@ -610,7 +612,19 @@ pub fn resolve_descendant_csrf_token(
         }
         inspected += 1;
 
-        if let Some((handle, true)) = open_process_for_inspect(pid) {
+        let Some((handle, has_vm_read)) = open_process_for_inspect(pid) else {
+            continue;
+        };
+        if !process_has_same_user_sid(handle.as_raw(), self_sid) {
+            continue;
+        }
+        if let Some(ls_ct) = ls_creation_time {
+            let child_ct = query_process_creation_time(handle.as_raw());
+            if !child_ct.is_some_and(|ct| ct >= ls_ct) {
+                continue;
+            }
+        }
+        if has_vm_read {
             if let Some((params_addr, head)) = read_peb_process_params(handle.as_raw()) {
                 if head.environment != 0 {
                     let hint = read_hint_env_size(handle.as_raw(), params_addr, &head);
@@ -642,12 +656,25 @@ pub fn resolve_descendant_csrf_token(
     None
 }
 
+fn is_antigravity_core_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    lower == "antigravity.exe" || lower.starts_with("language_server")
+}
+
 fn is_antigravity_related_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.trim().to_ascii_lowercase();
-    lower == "antigravity.exe"
-        || lower.starts_with("language_server")
+    is_antigravity_core_exe_name(&lower)
         || lower == "agy.exe"
         || lower == "agy-tunnel.exe"
+}
+
+fn should_fail_on_access_denied(prefixes: &[String], err: u32, exe_name: &str) -> bool {
+    if err != ERROR_ACCESS_DENIED {
+        return false;
+    }
+    let blocked_core = is_antigravity_core_exe_name(exe_name);
+    let blocked_scoped = !prefixes.is_empty() && is_antigravity_related_exe_name(exe_name);
+    blocked_core || blocked_scoped
 }
 
 fn classify_app_process_role(
@@ -719,10 +746,7 @@ pub fn app_processes(prefixes: &[String]) -> Result<AppProcessesResponse, Helper
         let (handle, has_vm_read) = match open_process_for_inspect_checked(pid) {
             Ok(pair) => pair,
             Err(err) => {
-                if !prefixes.is_empty()
-                    && err == ERROR_ACCESS_DENIED
-                    && is_antigravity_related_exe_name(&entry.exe_name)
-                {
+                if should_fail_on_access_denied(prefixes, err, &entry.exe_name) {
                     return Err(HelperError::new(
                         "ACCESS_DENIED",
                         format!("access denied opening matching process pid {pid} ({})", entry.exe_name),
@@ -809,6 +833,18 @@ const VISIBLE_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
 const ZERO_VISIBLE_STABLE_DURATION: Duration = Duration::from_millis(1200);
 const STAGE3_ROOT_WAIT_DURATION: Duration = Duration::from_millis(2000);
 const STAGE3_REMAINING_WAIT_DURATION: Duration = Duration::from_millis(3000);
+const MAX_CLOSE_TIMEOUT_MS: u64 = 600_000;
+const MAX_CLOSE_GRACE_MS: u64 = 120_000;
+
+fn compute_close_timing(opts: GracefulCloseOptions) -> (Duration, Duration, Duration) {
+    let clamped_timeout_ms = opts.timeout_ms.min(MAX_CLOSE_TIMEOUT_MS);
+    let clamped_grace_ms = opts.grace_ms.min(MAX_CLOSE_GRACE_MS);
+    let stage1_timeout = Duration::from_millis(clamped_timeout_ms);
+    let stage2_grace = Duration::from_millis(clamped_grace_ms);
+    let stable_duration =
+        ZERO_VISIBLE_STABLE_DURATION.min(Duration::from_millis(clamped_timeout_ms / 2));
+    (stage1_timeout, stage2_grace, stable_duration)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MatchedProcess {
@@ -1176,7 +1212,8 @@ pub fn app_graceful_close(
         });
     }
 
-    let stage1_deadline = Instant::now() + Duration::from_millis(opts.timeout_ms);
+    let (stage1_timeout, stage2_grace, stable_duration) = compute_close_timing(opts);
+    let stage1_deadline = Instant::now() + stage1_timeout;
 
     // Stage 1: Gracefully close visible top-level windows and wait for 1200ms continuous 0-visible state.
     let initial_windows = collect_windows_for_pids(&pid_set(&initial))?;
@@ -1255,7 +1292,7 @@ pub fn app_graceful_close(
         } else {
             let since = *zero_visible_since.get_or_insert(now);
             let stable_elapsed = now.duration_since(since);
-            if stable_elapsed >= ZERO_VISIBLE_STABLE_DURATION {
+            if stable_elapsed >= stable_duration {
                 break;
             }
             if now >= stage1_deadline {
@@ -1272,7 +1309,7 @@ pub fn app_graceful_close(
                     reason: Some(reason.to_string()),
                 });
             }
-            let until_stable = ZERO_VISIBLE_STABLE_DURATION.saturating_sub(stable_elapsed);
+            let until_stable = stable_duration.saturating_sub(stable_elapsed);
             let sleep_for = CLOSE_POLL_INTERVAL
                 .min(until_stable)
                 .min(stage1_deadline.saturating_duration_since(now));
@@ -1303,7 +1340,7 @@ pub fn app_graceful_close(
     }
     let _ = post_wm_close_all(stage2_windows.hidden_close_targets());
 
-    let raw_stage2_deadline = Instant::now() + Duration::from_millis(opts.grace_ms);
+    let raw_stage2_deadline = Instant::now() + stage2_grace;
     let stage2_deadline = if opts.confirm_background_exit {
         raw_stage2_deadline
     } else {
@@ -1830,5 +1867,82 @@ mod tests {
         assert!(res.closed);
         assert!(res.remaining_pids.is_empty());
         assert_eq!(res.reason.as_deref(), Some("clean_exit"));
+    }
+
+    #[test]
+    fn app_processes_access_denied_policy_enforces_core_exes_even_without_prefixes() {
+        let empty: Vec<String> = Vec::new();
+        let scoped = vec![r"C:\Program Files\Antigravity".to_string()];
+
+        assert!(should_fail_on_access_denied(&empty, ERROR_ACCESS_DENIED, "Antigravity.exe"));
+        assert!(should_fail_on_access_denied(&empty, ERROR_ACCESS_DENIED, "antigravity.exe"));
+        assert!(should_fail_on_access_denied(
+            &empty,
+            ERROR_ACCESS_DENIED,
+            "language_server_windows_x64.exe"
+        ));
+        assert!(!should_fail_on_access_denied(&empty, ERROR_ACCESS_DENIED, "agy.exe"));
+        assert!(should_fail_on_access_denied(&scoped, ERROR_ACCESS_DENIED, "agy.exe"));
+        assert!(!should_fail_on_access_denied(&scoped, ERROR_ACCESS_DENIED, "svchost.exe"));
+        assert!(!should_fail_on_access_denied(&empty, 0, "Antigravity.exe"));
+    }
+
+    #[test]
+    fn close_timing_clamps_extreme_timeouts_and_adapts_short_stable_duration() {
+        let (t_max, g_max, s_max) = compute_close_timing(GracefulCloseOptions {
+            timeout_ms: u64::MAX,
+            confirm_background_exit: false,
+            grace_ms: u64::MAX,
+        });
+        assert_eq!(t_max, Duration::from_millis(MAX_CLOSE_TIMEOUT_MS));
+        assert_eq!(g_max, Duration::from_millis(MAX_CLOSE_GRACE_MS));
+        assert_eq!(s_max, ZERO_VISIBLE_STABLE_DURATION);
+        let _ = Instant::now() + t_max;
+        let _ = Instant::now() + g_max;
+
+        let (t_short, g_short, s_short) = compute_close_timing(GracefulCloseOptions {
+            timeout_ms: 1000,
+            confirm_background_exit: true,
+            grace_ms: 250,
+        });
+        assert_eq!(t_short, Duration::from_millis(1000));
+        assert_eq!(g_short, Duration::from_millis(250));
+        assert_eq!(s_short, Duration::from_millis(500));
+
+        let (t_normal, _, s_normal) = compute_close_timing(GracefulCloseOptions {
+            timeout_ms: 18_000,
+            confirm_background_exit: false,
+            grace_ms: 2500,
+        });
+        assert_eq!(t_normal, Duration::from_millis(18_000));
+        assert_eq!(s_normal, ZERO_VISIBLE_STABLE_DURATION);
+    }
+
+    #[test]
+    fn app_graceful_close_handles_extreme_timeout_and_short_timeout_bounds() {
+        let res_max = app_graceful_close(
+            &[r"C:\__gravitybox_nonexistent_app_dir__".to_string()],
+            GracefulCloseOptions {
+                timeout_ms: u64::MAX,
+                confirm_background_exit: false,
+                grace_ms: u64::MAX,
+            },
+        )
+        .expect("u64::MAX timeout must not panic");
+        assert!(res_max.ok && res_max.closed);
+
+        let mut harness = TempDummyHarness::new("short-timeout");
+        let _pid = harness.spawn_dummy("dummy_short_bound.exe", "30");
+        let res_short = app_graceful_close(
+            &[harness.dir_str()],
+            GracefulCloseOptions {
+                timeout_ms: 1000,
+                confirm_background_exit: true,
+                grace_ms: 150,
+            },
+        )
+        .expect("1000ms timeout must reach stage 2/3");
+        assert!(res_short.ok && res_short.closed);
+        assert_eq!(res_short.reason.as_deref(), Some("background_terminated"));
     }
 }

@@ -14,7 +14,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetVolumePathNameW, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 use windows_sys::Win32::UI::Shell::{
@@ -226,7 +227,7 @@ fn verify_recycle_bin_available(drive_root: &str) -> Result<(), HelperError> {
 /// - Rejects empty/whitespace, NUL, case-insensitive `\\?\UNC\`, UNC/device paths, wildcards (`*`/`?`),
 ///   relative paths, any `..` traversal segment, drive roots, and non-`DRIVE_FIXED` volumes.
 /// - Resolves via `GetFullPathNameW` without following leaf symlinks.
-fn resolve_full_path_for_shell(raw: &str) -> Result<String, HelperError> {
+fn resolve_full_path_for_shell(raw: &str) -> Result<(String, String), HelperError> {
     if raw.trim().is_empty() {
         return Err(HelperError::invalid_input("empty path in trash-move"));
     }
@@ -316,14 +317,11 @@ fn resolve_full_path_for_shell(raw: &str) -> Result<String, HelperError> {
         }
     };
 
-    if !raw.starts_with(r"\\?\") && normalized.encode_utf16().count() > 248 {
+    if normalized.encode_utf16().count() > 248 {
         return Err(HelperError::invalid_input(
             "path exceeds legacy Shell path limit (248 UTF-16 code units)",
         ));
     }
-
-    let drive_root = format!(r"{}:\", normalized.as_bytes()[0].to_ascii_uppercase() as char);
-    verify_drive_is_fixed(&drive_root)?;
 
     let norm_w = to_wide_null(&normalized);
     let attrs = unsafe { GetFileAttributesW(norm_w.as_ptr()) };
@@ -348,14 +346,20 @@ fn resolve_full_path_for_shell(raw: &str) -> Result<String, HelperError> {
         let err = unsafe { GetLastError() };
         return Err(HelperError::win32("GetVolumePathNameW", err));
     }
-    let vol_root = from_wide_null(&vol_buf);
+    let raw_vol_root = from_wide_null(&vol_buf);
+    let vol_root = if raw_vol_root.ends_with('\\') {
+        raw_vol_root
+    } else {
+        format!(r"{raw_vol_root}\")
+    };
     if normalize_win_path(&vol_root) == normalize_win_path(&normalized) {
         return Err(HelperError::invalid_input(
             "refusing to move volume mount point root to Recycle Bin",
         ));
     }
+    verify_drive_is_fixed(&vol_root)?;
 
-    Ok(normalized)
+    Ok((normalized, vol_root))
 }
 
 fn move_paths_via_ifile_operation(resolved: &[(String, String)]) -> Result<Vec<String>, HelperError> {
@@ -366,7 +370,7 @@ fn move_paths_via_ifile_operation(resolved: &[(String, String)]) -> Result<Vec<S
         CoCreateInstance(
             &FileOperation,
             ptr::null_mut(),
-            CLSCTX_ALL,
+            CLSCTX_INPROC_SERVER,
             &IID_IFILE_OPERATION,
             &mut op_raw,
         )
@@ -476,18 +480,17 @@ pub fn trash_move_paths(paths: &[String]) -> Result<TrashMoveResponse, HelperErr
         });
     }
 
-    // Validate all paths, fixed-drive status, existence, and Recycle Bin availability up front.
+    // Validate all paths, fixed-drive status (on real volume root), existence, and Recycle Bin availability up front.
     let mut resolved = Vec::with_capacity(paths.len());
-    let mut checked_drives: HashSet<char> = HashSet::new();
+    let mut checked_volumes: HashSet<String> = HashSet::new();
     for raw in paths {
-        let full = resolve_full_path_for_shell(raw)?;
+        let (full, vol_root) = resolve_full_path_for_shell(raw)?;
         if fs::symlink_metadata(&full).is_err() {
             return Err(HelperError::not_found(format!("path does not exist: {raw}")));
         }
-        let drive_letter = full.as_bytes()[0].to_ascii_uppercase() as char;
-        if checked_drives.insert(drive_letter) {
-            let drive_root = format!(r"{drive_letter}:\");
-            verify_recycle_bin_available(&drive_root)?;
+        let vol_key = normalize_win_path(&vol_root);
+        if checked_volumes.insert(vol_key) {
+            verify_recycle_bin_available(&vol_root)?;
         }
         resolved.push((raw.clone(), full));
     }
@@ -560,6 +563,11 @@ mod tests {
             let err = trash_move_paths(&[bad.to_string()]).unwrap_err();
             assert_eq!(err.code, "INVALID_INPUT", "expected INVALID_INPUT for {bad}");
         }
+
+        // Overlong verbatim `\\?\C:\...` path (>248 UTF-16 code units) must fail upfront with INVALID_INPUT
+        let long_verbatim = format!(r"\\?\C:\temp\{}\file.txt", "a".repeat(250));
+        let long_err = trash_move_paths(&[long_verbatim]).unwrap_err();
+        assert_eq!(long_err.code, "INVALID_INPUT");
     }
 
     #[test]
