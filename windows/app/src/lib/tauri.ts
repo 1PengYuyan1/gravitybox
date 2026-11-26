@@ -24,7 +24,7 @@ export async function restartBackend(): Promise<void> {
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
-      version: '1.2.1',
+      version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.0',
       stateDir: 'C:\\Users\\demo\\AppData\\Roaming\\GravityBox',
       pipeName: '\\\\.\\pipe\\gravitybox-dev',
       osLabel: 'Windows x86_64',
@@ -166,9 +166,10 @@ export async function loadUiConfig(): Promise<UiConfig> {
   return invoke<UiConfig>('load_ui_config');
 }
 
-export async function saveUiConfig(config: UiConfig): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke('save_ui_config', { config });
+export async function saveUiConfig(config: Partial<UiConfig>): Promise<UiConfig | null> {
+  if (!isTauriRuntime()) return null;
+  const res = await invoke<UiConfig | null | undefined>('save_ui_config', { config });
+  return res && typeof res === 'object' ? res : null;
 }
 
 export async function showMainWindow(page?: string): Promise<void> {

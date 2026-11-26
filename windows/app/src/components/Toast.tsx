@@ -9,13 +9,18 @@ export interface ToastMessage {
 export function ToastBanner({
   toast,
   onClose,
+  maskText,
 }: {
   toast: ToastMessage | null;
   onClose: () => void;
+  maskText?: (raw: string) => string;
 }) {
   if (!toast) return null;
+  const displayMessage = maskText ? maskText(toast.message) : toast.message;
   return (
     <div
+      role="status"
+      aria-live={toast.error ? 'assertive' : 'polite'}
       className="gb-fade-in"
       style={{
         position: 'fixed',
@@ -40,11 +45,12 @@ export function ToastBanner({
       ) : (
         <CheckCircle2 size={15} style={{ color: 'var(--success)', flexShrink: 0 }} />
       )}
-      <span style={{ flex: 1, lineHeight: 1.35 }}>{toast.message}</span>
+      <span style={{ flex: 1, lineHeight: 1.35 }}>{displayMessage}</span>
       <button
         type="button"
         className="gb-btn gb-btn-ghost gb-icon-btn"
         style={{ width: 22, height: 22 }}
+        aria-label="Close notification"
         onClick={onClose}
       >
         <X size={13} />

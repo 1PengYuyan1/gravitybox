@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart2, Download, FileText, RotateCw, Server, Tag, Users } from 'lucide-react';
-import { DONUT_PALETTE, DonutChart, type DonutSlice } from '../components/DonutChart';
+import { DonutChart, getDonutPalette, type DonutSlice } from '../components/DonutChart';
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { WeeklyQuotaUsageCard } from '../components/WeeklyQuotaUsageCard';
 import { useApp } from '../context/AppContext';
 import {
+  bucketDailyTrends,
   defaultCustomDateRange,
   foldThinkingVariants,
   formatAccountOptionLabel,
@@ -27,7 +28,6 @@ import {
 } from '../lib/ssh';
 import { pickSaveJsonPath, saveJsonFile } from '../lib/tauri';
 import type {
-  AccountWeeklyAttribution,
   AvailableAccountUsageOption,
   UsagePeriodKey,
   UsageSummaryReply,
@@ -36,6 +36,22 @@ import { PricingSyncModal } from '../sheets/PricingSyncModal';
 import { UsageLogModal } from '../sheets/UsageLogModal';
 
 const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all', 'custom'];
+const SUPPRESSED_PRICING_WARNING_CODES = new Set([
+  'legacy_json_migrated',
+  'legacy_ledger_migrated',
+  'historical_receipts_locked',
+]);
+
+function isLegacyWarningText(text: string): boolean {
+  return (
+    text.startsWith('旧JSON') ||
+    text.startsWith('旧账本') ||
+    text.startsWith('历史金额凭据') ||
+    text.startsWith('Legacy JSON') ||
+    text.startsWith('Legacy ledger') ||
+    text.startsWith('Historical cost')
+  );
+}
 
 export function UsagePage() {
   const {
@@ -49,11 +65,13 @@ export function UsagePage() {
     activeAccountId,
     weeklyAttributionList,
     weeklyAttributionLoading,
+    weeklyAttributionError,
     usageByPeriod,
     usageLoading,
     usageErrors,
     sshEnvironments,
     remoteSyncing,
+    maskText,
     fetchUsage,
     fetchWeeklyAttribution,
     refreshRemoteEnvironments,
@@ -66,18 +84,24 @@ export function UsagePage() {
   const [customEndDate, setCustomEndDate] = useState<string>(defaultEnd);
   const [effortSplit, setEffortSplit] = useState<boolean>(false);
   const [weeklyExpanded, setWeeklyExpanded] = useState<boolean>(false);
+  const [weeklyHistoryRequested, setWeeklyHistoryRequested] = useState<boolean>(false);
   const [weeklyHistoryLoaded, setWeeklyHistoryLoaded] = useState<boolean>(false);
+  const [weeklyRetryNonce, setWeeklyRetryNonce] = useState<number>(0);
   const [environmentId, setEnvironmentId] = useState<string>('all');
   const [accountId, setAccountId] = useState<string>('all');
   const [scopedReport, setScopedReport] = useState<UsageSummaryReply | null>(null);
+  const [scopedQueryKey, setScopedQueryKey] = useState<string>('');
   const [chartMetric, setChartMetric] = useState<'tokens' | 'requests'>('tokens');
   const [hoveredPt, setHoveredPt] = useState<TrendBarPoint | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
   const fetchSeqRef = useRef(0);
+  const loadedWeeklyKeyRef = useRef<string>('');
 
   const isCustomInvalid =
     period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+  const isScoped = period === 'custom' || environmentId !== 'all' || accountId !== 'all';
+  const currentQueryKey = `${period}|${environmentId}|${accountId}|${period === 'custom' ? `${customStartDate}:${customEndDate}` : ''}`;
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
@@ -87,7 +111,7 @@ export function UsagePage() {
       if (norm.id) seen.set(norm.id, norm);
     }
     const baseReport = period === 'custom' ? scopedReport : usageByPeriod[period];
-    for (const av of baseReport?.availableEnvironments ?? []) {
+    for (const av of baseReport?.availableEnvironments ?? baseReport?.available_environments ?? []) {
       const norm = normalizeSshEnvironment(av, fallback);
       if (norm.id && norm.id !== 'local' && norm.id !== 'all' && !seen.has(norm.id)) {
         seen.set(norm.id, norm);
@@ -98,14 +122,19 @@ export function UsagePage() {
     );
   }, [period, scopedReport, sshEnvironments, t, usageByPeriod]);
 
+  // VC-P1-23: Clear stale scopedReport immediately on scope switch and require scopedQueryKey === currentQueryKey
   useEffect(() => {
     if (!reachable) return;
     if (period === 'custom' && isCustomInvalid) return;
     const seq = ++fetchSeqRef.current;
-    if (period !== 'custom' && environmentId === 'all' && accountId === 'all') {
+    if (!isScoped) {
       setScopedReport(null);
+      setScopedQueryKey('');
       void fetchUsage(period, false);
     } else {
+      setScopedReport(null);
+      setScopedQueryKey('');
+      const targetKey = currentQueryKey;
       void fetchUsage(
         period,
         false,
@@ -114,20 +143,52 @@ export function UsagePage() {
         period === 'custom' ? customStartDate : undefined,
         period === 'custom' ? customEndDate : undefined,
       ).then((res) => {
-        if (fetchSeqRef.current === seq && res) setScopedReport(res);
+        if (fetchSeqRef.current === seq && res) {
+          setScopedReport(res);
+          setScopedQueryKey(targetKey);
+        }
       });
     }
-  }, [period, environmentId, accountId, customStartDate, customEndDate, isCustomInvalid, reachable, fetchUsage]);
+  }, [
+    period,
+    environmentId,
+    accountId,
+    customStartDate,
+    customEndDate,
+    isCustomInvalid,
+    isScoped,
+    currentQueryKey,
+    reachable,
+    fetchUsage,
+  ]);
 
+  // Reset weekly history state when outer account filter changes so re-expanding or switching fetches cleanly
   useEffect(() => {
-    if (!reachable || !weeklyExpanded || accountId === 'unattributed') return;
-    void fetchWeeklyAttribution(accountId, weeklyHistoryLoaded);
-  }, [reachable, weeklyExpanded, accountId, weeklyHistoryLoaded, fetchWeeklyAttribution]);
+    loadedWeeklyKeyRef.current = '';
+    setWeeklyHistoryLoaded(false);
+    setWeeklyHistoryRequested(false);
+  }, [accountId]);
 
-  const report =
-    period === 'custom' || environmentId !== 'all' || accountId !== 'all'
-      ? (scopedReport ?? (period === 'custom' ? undefined : usageByPeriod[period]))
-      : usageByPeriod[period];
+  // VC-P1-26 / PE-01: Single state-driven effect eliminates double IPC on both expand and load-history
+  useEffect(() => {
+    if (!reachable || !weeklyExpanded) return;
+    const reqKey = `${accountId}|${weeklyHistoryRequested ? 'hist' : 'cur'}|${weeklyRetryNonce}`;
+    if (loadedWeeklyKeyRef.current === reqKey) return;
+    loadedWeeklyKeyRef.current = reqKey;
+    void fetchWeeklyAttribution(accountId, weeklyHistoryRequested).then((result) => {
+      if (result.ok) {
+        if (weeklyHistoryRequested) setWeeklyHistoryLoaded(true);
+      } else if (loadedWeeklyKeyRef.current === reqKey) {
+        loadedWeeklyKeyRef.current = '';
+      }
+    });
+  }, [reachable, weeklyExpanded, accountId, weeklyHistoryRequested, weeklyRetryNonce, fetchWeeklyAttribution]);
+
+  const report = isScoped
+    ? scopedQueryKey === currentQueryKey
+      ? scopedReport
+      : undefined
+    : usageByPeriod[period];
   const selectedSshHost = useMemo(
     () => normalizedSshHosts.find((h) => h.id === environmentId) ?? null,
     [environmentId, normalizedSshHosts],
@@ -135,7 +196,9 @@ export function UsagePage() {
   const loading = Boolean(usageLoading[period]);
   const readError = usageErrors[period];
   const summary = report?.summary ?? {};
+  const isUnavailable = summary.availability === 'unavailable';
 
+  // VC-P2-43: Align account dropdown with macOS Usage.swift (exclude 'unattributed' option)
   const availableAccountOptions = useMemo<AvailableAccountUsageOption[]>(() => {
     const seen = new Map<string, AvailableAccountUsageOption>();
     const fixedReport = period === 'custom' ? undefined : usageByPeriod[period];
@@ -148,7 +211,7 @@ export function UsagePage() {
     for (const list of rawLists) {
       for (const item of list ?? []) {
         const id = String(item?.id ?? '').trim();
-        if (!id || id === 'all' || seen.has(id)) continue;
+        if (!id || id === 'all' || id === 'unattributed' || seen.has(id)) continue;
         seen.set(id, item);
       }
     }
@@ -164,16 +227,8 @@ export function UsagePage() {
         });
       }
     }
-    const unattributedReqs = report?.unattributedRequests ?? report?.unattributed_requests ?? 0;
-    if (!seen.has('unattributed') && (unattributedReqs > 0 || accountId === 'unattributed')) {
-      seen.set('unattributed', {
-        id: 'unattributed',
-        label: t('usage.account.unattributed'),
-        type: 'account',
-      });
-    }
     return Array.from(seen.values());
-  }, [accountId, accounts, period, report, t, usageByPeriod]);
+  }, [accounts, period, report, usageByPeriod]);
 
   const externalWeeklyHint = useMemo(() => {
     if (accountId && accountId !== 'all' && accountId !== 'unattributed') {
@@ -331,40 +386,18 @@ export function UsagePage() {
         });
       }
       const daily = report?.dailyTrends ?? [];
-      return daily.map((d) => {
-        const shortDate = d.date.length >= 10 ? d.date.slice(5) : d.date;
-        const tokensVal = Number(d.totalTokens ?? d.total_tokens ?? 0) || 0;
-        const val =
-          chartMetric === 'requests'
-            ? Number(d.requestCount ?? d.request_count ?? 0) || 0
-            : tokensVal;
-        return {
-          label: shortDate,
-          tooltipLabel: d.date,
-          value: val,
-        };
-      });
+      return bucketDailyTrends(daily, chartMetric);
     }
 
     const daily = report?.dailyTrends ?? [];
-    const limit = period === '7d' ? 7 : period === '30d' ? 30 : Math.max(30, daily.length);
-    return daily.slice(-limit).map((d) => {
-      const shortDate = d.date.length >= 10 ? d.date.slice(5) : d.date;
-      const tokensVal = Number(d.totalTokens ?? d.total_tokens ?? 0) || 0;
-      const val =
-        chartMetric === 'requests'
-          ? Number(d.requestCount ?? d.request_count ?? 0) || 0
-          : tokensVal;
-      return {
-        label: shortDate,
-        tooltipLabel: d.date,
-        value: val,
-      };
-    });
+    const sliced = period === '7d' ? daily.slice(-7) : period === '30d' ? daily.slice(-30) : daily;
+    return bucketDailyTrends(sliced, chartMetric);
   }, [period, report, chartMetric, customStartDate, customEndDate, locale, t]);
 
-  // Donut slices (top 4 + Other)
+  // Donut slices (top 4 + Other) with theme-aware palette (VC-P2-38)
   const { donutSlices, effectiveTotalUsd } = useMemo(() => {
+    if (isUnavailable) return { donutSlices: [] as DonutSlice[], effectiveTotalUsd: 0 };
+    const palette = getDonutPalette(isDark);
     const priced = modelRows
       .filter((m) => (m.priced || m.partiallyPriced) && m.estimatedUsd > 0)
       .sort((a, b) => b.estimatedUsd - a.estimatedUsd);
@@ -381,7 +414,7 @@ export function UsagePage() {
         slices.push({
           label: sliceLabel,
           usd: m.estimatedUsd,
-          color: DONUT_PALETTE[idx % DONUT_PALETTE.length],
+          color: palette[idx % palette.length],
         });
       } else {
         otherUsd += m.estimatedUsd;
@@ -392,28 +425,78 @@ export function UsagePage() {
       slices.push({
         label: t('usage.donut.other_models', { count: otherCount }),
         usd: otherUsd,
-        color: '#8e8e93',
+        color: isDark ? '#98989f' : '#8e8e93',
       });
     }
     return { donutSlices: slices, effectiveTotalUsd: effTotal };
-  }, [modelRows, estimatedUsd, showEffortSplit, locale, t]);
+  }, [isUnavailable, isDark, modelRows, estimatedUsd, showEffortSplit, locale, t]);
 
-  const unpricedCount = summary.unpricedModels ?? modelRows.filter((m) => !m.priced && !m.partiallyPriced && m.totalTokens > 0).length;
-  const failedDbs = summary.failedDatabasesCount ?? 0;
-  const skippedRecs = summary.skippedLargeRecords ?? 0;
+  // VC-P1-23: Cost completeness & pricing warnings parity with macOS evaluateCost / updateReadStatus
+  const summaryPricedCount = summary.pricedModels ?? summary.priced_models;
+  const summaryUnpricedCount = summary.unpricedModels ?? summary.unpriced_models ?? 0;
+  const displayUnpricedCount =
+    modelRows.length === 0
+      ? summaryUnpricedCount
+      : modelRows.filter((m) => !m.priced && !m.partiallyPriced && m.totalTokens > 0).length;
+  const effectiveUnpricedCount = Math.max(
+    displayUnpricedCount,
+    modelRows.length === 0 && summaryUnpricedCount > 0 ? summaryUnpricedCount : 0,
+  );
+  const pricedCount =
+    typeof summaryPricedCount === 'number'
+      ? summaryPricedCount
+      : modelRows.filter((m) => m.priced || m.partiallyPriced).length;
+  const hasUnpriced = summaryUnpricedCount > 0 || displayUnpricedCount > 0;
+  const isAllUnpriced = hasUnpriced && pricedCount === 0 && estimatedUsd === 0;
+  const isPartialCost = hasUnpriced && !isAllUnpriced;
+  const outdatedModelsCount = modelRows.filter((m) => m.pricingStatus === 'expired').length;
+
+  const filteredPricingWarnings = useMemo(() => {
+    const rawWarnings = Array.isArray(summary.pricing_warnings) ? summary.pricing_warnings : [];
+    const warningCodes = Array.isArray(summary.pricing_warning_codes) ? summary.pricing_warning_codes : null;
+    if (warningCodes && warningCodes.length === rawWarnings.length) {
+      return rawWarnings.filter(
+        (text, idx) => !SUPPRESSED_PRICING_WARNING_CODES.has(warningCodes[idx]) && !isLegacyWarningText(text),
+      );
+    }
+    return rawWarnings.filter((text) => !isLegacyWarningText(text));
+  }, [summary.pricing_warnings, summary.pricing_warning_codes]);
+
+  const envBreakdown =
+    report?.environmentBreakdown ??
+    report?.environment_breakdown ??
+    report?.environmentShareBreakdown ??
+    summary.environmentBreakdown ??
+    summary.environment_breakdown ??
+    summary.environmentShareBreakdown;
+  const envLocalSharePct = Number(envBreakdown?.localSharePct ?? envBreakdown?.local_share_pct ?? 0) || 0;
+  const envSshSharePct = Number(envBreakdown?.sshSharePct ?? envBreakdown?.ssh_share_pct ?? 0) || 0;
+  const envHasSshData =
+    Boolean(envBreakdown?.hasSshData ?? envBreakdown?.has_ssh_data) ||
+    envSshSharePct > 0 ||
+    (Number(envBreakdown?.sshTokens ?? envBreakdown?.ssh_tokens ?? 0) || 0) > 0;
+  const envOfflineHosts =
+    envBreakdown?.offlineSshHosts ?? envBreakdown?.offline_ssh_hosts ?? [];
+
+  const failedDbs = summary.failedDatabasesCount ?? summary.failed_databases_count ?? 0;
+  const skippedRecs = summary.skippedLargeRecords ?? summary.skipped_large_records ?? 0;
   const unknownRecs = summary.unknownTimeRecords ?? 0;
-  const scannedDbs = summary.databasesScanned ?? 0;
-  const discoveredDbs = summary.databasesDiscovered ?? scannedDbs;
+  const scannedDbs = summary.databasesScanned ?? summary.databases_scanned ?? 0;
+  const discoveredDbs = summary.databasesDiscovered ?? summary.databases_discovered ?? scannedDbs;
+  const hasScopeIssue =
+    failedDbs > 0 || skippedRecs > 0 || unknownRecs > 0 || (discoveredDbs > 0 && scannedDbs < discoveredDbs);
   const hasFooterNotice =
     Boolean(readError) ||
+    isUnavailable ||
     summary.availability === 'cached' ||
-    failedDbs > 0 ||
-    skippedRecs > 0 ||
-    unknownRecs > 0 ||
-    unpricedCount > 0;
+    hasScopeIssue ||
+    effectiveUnpricedCount > 0 ||
+    filteredPricingWarnings.length > 0;
+
+  const canExport = Boolean(report) && !loading && !isCustomInvalid && (!isScoped || scopedQueryKey === currentQueryKey);
 
   const handleExport = async () => {
-    if (!report || isCustomInvalid) return;
+    if (!canExport || !report) return;
     const defaultName = t('usage.models.export_filename', { period });
     const path = await pickSaveJsonPath(t('usage.title'), defaultName);
     if (!path) return;
@@ -459,9 +542,10 @@ export function UsagePage() {
             onClick={() => {
               if (isCustomInvalid) return;
               const seq = ++fetchSeqRef.current;
-              if (period !== 'custom' && environmentId === 'all' && accountId === 'all') {
+              if (!isScoped) {
                 void fetchUsage(period, true);
               } else {
+                const targetKey = currentQueryKey;
                 void fetchUsage(
                   period,
                   true,
@@ -470,11 +554,15 @@ export function UsagePage() {
                   period === 'custom' ? customStartDate : undefined,
                   period === 'custom' ? customEndDate : undefined,
                 ).then((res) => {
-                  if (fetchSeqRef.current === seq && res) setScopedReport(res);
+                  if (fetchSeqRef.current === seq && res) {
+                    setScopedReport(res);
+                    setScopedQueryKey(targetKey);
+                  }
                 });
               }
-              if (weeklyExpanded && accountId !== 'unattributed') {
-                void fetchWeeklyAttribution(accountId, weeklyHistoryLoaded);
+              if (weeklyExpanded) {
+                loadedWeeklyKeyRef.current = '';
+                setWeeklyRetryNonce((n) => n + 1);
               }
             }}
           >
@@ -484,7 +572,7 @@ export function UsagePage() {
           <button
             type="button"
             className="gb-btn gb-btn-sm"
-            disabled={!report || loading || isCustomInvalid}
+            disabled={!canExport}
             onClick={handleExport}
           >
             <Download size={12} />
@@ -532,7 +620,9 @@ export function UsagePage() {
                     <button
                       key={host.id}
                       type="button"
+                      title={host.hostLabel}
                       className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
+                      style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}
                       onClick={() => setEnvironmentId(host.id)}
                     >
                       {host.state === 'offline_recent' || host.state === 'historical_only'
@@ -650,6 +740,71 @@ export function UsagePage() {
         </div>
       )}
 
+      {/* VC-P1-23: Environment Share Breakdown Strip (Local vs SSH) */}
+      {environmentId === 'all' && !isUnavailable && envHasSshData && (
+        <div
+          className="gb-subcard"
+          style={{
+            padding: '8px 13px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            flexWrap: 'wrap',
+            fontSize: 11.5,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 180 }}>
+            <span className="tabular" style={{ color: 'var(--text-secondary)', fontWeight: 500, whiteSpace: 'nowrap' }}>
+              {t('usage.env.share_note', {
+                localPct: Math.round(envLocalSharePct),
+                sshPct: Math.round(envSshSharePct),
+              })}
+            </span>
+            <div
+              style={{
+                flex: 1,
+                maxWidth: 220,
+                height: 6,
+                borderRadius: 999,
+                background: 'var(--track)',
+                overflow: 'hidden',
+                display: 'flex',
+              }}
+            >
+              {envLocalSharePct > 0 && (
+                <div
+                  className="gb-quota-fill"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, envLocalSharePct))}%`,
+                    height: '100%',
+                    background: 'var(--blue-bright)',
+                  }}
+                />
+              )}
+              {envSshSharePct > 0 && (
+                <div
+                  className="gb-quota-fill"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, envSshSharePct))}%`,
+                    height: '100%',
+                    background: 'var(--success)',
+                  }}
+                />
+              )}
+            </div>
+          </div>
+          {envOfflineHosts.length > 0 && (
+            <span
+              className="gb-pill gb-pill-neutral gb-pill-truncate"
+              title={t('usage.env.offline_tooltip', { hosts: envOfflineHosts.join(', ') })}
+            >
+              {t('usage.env.offline_badge', { count: envOfflineHosts.length })}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Full-width Token Usage & Trend Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
@@ -658,10 +813,12 @@ export function UsagePage() {
               {t('usage.section.token_usage')}
             </div>
             <div className="tabular" style={{ fontSize: 30, fontWeight: 700, lineHeight: 1.15, marginTop: 2 }}>
-              {formatCompactTokens(totalTokens, locale, true)}
+              {isUnavailable ? '—' : formatCompactTokens(totalTokens, locale, true)}
             </div>
             <div className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
-              {report
+              {isUnavailable
+                ? t('usage.unavailable.tokens')
+                : report
                 ? t('usage.tokens.summary', {
                     input: formatCompactTokens(promptTokens, locale, true),
                     cached: formatCompactTokens(cachedTokens, locale, true),
@@ -714,18 +871,17 @@ export function UsagePage() {
       </div>
 
       {/* Middle 2-Column Row: API Cost Donut + Requests & Cache */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1.12fr 1fr',
-          gap: 12,
-        }}
-      >
+      <div className="gb-usage-mid-grid">
         {/* Left: API Cost Estimation */}
-        <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+        <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.cost')}</span>
+              {!isUnavailable && isPartialCost && (
+                <span className="gb-pill gb-pill-warning" style={{ height: 18, fontSize: 10 }}>
+                  {t('usage.cost.partial_badge')}
+                </span>
+              )}
               <button
                 type="button"
                 className="gb-btn gb-btn-ghost gb-btn-sm"
@@ -737,14 +893,18 @@ export function UsagePage() {
               </button>
             </div>
             <span className="tabular" style={{ fontSize: 23, fontWeight: 700 }}>
-              {formatUsd(estimatedUsd)}
+              {isUnavailable
+                ? '—'
+                : isAllUnpriced
+                ? t('menu_panel.usage.unpriced')
+                : formatUsd(estimatedUsd)}
             </span>
           </div>
 
           <div className="gb-divider" />
 
           {donutSlices.length > 0 ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 16, flex: 1 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 16, flex: 1, minWidth: 0 }}>
               <DonutChart
                 slices={donutSlices}
                 totalUsd={effectiveTotalUsd}
@@ -775,6 +935,7 @@ export function UsagePage() {
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',
                           }}
+                          title={s.label}
                         >
                           {s.label}
                         </div>
@@ -789,22 +950,45 @@ export function UsagePage() {
             </div>
           ) : (
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '24px 0', textAlign: 'center' }}>
-              {modelRows.length === 0 ? t('usage.donut.empty_calls') : t('usage.donut.zero_cost')}
+              {isUnavailable
+                ? t('usage.unavailable.cost')
+                : modelRows.length === 0
+                ? t('usage.donut.empty_calls')
+                : isAllUnpriced
+                ? t('usage.donut.no_pricing')
+                : t('usage.donut.zero_cost')}
             </div>
           )}
 
-          {unpricedCount > 0 && (
+          {!isUnavailable && (effectiveUnpricedCount > 0 || outdatedModelsCount > 0) && (
             <div style={{ fontSize: 11, color: 'var(--warning)' }}>
-              {t('usage.cost.unpriced_models_note', { count: unpricedCount })}
+              {[
+                effectiveUnpricedCount > 0
+                  ? t('usage.cost.unpriced_models_note', { count: effectiveUnpricedCount })
+                  : '',
+                outdatedModelsCount > 0
+                  ? t('usage.cost.outdated_models', { count: outdatedModelsCount })
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
             </div>
           )}
         </div>
 
         {/* Right: Requests & Cache */}
-        <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.requests_cache')}</span>
-            <button type="button" className="gb-btn gb-btn-sm" onClick={() => setLogOpen(true)}>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              disabled={isCustomInvalid || !reachable}
+              onClick={() => {
+                if (isCustomInvalid) return;
+                setLogOpen(true);
+              }}
+            >
               <FileText size={12} />
               <span>{t('usage.request_details_btn')}</span>
             </button>
@@ -817,7 +1001,9 @@ export function UsagePage() {
               <div>
                 <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.total_requests')}</div>
                 <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {requestCount > 0
+                  {isUnavailable
+                    ? t('usage.unavailable.requests')
+                    : requestCount > 0
                     ? t('usage.requests.avg_per_call', {
                         count: formatCompactTokens(Math.round(totalTokens / requestCount), locale, true),
                       })
@@ -825,7 +1011,7 @@ export function UsagePage() {
                 </div>
               </div>
               <div className="tabular" style={{ fontSize: 22, fontWeight: 700 }}>
-                {t('usage.requests.value', { count: formatInteger(requestCount, locale) })}
+                {isUnavailable ? '—' : t('usage.requests.value', { count: formatInteger(requestCount, locale) })}
               </div>
             </div>
 
@@ -836,27 +1022,32 @@ export function UsagePage() {
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.cache_hit_rate')}</div>
                   <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                    {t('usage.cache.read_detail', {
-                      count: formatCompactTokens(cachedTokens, locale, true),
-                    })}
+                    {isUnavailable
+                      ? t('usage.unavailable.cache')
+                      : t('usage.cache.read_detail', {
+                          count: formatCompactTokens(cachedTokens, locale, true),
+                        })}
                   </div>
                 </div>
                 <div className="tabular" style={{ fontSize: 21, fontWeight: 700 }}>
-                  {cacheHitRate.toFixed(1)}%
+                  {isUnavailable ? '—' : `${cacheHitRate.toFixed(1)}%`}
                 </div>
               </div>
 
               <div>
                 <div style={{ height: 6.5, borderRadius: 999, background: 'var(--track)', overflow: 'hidden' }}>
-                  <div
-                    style={{
-                      width: `${Math.max(0, Math.min(100, cacheHitRate))}%`,
-                      height: '100%',
-                      borderRadius: 999,
-                      background: 'var(--blue-bright)',
-                      transition: 'width 260ms ease',
-                    }}
-                  />
+                  {!isUnavailable && (
+                    <div
+                      className="gb-quota-fill"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, cacheHitRate))}%`,
+                        height: '100%',
+                        borderRadius: 999,
+                        background: 'var(--blue-bright)',
+                        transition: 'width 260ms ease',
+                      }}
+                    />
+                  )}
                 </div>
                 <div
                   className="tabular"
@@ -880,7 +1071,7 @@ export function UsagePage() {
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.output_speed')}</div>
                 <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {medianOutputTpsText
+                  {!isUnavailable && medianOutputTpsText
                     ? speedSampleCount > 0
                       ? t('usage.speed.median_desc', { count: formatInteger(speedSampleCount, locale) })
                       : ''
@@ -888,7 +1079,7 @@ export function UsagePage() {
                 </div>
               </div>
               <div className="tabular" style={{ fontSize: 21, fontWeight: 700, flexShrink: 0 }}>
-                {medianOutputTpsText ?? '--'}
+                {isUnavailable ? '--' : (medianOutputTpsText ?? '--')}
               </div>
             </div>
           </div>
@@ -1030,7 +1221,7 @@ export function UsagePage() {
         )}
       </div>
 
-      {/* Passive Client Weekly Quota Reconciliation (default collapsed, lazy IPC, below Model Breakdown) */}
+      {/* Passive Client Weekly Quota Reconciliation (default collapsed, lazy single-effect IPC, below Model Breakdown) */}
       <WeeklyQuotaUsageCard
         accounts={weeklyAccounts}
         externalHint={externalWeeklyHint}
@@ -1042,11 +1233,21 @@ export function UsagePage() {
         expanded={weeklyExpanded}
         onExpandedChange={setWeeklyExpanded}
         loading={weeklyAttributionLoading}
+        error={weeklyAttributionError ? maskText(weeklyAttributionError) : null}
         historyLoaded={weeklyHistoryLoaded}
         onRequestLoad={(includeHistory) => {
-          void fetchWeeklyAttribution(accountId, includeHistory).then(() => {
-            if (includeHistory) setWeeklyHistoryLoaded(true);
-          });
+          if (includeHistory) {
+            if (weeklyHistoryRequested) {
+              loadedWeeklyKeyRef.current = '';
+              setWeeklyRetryNonce((n) => n + 1);
+            } else {
+              setWeeklyHistoryRequested(true);
+            }
+          }
+        }}
+        onRetry={() => {
+          loadedWeeklyKeyRef.current = '';
+          setWeeklyRetryNonce((n) => n + 1);
         }}
         locale={locale}
         isDark={isDark}
@@ -1064,11 +1265,23 @@ export function UsagePage() {
           }}
         >
           {readError
-            ? t('usage.error.read_keep_cached', { period: t(`usage.period.${period}`), error: readError })
+            ? t('usage.error.read_keep_cached', {
+                period: t(`usage.period.${period}`),
+                error: maskText(readError),
+              })
+            : isUnavailable
+            ? t('usage.unavailable.banner')
             : [
                 summary.availability === 'cached' ? t('usage.status.cached_record') : '',
-                usageScopeText(scannedDbs, discoveredDbs, failedDbs, skippedRecs, unknownRecs, locale),
-                unpricedCount > 0 ? t('usage.status.unpriced_models', { count: unpricedCount }) : '',
+                hasScopeIssue || summary.availability === 'cached'
+                  ? usageScopeText(scannedDbs, discoveredDbs, failedDbs, skippedRecs, unknownRecs, locale)
+                  : '',
+                effectiveUnpricedCount > 0
+                  ? t('usage.status.unpriced_models', { count: effectiveUnpricedCount })
+                  : '',
+                filteredPricingWarnings.length > 0
+                  ? maskText(filteredPricingWarnings.join(locale === 'en' ? '; ' : '；'))
+                  : '',
               ]
                 .filter(Boolean)
                 .join(' · ')}

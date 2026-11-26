@@ -6,6 +6,18 @@ import { AppProvider } from './context/AppContext';
 import { MainWindow } from './windows/MainWindow';
 import { TrayWindow } from './windows/TrayWindow';
 
+// VC-P3-13 / PE-04: Pre-initialize theme attribute before first React paint (keeps strict CSP without unsafe-inline)
+(() => {
+  try {
+    const cached = localStorage.getItem('gb.theme');
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const dark = cached === 'dark' || (cached !== 'light' && prefersDark);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  } catch {
+    // Ignore storage/matchMedia unavailability
+  }
+})();
+
 function resolveWindowRole(): 'main' | 'tray' {
   const hash = (window.location.hash || '').toLowerCase();
   if (hash.startsWith('#tray')) return 'tray';

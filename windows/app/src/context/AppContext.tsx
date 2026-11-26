@@ -50,6 +50,7 @@ import type {
   PageKey,
   ProxyInfo,
   ProxyMode,
+  ReleaseUpdateCheckReply,
   SwitchPreflightReply,
   ThemeMode,
   UiConfig,
@@ -58,6 +59,22 @@ import type {
   WeeklyQuotaUsageReply,
 } from '../lib/types';
 import type { ToastMessage } from '../components/Toast';
+
+export interface WeeklyAttributionFetchResult {
+  ok: boolean;
+  accounts: AccountWeeklyAttribution[];
+  error?: string;
+}
+
+export interface UpdateCheckState {
+  status: 'idle' | 'checking' | 'upToDate' | 'available' | 'failed';
+  currentVersion?: string;
+  latestVersion?: string | null;
+  releaseUrl?: string | null;
+  publishedAt?: string | null;
+  error?: string;
+  checkedAt?: number;
+}
 
 export interface ConfirmDialogState {
   title: string;
@@ -122,6 +139,7 @@ interface AppContextValue {
   usageErrors: Partial<Record<UsagePeriodKey, string>>;
   weeklyAttributionList: AccountWeeklyAttribution[];
   weeklyAttributionLoading: boolean;
+  weeklyAttributionError: string | null;
   maintenanceScan: MaintenanceScanReply | null;
   proxyInfo: ProxyInfo | null;
   environments: EnvironmentNode[];
@@ -129,14 +147,17 @@ interface AppContextValue {
   sshWindowsCount: number;
   activeSshHosts: string[];
   remoteSyncing: boolean;
+  updateCheck: UpdateCheckState;
 
   quotaRefreshing: boolean;
   refreshingAccountIds: Set<string>;
   relaunching: boolean;
   switchingAccount: boolean;
 
+  maskText: (raw: string | undefined | null) => string;
+  checkForUpdates: (opts?: { silent?: boolean }) => Promise<ReleaseUpdateCheckReply | null>;
   refreshAll: (force?: boolean) => Promise<void>;
-  fetchDashboard: (force?: boolean, environmentId?: string) => Promise<void>;
+  fetchDashboard: (force?: boolean, environmentId?: string) => Promise<DashboardSummaryReply | null>;
   fetchAccounts: () => Promise<void>;
   fetchAutoSwitch: () => Promise<void>;
   fetchUsage: (
@@ -147,7 +168,7 @@ interface AppContextValue {
     startDate?: string,
     endDate?: string,
   ) => Promise<UsageSummaryReply | null>;
-  fetchWeeklyAttribution: (accountId?: string, includeHistory?: boolean) => Promise<AccountWeeklyAttribution[]>;
+  fetchWeeklyAttribution: (accountId?: string, includeHistory?: boolean) => Promise<WeeklyAttributionFetchResult>;
   fetchMaintenanceScan: (retentionDays?: number, force?: boolean) => Promise<MaintenanceScanReply | null>;
   fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
   applyProxy: (mode: ProxyMode, manualUrl?: string) => Promise<ProxyInfo>;
@@ -175,6 +196,16 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
+function readInitialThemeMode(): ThemeMode {
+  try {
+    const saved = localStorage.getItem('gb.theme');
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // Ignore storage unavailable
+  }
+  return 'system';
+}
+
 export function AppProvider({
   windowRole,
   children,
@@ -182,7 +213,10 @@ export function AppProvider({
   windowRole: 'main' | 'tray';
   children: ReactNode;
 }) {
-  const [config, setConfig] = useState<UiConfig>(DEFAULT_CONFIG);
+  const [config, setConfig] = useState<UiConfig>(() => ({
+    ...DEFAULT_CONFIG,
+    themeMode: readInitialThemeMode(),
+  }));
   const [systemDark, setSystemDark] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
   );
@@ -205,10 +239,13 @@ export function AppProvider({
   const [usageErrors, setUsageErrors] = useState<Partial<Record<UsagePeriodKey, string>>>({});
   const [weeklyAttributionList, setWeeklyAttributionList] = useState<AccountWeeklyAttribution[]>([]);
   const [weeklyAttributionLoading, setWeeklyAttributionLoading] = useState<boolean>(false);
+  const [weeklyAttributionError, setWeeklyAttributionError] = useState<string | null>(null);
   const weeklyAttrFetchSeqRef = useRef(0);
   const [maintenanceScan, setMaintenanceScan] = useState<MaintenanceScanReply | null>(null);
   const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
   const [remoteSyncing, setRemoteSyncing] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({ status: 'idle' });
+  const [configLoaded, setConfigLoaded] = useState(false);
 
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
   const [refreshingAccountIds, setRefreshingAccountIds] = useState<Set<string>>(new Set());
@@ -219,18 +256,54 @@ export function AppProvider({
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const timersRef = useRef<Set<number>>(new Set());
-  const configRef = useRef<UiConfig>(DEFAULT_CONFIG);
-  const knownEmailsRef = useRef<string[]>([]);
+  const configRef = useRef<UiConfig>(config);
+  const configRevisionRef = useRef(0);
+  const statusFingerprintRef = useRef('');
+  const mountedRef = useRef(true);
+  const updateCheckInFlightRef = useRef(false);
 
-  useEffect(() => {
-    const emails: string[] = [];
-    if (status.activeAccountEmail) emails.push(status.activeAccountEmail);
-    if (dashboard?.accounts?.activeEmail) emails.push(dashboard.accounts.activeEmail);
-    for (const acc of accountsPayload?.accounts ?? []) {
-      if (acc.email) emails.push(acc.email);
+  const environments = useMemo<EnvironmentNode[]>(() => {
+    const raw =
+      dashboard?.environments ??
+      status.environments ??
+      dashboard?.remoteSessions ??
+      status.remoteSessions ??
+      [];
+    return Array.isArray(raw) ? raw : [];
+  }, [dashboard?.environments, dashboard?.remoteSessions, status.environments, status.remoteSessions]);
+
+  const sshEnvironments = useMemo<EnvironmentNode[]>(() => {
+    return environments.filter((env) => {
+      const id = String(env.environmentId ?? env.id ?? '').trim();
+      const kind = String(env.kind ?? '').trim().toLowerCase();
+      return kind === 'ssh' || id.startsWith('ssh:') || id.startsWith('host:');
+    });
+  }, [environments]);
+
+  const accounts = useMemo(() => accountsPayload?.accounts ?? [], [accountsPayload]);
+
+  const knownEmails = useMemo(() => {
+    const set = new Set<string>();
+    const push = (raw: unknown) => {
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      if (s) set.add(s);
+    };
+    push(status.activeAccountEmail);
+    push(status.liveAccountEmail);
+    push(dashboard?.accounts?.activeEmail);
+    for (const acc of accounts) {
+      push(acc.email);
     }
-    knownEmailsRef.current = emails;
-  }, [accountsPayload, dashboard?.accounts?.activeEmail, status.activeAccountEmail]);
+    for (const env of sshEnvironments) {
+      const rec = env as Record<string, unknown>;
+      const quotaObj = rec.quota && typeof rec.quota === 'object' ? (rec.quota as Record<string, unknown>) : null;
+      push(rec.accountEmail);
+      push(rec.account_email);
+      push(env.email);
+      push(quotaObj?.email);
+    }
+    return Array.from(set);
+  }, [accounts, dashboard?.accounts?.activeEmail, sshEnvironments, status.activeAccountEmail, status.liveAccountEmail]);
 
   const scheduleTimer = useCallback((fn: () => void, ms: number) => {
     const id = window.setTimeout(() => {
@@ -242,7 +315,9 @@ export function AppProvider({
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (toastTimerRef.current) {
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
@@ -265,14 +340,16 @@ export function AppProvider({
     [locale],
   );
 
+  const maskText = useCallback(
+    (raw: string | undefined | null): string =>
+      maskEmailsInText(String(raw ?? ''), knownEmails, Boolean(config.privacyMaskAccounts)),
+    [knownEmails, config.privacyMaskAccounts],
+  );
+
+  // Store raw toast message so ToastBanner renders live-masked text via maskText when Ctrl+Shift+M toggles
   const showToast = useCallback((message: string, error = false) => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    const safeMessage = maskEmailsInText(
-      message,
-      knownEmailsRef.current,
-      Boolean(configRef.current.privacyMaskAccounts),
-    );
-    setToast({ id: Date.now(), message: safeMessage, error });
+    setToast({ id: Date.now(), message, error });
     toastTimerRef.current = window.setTimeout(() => {
       toastTimerRef.current = null;
       setToast(null);
@@ -299,11 +376,20 @@ export function AppProvider({
     });
   }, []);
 
-  // Apply theme to DOM and native Windows 11 DWM titlebar
+  // VC-P1-30 & VC-P3-13 / PE-04: Persist config.themeMode and only touch native DWM after configLoaded on main window
   useEffect(() => {
     document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
-    void setWindowDarkMode(isDark);
-  }, [isDark]);
+    if (configLoaded) {
+      try {
+        localStorage.setItem('gb.theme', config.themeMode ?? 'system');
+      } catch {
+        // Ignore storage unavailable
+      }
+      if (windowRole === 'main') {
+        void setWindowDarkMode(isDark);
+      }
+    }
+  }, [isDark, configLoaded, config.themeMode, windowRole]);
 
   // Listen to OS color scheme changes
   useEffect(() => {
@@ -313,17 +399,30 @@ export function AppProvider({
     return () => mq.removeEventListener('change', handler);
   }, []);
 
-  // Keep native tray menu language synced
+  // Keep native tray menu language synced once config is loaded on main window
   useEffect(() => {
-    void syncTrayLanguage(locale === 'en');
-  }, [locale]);
+    if (configLoaded && windowRole === 'main') {
+      void syncTrayLanguage(locale === 'en');
+    }
+  }, [locale, configLoaded, windowRole]);
 
+  // VC-P1-30: Send only the changed Partial<UiConfig> patch for Rust field-level merge
   const updateConfig = useCallback(async (patch: Partial<UiConfig>) => {
+    const rev = ++configRevisionRef.current;
     const next: UiConfig = { ...configRef.current, ...patch };
     configRef.current = next;
     setConfig(next);
     try {
-      await saveUiConfig(next);
+      const merged = await saveUiConfig(patch);
+      if (
+        merged &&
+        typeof merged.schema === 'number' &&
+        configRevisionRef.current === rev &&
+        mountedRef.current
+      ) {
+        configRef.current = merged;
+        setConfig(merged);
+      }
     } catch {
       // Ignore transient disk write failure
     }
@@ -340,39 +439,54 @@ export function AppProvider({
     [updateConfig, windowRole],
   );
 
+  // VC-P1-31: Status fingerprint comparison avoids unnecessary full-tree re-renders
   const fetchStatus = useCallback(async (): Promise<boolean> => {
     try {
       const res = await backendRequest<{ ok?: boolean; status?: LiveStatus }>({
         command: 'status',
         includeTasks: false,
       });
+      if (!mountedRef.current) return true;
       setReachable(true);
       if (res?.status) {
-        setStatus(res.status);
+        const fp = JSON.stringify(res.status);
+        if (fp !== statusFingerprintRef.current) {
+          statusFingerprintRef.current = fp;
+          setStatus(res.status);
+        }
       }
       return true;
     } catch {
-      setReachable(false);
+      if (mountedRef.current) setReachable(false);
       return false;
     }
   }, []);
 
-  const fetchDashboard = useCallback(async (_force = false, environmentId?: string) => {
-    try {
-      const payload: Record<string, unknown> = { command: 'dashboard_summary' };
-      if (environmentId && environmentId !== 'all') {
-        payload.environmentId = environmentId;
+  const fetchDashboard = useCallback(
+    async (_force = false, environmentId?: string): Promise<DashboardSummaryReply | null> => {
+      try {
+        const scoped = Boolean(environmentId && environmentId !== 'all');
+        const payload: Record<string, unknown> = { command: 'dashboard_summary' };
+        if (scoped) {
+          payload.environmentId = environmentId;
+        }
+        const res = await backendRequest<DashboardSummaryReply>(payload);
+        if (!mountedRef.current) return res;
+        setReachable(true);
+        if (!scoped) {
+          setDashboard(res);
+          if (res?.usage?.periods) {
+            setUsageByPeriod((prev) => ({ ...prev, ...res.usage!.periods }));
+          }
+        }
+        return res;
+      } catch {
+        // Retain previous dashboard snapshot on transient failure
+        return null;
       }
-      const res = await backendRequest<DashboardSummaryReply>(payload);
-      setReachable(true);
-      setDashboard(res);
-      if (res?.usage?.periods && (!environmentId || environmentId === 'all')) {
-        setUsageByPeriod((prev) => ({ ...prev, ...res.usage!.periods }));
-      }
-    } catch {
-      // Retain previous dashboard snapshot on transient failure
-    }
-  }, []);
+    },
+    [],
+  );
 
   const fetchAccounts = useCallback(async () => {
     try {
@@ -450,10 +564,11 @@ export function AppProvider({
   );
 
   const fetchWeeklyAttribution = useCallback(
-    async (accountId?: string, includeHistory = false): Promise<AccountWeeklyAttribution[]> => {
+    async (accountId?: string, includeHistory = false): Promise<WeeklyAttributionFetchResult> => {
       const seq = ++weeklyAttrFetchSeqRef.current;
       const scopedId = accountId && accountId !== 'all' ? accountId : undefined;
       setWeeklyAttributionLoading(true);
+      setWeeklyAttributionError(null);
       try {
         const res = await backendRequest<WeeklyQuotaUsageReply>({
           command: 'weekly_quota_usage',
@@ -461,12 +576,19 @@ export function AppProvider({
           ...(scopedId ? { accountId: scopedId } : {}),
         });
         const list = Array.isArray(res?.accounts) ? res.accounts : [];
-        if (weeklyAttrFetchSeqRef.current === seq) {
+        if (weeklyAttrFetchSeqRef.current === seq && mountedRef.current) {
+          setWeeklyAttributionError(null);
           if (!scopedId) {
             setWeeklyAttributionList(list);
           } else {
+            const scopedLower = scopedId.trim().toLowerCase();
             setWeeklyAttributionList((prev) => {
-              const remaining = prev.filter((item) => item.accountId !== scopedId);
+              // VC-P3-14: Evict stale cache for both saved accountId and unsaved account (accountId: null) matched by email
+              const remaining = prev.filter(
+                (item) =>
+                  item.accountId !== scopedId &&
+                  (item.email ?? '').trim().toLowerCase() !== scopedLower,
+              );
               const merged = [...remaining];
               for (const nextItem of list) {
                 const idx = merged.findIndex(
@@ -481,17 +603,76 @@ export function AppProvider({
             });
           }
         }
-        return list;
-      } catch {
-        // Silently degrade if backend command is unavailable or fails transiently
-        return [];
+        return { ok: true, accounts: list };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (weeklyAttrFetchSeqRef.current === seq && mountedRef.current) {
+          setWeeklyAttributionError(errMsg);
+        }
+        return { ok: false, accounts: [], error: errMsg };
       } finally {
-        if (weeklyAttrFetchSeqRef.current === seq) {
+        if (weeklyAttrFetchSeqRef.current === seq && mountedRef.current) {
           setWeeklyAttributionLoading(false);
         }
       }
     },
     [],
+  );
+
+  // VC-P1-29: Controlled read-only release update check via backend proxy-aware IPC
+  const checkForUpdates = useCallback(
+    async (opts?: { silent?: boolean }): Promise<ReleaseUpdateCheckReply | null> => {
+      if (updateCheckInFlightRef.current) return null;
+      updateCheckInFlightRef.current = true;
+      if (!opts?.silent) {
+        setUpdateCheck((prev) => ({ ...prev, status: 'checking', error: undefined }));
+      }
+      try {
+        const res = await backendRequest<ReleaseUpdateCheckReply>({
+          command: 'release_update_check',
+        });
+        if (!mountedRef.current) return res;
+        if (res && res.ok) {
+          const checkedAt = Date.now();
+          try {
+            localStorage.setItem('gb.lastUpdateCheckAt', String(checkedAt));
+          } catch {
+            // Ignore storage unavailable
+          }
+          setUpdateCheck({
+            status: res.hasUpdate ? 'available' : 'upToDate',
+            currentVersion: res.currentVersion,
+            latestVersion: res.latestVersion ?? null,
+            releaseUrl: res.releaseUrl ?? null,
+            publishedAt: res.publishedAt ?? null,
+            checkedAt,
+          });
+        } else {
+          const errMsg = res?.error || t('about.status.failed', { message: t('common.unknown') });
+          if (!opts?.silent) {
+            setUpdateCheck({
+              status: 'failed',
+              error: errMsg,
+              checkedAt: Date.now(),
+            });
+          }
+        }
+        return res;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (mountedRef.current && !opts?.silent) {
+          setUpdateCheck({
+            status: 'failed',
+            error: errMsg,
+            checkedAt: Date.now(),
+          });
+        }
+        return null;
+      } finally {
+        updateCheckInFlightRef.current = false;
+      }
+    },
+    [t],
   );
 
   const fetchMaintenanceScan = useCallback(
@@ -647,24 +828,6 @@ export function AppProvider({
     [fetchStatus, showToast, updateConfig],
   );
 
-  const environments = useMemo<EnvironmentNode[]>(() => {
-    const raw =
-      dashboard?.environments ??
-      status.environments ??
-      dashboard?.remoteSessions ??
-      status.remoteSessions ??
-      [];
-    return Array.isArray(raw) ? raw : [];
-  }, [dashboard?.environments, dashboard?.remoteSessions, status.environments, status.remoteSessions]);
-
-  const sshEnvironments = useMemo<EnvironmentNode[]>(() => {
-    return environments.filter((env) => {
-      const id = String(env.environmentId ?? env.id ?? '').trim();
-      const kind = String(env.kind ?? '').trim().toLowerCase();
-      return kind === 'ssh' || id.startsWith('ssh:') || id.startsWith('host:');
-    });
-  }, [environments]);
-
   const sshWindowsCount = dashboard?.sshWindowsCount ?? status.sshWindowsCount ?? 0;
   const activeSshHosts = useMemo<string[]>(() => {
     const list = dashboard?.activeSshHosts ?? status.activeSshHosts;
@@ -807,10 +970,13 @@ export function AppProvider({
         let completed = false;
         const deadline = Date.now() + 60_000;
         while (Date.now() < deadline) {
+          if (!mountedRef.current) break;
           await new Promise((r) => setTimeout(r, 450));
+          if (!mountedRef.current) break;
           const list = await backendRequest<{ tasks?: Array<{ id: string; state: string; message?: string; error?: string }> }>({
             command: 'task_list',
           }).catch(() => null);
+          if (!mountedRef.current) break;
           if (!list) continue;
           const task = list.tasks?.find((item) => item.id === taskId);
           if (!task || task.state !== 'running') {
@@ -823,17 +989,23 @@ export function AppProvider({
             break;
           }
         }
-        if (!completed) {
+        if (!completed && mountedRef.current) {
           showToast(t('assistant.quota_refresh_timeout'), true);
         }
       } else {
         await backendRequest({ command: 'quota_refresh_all' });
       }
-      await Promise.all([fetchDashboard(true), fetchAccounts(), fetchAutoSwitch()]);
+      if (mountedRef.current) {
+        await Promise.all([fetchDashboard(true), fetchAccounts(), fetchAutoSwitch()]);
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), true);
+      if (mountedRef.current) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
     } finally {
-      setQuotaRefreshing(false);
+      if (mountedRef.current) {
+        setQuotaRefreshing(false);
+      }
     }
   }, [fetchAccounts, fetchAutoSwitch, fetchDashboard, quotaRefreshing, reachable, showToast, t]);
 
@@ -892,8 +1064,9 @@ export function AppProvider({
         const busy = preflight?.hasRunningTask === true || preflight?.safe === false;
         const masked = Boolean(configRef.current.privacyMaskAccounts);
         const identity = displayAccountIdentity(acc.name, acc.email, locale, masked);
+        const trimmedName = (acc.name ?? '').trim();
         const display =
-          acc.name && identity.email && acc.name.toLowerCase() !== acc.email.toLowerCase()
+          trimmedName && identity.email && trimmedName.toLowerCase() !== acc.email.trim().toLowerCase()
             ? locale === 'en'
               ? `${identity.name} (${identity.email})`
               : `${identity.name}（${identity.email}）`
@@ -914,11 +1087,20 @@ export function AppProvider({
           : hasUiRunning
           ? t('assistant_account.switch_ready_body')
           : t('assistant_account.switch_stopped_body');
+        // VC-P2-39: Prefer authoritative preflight SSH counts/hosts over potentially stale context state
+        const effectiveSshCount =
+          typeof preflight?.activeSshWindowsCount === 'number'
+            ? preflight.activeSshWindowsCount
+            : sshWindowsCount;
+        const effectiveSshHosts =
+          Array.isArray(preflight?.activeSshHosts) && preflight.activeSshHosts.length > 0
+            ? preflight.activeSshHosts
+            : activeSshHosts;
         const bodyWithSsh =
-          sshWindowsCount > 0
+          effectiveSshCount > 0
             ? `${baseBody}\n\n${t('ssh.preflight.active_windows_warning', {
-                count: sshWindowsCount,
-                hosts: activeSshHosts.join(', ') || 'SSH',
+                count: effectiveSshCount,
+                hosts: effectiveSshHosts.join(', ') || 'SSH',
               })}`
             : baseBody;
 
@@ -1032,17 +1214,22 @@ export function AppProvider({
   scheduleTimerRef.current = scheduleTimer;
   tRef.current = t;
 
-  // Initial load
+  // Initial load & cross-window event sync (VC-P1-30)
   useEffect(() => {
     let mounted = true;
     (async () => {
+      const bootRev = configRevisionRef.current;
       const [cfg, info] = await Promise.all([loadUiConfig(), getAppInfo()]);
       if (!mounted) return;
-      configRef.current = cfg;
-      setConfig(cfg);
+      if (configRevisionRef.current === bootRev) {
+        configRef.current = cfg;
+        setConfig(cfg);
+      }
+      setConfigLoaded(true);
       setAppInfo(info);
-      if (windowRole === 'main' && cfg.lastPage >= 0 && cfg.lastPage < PAGE_INDEX_MAP.length) {
-        setActivePageState(PAGE_INDEX_MAP[cfg.lastPage]);
+      const effectiveCfg = configRef.current;
+      if (windowRole === 'main' && effectiveCfg.lastPage >= 0 && effectiveCfg.lastPage < PAGE_INDEX_MAP.length) {
+        setActivePageState(PAGE_INDEX_MAP[effectiveCfg.lastPage]);
       }
       await refreshAllRef.current(false);
       if (mounted) {
@@ -1056,6 +1243,7 @@ export function AppProvider({
         if (!nextCfg || typeof nextCfg !== 'object' || typeof nextCfg.schema !== 'number') {
           return;
         }
+        configRevisionRef.current += 1;
         configRef.current = nextCfg;
         setConfig(nextCfg);
       }),
@@ -1064,8 +1252,22 @@ export function AppProvider({
           setActivePageState(page as PageKey);
         }
       }),
-      listenEvent<string>('backend-data-changed', () => {
+      listenEvent<{ command?: string } | string | null>('backend-data-changed', (payload) => {
+        const cmd = typeof payload === 'string' ? payload : payload?.command ?? '';
         void refreshAllRef.current(false);
+        if (
+          !cmd ||
+          cmd.startsWith('pricing_sync') ||
+          cmd.startsWith('usage_revalue') ||
+          cmd.startsWith('maintenance_') ||
+          cmd === 'remote_quota_refresh' ||
+          cmd.startsWith('account_')
+        ) {
+          void fetchUsageRef.current('today', false);
+        }
+        if (cmd.startsWith('maintenance_')) {
+          void fetchMaintenanceScanRef.current(7, false);
+        }
       }),
       listenEvent<{ message: string; error?: boolean }>('toast-message', (msg) => {
         showToastRef.current(msg.message, Boolean(msg.error));
@@ -1108,22 +1310,58 @@ export function AppProvider({
     };
   }, [windowRole]);
 
-  // Periodic background status & data refresh
+  // VC-P1-31: Visibility-aware status & data polling (visible 4s, hidden main 15s, hidden tray paused)
   useEffect(() => {
-    const statusInterval = window.setInterval(() => {
-      void fetchStatus();
-    }, 4000);
+    let statusTimer = 0;
+    let active = true;
+
+    const scheduleNextStatus = () => {
+      if (!active) return;
+      const visible = document.visibilityState === 'visible';
+      if (!visible && windowRole === 'tray') {
+        return; // Hidden tray pauses polling; wakes via visibilitychange / tray-opened
+      }
+      const delay = visible ? 4000 : 15_000;
+      statusTimer = window.setTimeout(() => {
+        if (!active) return;
+        const stillVisible = document.visibilityState === 'visible';
+        if (stillVisible || windowRole === 'main') {
+          void fetchStatus().finally(() => scheduleNextStatus());
+        } else {
+          scheduleNextStatus();
+        }
+      }, delay);
+    };
+
+    const onVisibilityChange = () => {
+      window.clearTimeout(statusTimer);
+      statusTimer = 0;
+      if (document.visibilityState === 'visible') {
+        void fetchStatus().finally(() => scheduleNextStatus());
+      } else {
+        scheduleNextStatus();
+      }
+    };
+
+    scheduleNextStatus();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     const dataInterval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void fetchDashboard(false);
         void fetchAccounts();
+        void fetchAutoSwitch();
+        void fetchProxy(false);
       }
     }, 20_000);
+
     return () => {
-      window.clearInterval(statusInterval);
+      active = false;
+      window.clearTimeout(statusTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.clearInterval(dataInterval);
     };
-  }, [fetchAccounts, fetchDashboard, fetchStatus]);
+  }, [fetchAccounts, fetchAutoSwitch, fetchDashboard, fetchProxy, fetchStatus, windowRole]);
 
   // Global keyboard shortcut: Ctrl+Shift+M (or Cmd+Shift+M) toggles privacy masking
   useEffect(() => {
@@ -1139,17 +1377,72 @@ export function AppProvider({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [updateConfig]);
 
-  // Scheduled periodic quota refresh per user config
+  // VC-P1-31: Scheduled periodic quota refresh via stable ref + timestamp freshness guard against backend timer collision
+  const refreshAllQuotasRef = useRef(refreshAllQuotas);
+  refreshAllQuotasRef.current = refreshAllQuotas;
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
+
   useEffect(() => {
     const mins = config.quotaRefreshMinutes;
-    if (!mins || mins <= 0 || windowRole !== 'main') return;
+    if (!mins || mins <= 0 || windowRole !== 'main' || !reachable) return;
+    const intervalMs = mins * 60_000;
+    const guardThresholdMs = Math.max(60_000, intervalMs - 60_000);
     const id = window.setInterval(() => {
-      void refreshAllQuotas();
-    }, mins * 60 * 1000);
+      const enabled = accountsRef.current.filter((a) => !a.disabled && !a.validation_blocked);
+      if (enabled.length > 0) {
+        let oldestMs = Number.POSITIVE_INFINITY;
+        let allHaveTimestamp = true;
+        for (const acc of enabled) {
+          const rawTs = Number(
+            acc.quota_last_updated ??
+              acc.quotaLastUpdated ??
+              (acc.quota as { last_updated?: number } | null)?.last_updated ??
+              0,
+          );
+          if (!Number.isFinite(rawTs) || rawTs <= 0) {
+            allHaveTimestamp = false;
+            break;
+          }
+          const ms = rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs;
+          if (ms < oldestMs) oldestMs = ms;
+        }
+        // Backend already runs its own periodic quota refresh; skip if all enabled accounts are fresh
+        if (allHaveTimestamp && oldestMs < Number.POSITIVE_INFINITY && Date.now() - oldestMs < guardThresholdMs) {
+          return;
+        }
+      }
+      void refreshAllQuotasRef.current();
+    }, intervalMs);
     return () => window.clearInterval(id);
-  }, [config.quotaRefreshMinutes, refreshAllQuotas, windowRole]);
+  }, [config.quotaRefreshMinutes, reachable, windowRole]);
 
-  const accounts = useMemo(() => accountsPayload?.accounts ?? [], [accountsPayload]);
+  // VC-P1-29: Controlled 24h auto update check driven by config.autoUpdateEnabled
+  const checkForUpdatesRef = useRef(checkForUpdates);
+  checkForUpdatesRef.current = checkForUpdates;
+  useEffect(() => {
+    if (windowRole !== 'main' || !configLoaded || !config.autoUpdateEnabled || !reachable) return;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const maybeCheck = () => {
+      try {
+        const lastRaw = localStorage.getItem('gb.lastUpdateCheckAt');
+        const last = lastRaw ? Number(lastRaw) : 0;
+        if (Number.isFinite(last) && last > 0 && Date.now() - last < DAY_MS) {
+          return;
+        }
+      } catch {
+        // Proceed if storage unavailable
+      }
+      void checkForUpdatesRef.current({ silent: true });
+    };
+    const bootTimer = window.setTimeout(maybeCheck, 5000);
+    const hourlyTimer = window.setInterval(maybeCheck, 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(bootTimer);
+      window.clearInterval(hourlyTimer);
+    };
+  }, [windowRole, configLoaded, config.autoUpdateEnabled, reachable]);
+
   const activeAccountId = useMemo(() => {
     const liveEmail = (status.liveAccountEmail ?? '').trim().toLowerCase();
     if (liveEmail) {
@@ -1165,70 +1458,144 @@ export function AppProvider({
     return Boolean(p?.isPending);
   }, [accountsPayload]);
 
-  const value: AppContextValue = {
-    windowRole,
-    config,
-    updateConfig,
-    locale,
-    languageSetting,
-    setLanguage,
-    themeMode,
-    isDark,
-    setThemeMode,
-    t,
-    activePage,
-    setActivePage,
-    appInfo,
-    reachable,
-    status,
-    dashboard,
-    accountsPayload,
-    accounts,
-    activeAccountId,
-    hasPendingSwitch,
-    autoSwitchConfig,
-    autoSwitchPreview,
-    usageByPeriod,
-    usageLoading,
-    usageErrors,
-    weeklyAttributionList,
-    weeklyAttributionLoading,
-    maintenanceScan,
-    proxyInfo,
-    environments,
-    sshEnvironments,
-    sshWindowsCount,
-    activeSshHosts,
-    remoteSyncing,
-    quotaRefreshing,
-    refreshingAccountIds,
-    relaunching,
-    switchingAccount,
-    refreshAll,
-    fetchDashboard,
-    fetchAccounts,
-    fetchAutoSwitch,
-    fetchUsage,
-    fetchWeeklyAttribution,
-    fetchMaintenanceScan,
-    fetchProxy,
-    applyProxy,
-    refreshRemoteEnvironments,
-    refreshAllQuotas,
-    refreshSingleAccountQuota,
-    toggleLocalization,
-    toggleHud,
-    openAntigravity,
-    triggerSafeRelaunch,
-    closeAntigravitySafely,
-    interactiveSwitchAccount,
-    reconnectBackend,
-    toast,
-    showToast,
-    clearToast,
-    confirmDialog,
-    askConfirm,
-  };
+  const value = useMemo<AppContextValue>(
+    () => ({
+      windowRole,
+      config,
+      updateConfig,
+      locale,
+      languageSetting,
+      setLanguage,
+      themeMode,
+      isDark,
+      setThemeMode,
+      t,
+      activePage,
+      setActivePage,
+      appInfo,
+      reachable,
+      status,
+      dashboard,
+      accountsPayload,
+      accounts,
+      activeAccountId,
+      hasPendingSwitch,
+      autoSwitchConfig,
+      autoSwitchPreview,
+      usageByPeriod,
+      usageLoading,
+      usageErrors,
+      weeklyAttributionList,
+      weeklyAttributionLoading,
+      weeklyAttributionError,
+      maintenanceScan,
+      proxyInfo,
+      environments,
+      sshEnvironments,
+      sshWindowsCount,
+      activeSshHosts,
+      remoteSyncing,
+      updateCheck,
+      quotaRefreshing,
+      refreshingAccountIds,
+      relaunching,
+      switchingAccount,
+      maskText,
+      checkForUpdates,
+      refreshAll,
+      fetchDashboard,
+      fetchAccounts,
+      fetchAutoSwitch,
+      fetchUsage,
+      fetchWeeklyAttribution,
+      fetchMaintenanceScan,
+      fetchProxy,
+      applyProxy,
+      refreshRemoteEnvironments,
+      refreshAllQuotas,
+      refreshSingleAccountQuota,
+      toggleLocalization,
+      toggleHud,
+      openAntigravity,
+      triggerSafeRelaunch,
+      closeAntigravitySafely,
+      interactiveSwitchAccount,
+      reconnectBackend,
+      toast,
+      showToast,
+      clearToast,
+      confirmDialog,
+      askConfirm,
+    }),
+    [
+      windowRole,
+      config,
+      updateConfig,
+      locale,
+      languageSetting,
+      setLanguage,
+      themeMode,
+      isDark,
+      setThemeMode,
+      t,
+      activePage,
+      setActivePage,
+      appInfo,
+      reachable,
+      status,
+      dashboard,
+      accountsPayload,
+      accounts,
+      activeAccountId,
+      hasPendingSwitch,
+      autoSwitchConfig,
+      autoSwitchPreview,
+      usageByPeriod,
+      usageLoading,
+      usageErrors,
+      weeklyAttributionList,
+      weeklyAttributionLoading,
+      weeklyAttributionError,
+      maintenanceScan,
+      proxyInfo,
+      environments,
+      sshEnvironments,
+      sshWindowsCount,
+      activeSshHosts,
+      remoteSyncing,
+      updateCheck,
+      quotaRefreshing,
+      refreshingAccountIds,
+      relaunching,
+      switchingAccount,
+      maskText,
+      checkForUpdates,
+      refreshAll,
+      fetchDashboard,
+      fetchAccounts,
+      fetchAutoSwitch,
+      fetchUsage,
+      fetchWeeklyAttribution,
+      fetchMaintenanceScan,
+      fetchProxy,
+      applyProxy,
+      refreshRemoteEnvironments,
+      refreshAllQuotas,
+      refreshSingleAccountQuota,
+      toggleLocalization,
+      toggleHud,
+      openAntigravity,
+      triggerSafeRelaunch,
+      closeAntigravitySafely,
+      interactiveSwitchAccount,
+      reconnectBackend,
+      toast,
+      showToast,
+      clearToast,
+      confirmDialog,
+      askConfirm,
+    ],
+  );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }

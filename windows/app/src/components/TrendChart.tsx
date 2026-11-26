@@ -1,13 +1,9 @@
 import { useState } from 'react';
 import { formatCompactTokens, formatInteger, formatUsd } from '../lib/format';
 import type { ResolvedLocale } from '../lib/i18n';
+import type { TrendBarPoint } from '../lib/types';
 
-export interface TrendBarPoint {
-  label: string;
-  tooltipLabel: string;
-  value: number;
-  isFuture?: boolean;
-}
+export type { TrendBarPoint };
 
 export function TrendChart({
   points,
@@ -37,18 +33,21 @@ export function TrendChart({
   const count = points.length;
   const xTickIndices = new Set<number>();
   if (count > 0) {
-    xTickIndices.add(0);
-    xTickIndices.add(count - 1);
-    const step = count <= 7 ? 1 : count <= 14 ? 2 : count === 24 ? 4 : Math.max(1, Math.floor(count / 5));
-    for (let i = step; i < count - 1; i += step) {
-      if (count - 1 - i >= Math.max(1, Math.floor(step / 2))) {
-        xTickIndices.add(i);
+    const maxTicks = Math.min(6, count);
+    if (maxTicks === 1) {
+      xTickIndices.add(0);
+    } else {
+      for (let tIdx = 0; tIdx < maxTicks; tIdx += 1) {
+        const mapped = Math.round((tIdx * (count - 1)) / (maxTicks - 1));
+        xTickIndices.add(mapped);
       }
     }
   }
 
+  const barGap = count > 40 ? 1 : count > 20 ? 2 : 5;
+
   return (
-    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4 }}>
+    <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 4, overflow: 'hidden' }}>
       <div
         style={{
           display: 'flex',
@@ -56,6 +55,7 @@ export function TrendChart({
           gap: 8,
           height,
           position: 'relative',
+          minWidth: 0,
         }}
       >
         {/* Y-Axis labels */}
@@ -87,9 +87,10 @@ export function TrendChart({
             position: 'relative',
             display: 'flex',
             alignItems: 'flex-end',
-            gap: count > 20 ? 3 : 5,
+            gap: barGap,
             paddingTop: 4,
             borderBottom: '1px solid var(--divider)',
+            overflow: 'hidden',
           }}
           onMouseLeave={() => {
             setHoveredIdx(null);
@@ -129,6 +130,7 @@ export function TrendChart({
                 key={`${pt.label}-${idx}`}
                 style={{
                   flex: 1,
+                  minWidth: 0,
                   height: '100%',
                   display: 'flex',
                   alignItems: 'flex-end',
@@ -143,6 +145,7 @@ export function TrendChart({
               >
                 {pct > 0 ? (
                   <div
+                    className="gb-quota-fill"
                     style={{
                       width: '100%',
                       maxWidth: 16,
@@ -150,7 +153,7 @@ export function TrendChart({
                       borderRadius: '4px 4px 1.5px 1.5px',
                       background: isHovered
                         ? 'var(--blue-bright)'
-                        : 'linear-gradient(180deg, #2b86ff 0%, #1565e8 100%)',
+                        : 'linear-gradient(180deg, var(--bar-grad-top) 0%, var(--bar-grad-bottom) 100%)',
                       opacity: hoveredIdx !== null && !isHovered ? 0.62 : 1,
                       transition: 'height 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms ease, background 120ms ease',
                     }}
@@ -179,25 +182,30 @@ export function TrendChart({
         style={{
           display: 'flex',
           alignItems: 'center',
+          justifyContent: 'space-between',
           paddingLeft: 48,
-          gap: count > 20 ? 3 : 5,
+          gap: 4,
           fontSize: 10,
           color: 'var(--text-secondary)',
+          overflow: 'hidden',
         }}
       >
-        {points.map((pt, idx) => (
-          <div
-            key={`x-${idx}`}
-            style={{
-              flex: 1,
-              textAlign: idx === 0 ? 'left' : idx === count - 1 ? 'right' : 'center',
-              whiteSpace: 'nowrap',
-              overflow: 'visible',
-            }}
-          >
-            {xTickIndices.has(idx) ? pt.label : ''}
-          </div>
-        ))}
+        {Array.from(xTickIndices)
+          .sort((a, b) => a - b)
+          .map((idx, pos, arr) => (
+            <span
+              key={`x-${idx}`}
+              style={{
+                maxWidth: 64,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                textAlign: pos === 0 ? 'left' : pos === arr.length - 1 ? 'right' : 'center',
+              }}
+            >
+              {points[idx]?.label ?? ''}
+            </span>
+          ))}
       </div>
     </div>
   );

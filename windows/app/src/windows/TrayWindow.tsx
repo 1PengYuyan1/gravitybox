@@ -32,6 +32,7 @@ import { ToastBanner } from '../components/Toast';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { useApp } from '../context/AppContext';
 import {
+  bucketDailyTrends,
   displayAccountIdentity,
   foldThinkingVariants,
   formatCompactTokens,
@@ -44,7 +45,7 @@ import {
   sortModelsByUsage,
 } from '../lib/format';
 import { formatBarTitle, parseQuotaContract } from '../lib/quota';
-import { normalizeSshEnvironment, sshStateSortOrder } from '../lib/ssh';
+import { normalizeSshEnvironment, sshStateI18nKey, sshStatePillClass, sshStateSortOrder } from '../lib/ssh';
 import { hideTrayWindow, quitApp, setTrayAutohideSuppressed, showMainWindow } from '../lib/tauri';
 import type { FixedUsagePeriodKey, LanguageSetting, UsageSummaryReply } from '../lib/types';
 
@@ -65,15 +66,21 @@ export function TrayWindow() {
     dashboard,
     accounts,
     activeAccountId,
+    autoSwitchConfig,
+    autoSwitchPreview,
     usageByPeriod,
     usageLoading,
     sshEnvironments,
+    remoteSyncing,
     quotaRefreshing,
+    refreshingAccountIds,
     relaunching,
     switchingAccount,
+    maskText,
     fetchUsage,
     refreshAllQuotas,
     refreshSingleAccountQuota,
+    refreshRemoteEnvironments,
     toggleLocalization,
     openAntigravity,
     triggerSafeRelaunch,
@@ -86,7 +93,9 @@ export function TrayWindow() {
   const [tab, setTab] = useState<number>(config.menuSelectedTab ?? 0);
   const [periodIdx, setPeriodIdx] = useState<number>(config.menuUsagePeriod ?? 0);
   const [environmentId, setEnvironmentId] = useState<string>(config.menuUsageEnvironmentId || 'all');
+  const [quotaEnvId, setQuotaEnvId] = useState<string>('local');
   const [scopedUsage, setScopedUsage] = useState<UsageSummaryReply | null>(null);
+  const [scopedKey, setScopedKey] = useState<string>('');
   const [metric, setMetric] = useState<'tokens' | 'requests'>(config.menuTrendMetric ?? 'tokens');
   const [showAllModels, setShowAllModels] = useState(false);
   const [expandedAccountIds, setExpandedAccountIds] = useState<Set<string>>(() => new Set());
@@ -94,8 +103,11 @@ export function TrayWindow() {
   const [hoveredPt, setHoveredPt] = useState<TrendBarPoint | null>(null);
   const moreRef = useRef<HTMLDivElement | null>(null);
   const initializedExpandedRef = useRef(false);
+  const usageRefreshSeqRef = useRef(0);
 
   const period = PERIODS[Math.max(0, Math.min(3, periodIdx))];
+  const targetScopedKey = `${period}|${environmentId}`;
+  const isScopedEnv = Boolean(environmentId && environmentId !== 'all');
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
@@ -107,6 +119,28 @@ export function TrayWindow() {
     () => normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired'),
     [normalizedSshHosts],
   );
+  const selectedQuotaSshHost = useMemo(
+    () => (quotaEnvId !== 'local' ? normalizedSshHosts.find((h) => h.id === quotaEnvId) ?? null : null),
+    [normalizedSshHosts, quotaEnvId],
+  );
+  const unmanagedSshHosts = useMemo(
+    () =>
+      normalizedSshHosts.filter(
+        (h) =>
+          !accounts.some(
+            (a) =>
+              (h.matchedLocalAccountId && a.id === h.matchedLocalAccountId) ||
+              (h.email && a.email.toLowerCase() === h.email.toLowerCase()),
+          ),
+      ),
+    [accounts, normalizedSshHosts],
+  );
+
+  useEffect(() => {
+    if (quotaEnvId !== 'local' && !normalizedSshHosts.some((h) => h.id === quotaEnvId)) {
+      setQuotaEnvId('local');
+    }
+  }, [normalizedSshHosts, quotaEnvId]);
 
   useEffect(() => {
     setTab(config.menuSelectedTab ?? 0);
@@ -123,21 +157,30 @@ export function TrayWindow() {
     }
   }, [accounts, activeAccountId]);
 
+  // VC-P1-33: Single effect drives usage fetch with cancellation + scopedKey guard (zero duplicate IPC on period switch)
   useEffect(() => {
     if (tab !== 0 || !reachable) return;
-    if (!environmentId || environmentId === 'all') {
+    const seq = ++usageRefreshSeqRef.current;
+    if (!isScopedEnv) {
       setScopedUsage(null);
+      setScopedKey('');
       void fetchUsage(period, false);
     } else {
       let active = true;
+      setScopedUsage(null);
+      setScopedKey('');
+      const key = targetScopedKey;
       void fetchUsage(period, false, environmentId).then((res) => {
-        if (active && res) setScopedUsage(res);
+        if (active && usageRefreshSeqRef.current === seq && res) {
+          setScopedUsage(res);
+          setScopedKey(key);
+        }
       });
       return () => {
         active = false;
       };
     }
-  }, [tab, period, environmentId, reachable, fetchUsage]);
+  }, [tab, period, environmentId, isScopedEnv, targetScopedKey, reachable, fetchUsage]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -162,17 +205,11 @@ export function TrayWindow() {
     void updateConfig({ menuSelectedTab: idx });
   };
 
+  // VC-P1-33: Do not duplicate-fire fetchUsage here; unified useEffect handles it
   const selectPeriod = (idx: number) => {
     setPeriodIdx(idx);
     setHoveredPt(null);
     void updateConfig({ menuUsagePeriod: idx });
-    if (!environmentId || environmentId === 'all') {
-      void fetchUsage(PERIODS[idx], false);
-    } else {
-      void fetchUsage(PERIODS[idx], false, environmentId).then((res) => {
-        if (res) setScopedUsage(res);
-      });
-    }
   };
 
   const selectEnvironment = (nextEnv: string) => {
@@ -188,13 +225,20 @@ export function TrayWindow() {
 
   const handleRefresh = () => {
     if (tab === 0) {
-      if (!environmentId || environmentId === 'all') {
+      const seq = ++usageRefreshSeqRef.current;
+      if (!isScopedEnv) {
         void fetchUsage(period, true);
       } else {
+        const key = targetScopedKey;
         void fetchUsage(period, true, environmentId).then((res) => {
-          if (res) setScopedUsage(res);
+          if (usageRefreshSeqRef.current === seq && res) {
+            setScopedUsage(res);
+            setScopedKey(key);
+          }
         });
       }
+    } else if (tab === 1 && selectedQuotaSshHost) {
+      void refreshRemoteEnvironments(selectedQuotaSshHost.id);
     } else if (tab === 1 && activeAccountId) {
       void refreshSingleAccountQuota(activeAccountId);
     } else {
@@ -202,12 +246,24 @@ export function TrayWindow() {
     }
   };
 
-  const isRefreshing = tab === 0 ? Boolean(usageLoading[period]) : quotaRefreshing;
+  // VC-P1-33: Merge single-account refresh spinner state on Tab 1
+  const isRefreshing =
+    tab === 0
+      ? Boolean(usageLoading[period])
+      : tab === 1 && selectedQuotaSshHost
+      ? remoteSyncing
+      : tab === 1 && activeAccountId
+      ? quotaRefreshing || refreshingAccountIds.has(activeAccountId)
+      : quotaRefreshing;
 
-  // Usage tab data
-  const usageReport =
-    !environmentId || environmentId === 'all' ? usageByPeriod[period] : (scopedUsage ?? usageByPeriod[period]);
+  // Usage tab data (VC-P1-33: never fall back to full usageByPeriod[period] or full todayHourly when scoped)
+  const usageReport = isScopedEnv
+    ? scopedKey === targetScopedKey
+      ? scopedUsage
+      : undefined
+    : usageByPeriod[period];
   const usageSummary = usageReport?.summary ?? {};
+  const usageUnavailable = usageSummary.availability === 'unavailable';
   const totalTokens = usageSummary.totalTokens ?? 0;
   const reqCount = usageSummary.requestCount ?? 0;
   const estUsd = usageSummary.estimatedUsd ?? 0;
@@ -215,15 +271,28 @@ export function TrayWindow() {
   const lastScannedAt = usageSummary.lastScannedAt ?? 0;
 
   const modelRows = useMemo(() => {
+    if (usageUnavailable) return [];
     const raw = usageReport?.byModel ?? usageReport?.models ?? [];
     return sortModelsByUsage(foldThinkingVariants(raw)).filter((m) => m.totalTokens > 0 || m.requestCount > 0);
-  }, [usageReport]);
+  }, [usageReport, usageUnavailable]);
   const maxModelTokens = modelRows[0]?.totalTokens ?? 1;
   const visibleModels = showAllModels ? modelRows : modelRows.slice(0, 3);
 
+  const summaryPricedCount = usageSummary.pricedModels ?? usageSummary.priced_models;
+  const summaryUnpricedCount = usageSummary.unpricedModels ?? usageSummary.unpriced_models ?? 0;
+  const displayUnpricedCount = modelRows.filter((m) => !m.priced && !m.partiallyPriced && m.totalTokens > 0).length;
+  const pricedCount =
+    typeof summaryPricedCount === 'number'
+      ? summaryPricedCount
+      : modelRows.filter((m) => m.priced || m.partiallyPriced).length;
+  const isAllUnpriced = (summaryUnpricedCount > 0 || displayUnpricedCount > 0) && pricedCount === 0 && estUsd === 0;
+
+  // VC-P1-24 (PE-03) & VC-P1-33: Bucket long daily trends (>90d monthly, 32..90d weekly); never leak full hourly into SSH scope
   const trendPoints = useMemo<TrendBarPoint[]>(() => {
     if (period === 'today') {
-      const hourly = usageReport?.todayHourly ?? dashboard?.usage?.todayHourly ?? [];
+      const hourly = isScopedEnv
+        ? (usageReport?.todayHourly ?? [])
+        : (usageReport?.todayHourly ?? dashboard?.usage?.todayHourly ?? []);
       const map = new Map<number, { tokens: number; requests: number }>();
       for (const item of hourly) {
         const h = parseHourIndex(item);
@@ -249,16 +318,9 @@ export function TrayWindow() {
       });
     }
     const daily = usageReport?.dailyTrends ?? [];
-    const limit = period === '7d' ? 7 : period === '30d' ? 30 : Math.max(30, daily.length);
-    return daily.slice(-limit).map((d) => ({
-      label: d.date.length >= 10 ? d.date.slice(5) : d.date,
-      tooltipLabel: d.date,
-      value:
-        metric === 'requests'
-          ? Number(d.requestCount ?? d.request_count ?? 0) || 0
-          : Number(d.totalTokens ?? d.total_tokens ?? 0) || 0,
-    }));
-  }, [period, usageReport, dashboard, metric, locale, t]);
+    const sliced = period === '7d' ? daily.slice(-7) : period === '30d' ? daily.slice(-30) : daily;
+    return bucketDailyTrends(sliced, metric);
+  }, [period, isScopedEnv, usageReport, dashboard, metric, locale, t]);
 
   // Quota tab data
   const activeAccount = useMemo(() => {
@@ -269,17 +331,26 @@ export function TrayWindow() {
     return accounts[0] ?? null;
   }, [accounts, activeAccountId]);
 
-  const quotaSource = (activeAccount ?? dashboard?.accounts) as Record<string, unknown> | null;
+  const quotaSource = (
+    selectedQuotaSshHost ? selectedQuotaSshHost.raw : (activeAccount ?? dashboard?.accounts)
+  ) as Record<string, unknown> | null;
   const quotaContract = useMemo(
     () => parseQuotaContract(quotaSource, locale, { compact: true }),
     [quotaSource, locale],
   );
-  const quotaUpdatedTs = Number(
-    activeAccount?.quota_last_updated ??
-      activeAccount?.quotaLastUpdated ??
-      dashboard?.accounts?.quotaLastUpdated ??
-      0,
-  );
+  const quotaUpdatedTs = selectedQuotaSshHost
+    ? selectedQuotaSshHost.quotaLastUpdated
+    : Number(
+        activeAccount?.quota_last_updated ??
+          activeAccount?.quotaLastUpdated ??
+          dashboard?.accounts?.quotaLastUpdated ??
+          0,
+      );
+
+  const recommendedId =
+    autoSwitchConfig.enabled && autoSwitchPreview?.shouldSwitch
+      ? (autoSwitchPreview.account?.id ?? autoSwitchPreview.bestCandidate?.id ?? null)
+      : null;
 
   const translationOn = status.translationEnabled !== false && status.mode !== 'paused';
   const masked = Boolean(config.privacyMaskAccounts);
@@ -310,14 +381,30 @@ export function TrayWindow() {
             <BrandMark size={18} />
             <span style={{ fontSize: 15, fontWeight: 700, letterSpacing: '-0.01em' }}>GravityBox</span>
             {onlineSshHosts.length > 0 && (
-              <span
-                className="gb-pill gb-pill-success"
-                style={{ fontSize: 10, padding: '1px 6px', maxWidth: 108, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              <button
+                type="button"
+                className="gb-pill gb-pill-success gb-focusable"
+                style={{
+                  fontSize: 10,
+                  padding: '1px 6px',
+                  maxWidth: 108,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  cursor: 'pointer',
+                }}
+                title={t('menu_panel.ssh.scope_picker_a11y')}
+                onClick={() => {
+                  selectTab(1);
+                  setQuotaEnvId((cur) =>
+                    cur === 'local' ? (onlineSshHosts[0]?.id ?? 'local') : 'local',
+                  );
+                }}
               >
                 {onlineSshHosts.length === 1
                   ? t('menu_panel.ssh.header_badge_one', { host: onlineSshHosts[0].hostLabel })
                   : t('menu_panel.ssh.header_badge_many', { count: onlineSshHosts.length })}
-              </span>
+              </button>
             )}
           </div>
 
@@ -484,11 +571,11 @@ export function TrayWindow() {
               ))}
             </div>
 
-            {/* Optional SSH Environment Filter (v1.2.0) */}
+            {/* Optional SSH Environment Filter (VC-P1-27: +N compact dropdown for >2 SSH hosts) */}
             {normalizedSshHosts.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 5, overflowX: 'auto' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                 <Server size={11} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
-                <div className="gb-segmented" role="tablist" aria-label={t('menu_panel.env.a11y')}>
+                <div className="gb-segmented" role="tablist" aria-label={t('menu_panel.env.a11y')} style={{ minWidth: 0, overflow: 'hidden' }}>
                   <button
                     type="button"
                     className={`gb-segmented-btn ${environmentId === 'all' ? 'active' : ''}`}
@@ -509,14 +596,40 @@ export function TrayWindow() {
                     <button
                       key={host.id}
                       type="button"
+                      title={host.hostLabel}
                       className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
-                      style={{ height: 21, padding: '0 7px', fontSize: 10.5 }}
+                      style={{
+                        height: 21,
+                        padding: '0 7px',
+                        fontSize: 10.5,
+                        maxWidth: 94,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
                       onClick={() => selectEnvironment(host.id)}
                     >
                       {host.hostLabel}
                     </button>
                   ))}
                 </div>
+                {normalizedSshHosts.length > 2 && (
+                  <select
+                    className="gb-select"
+                    style={{ height: 21, fontSize: 10.5, padding: '0 5px', maxWidth: 82 }}
+                    aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 2 })}
+                    value={normalizedSshHosts.slice(2).some((h) => h.id === environmentId) ? environmentId : ''}
+                    onChange={(e) => {
+                      if (e.target.value) selectEnvironment(e.target.value);
+                    }}
+                  >
+                    <option value="">+{normalizedSshHosts.length - 2}</option>
+                    {normalizedSshHosts.slice(2).map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.hostLabel}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
             )}
 
@@ -528,7 +641,7 @@ export function TrayWindow() {
                   <span>{t('menu_panel.tile.tokens')}</span>
                 </div>
                 <div className="tabular" style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, marginTop: 4 }}>
-                  {formatCompactTokens(totalTokens, locale, true)}
+                  {usageUnavailable ? '—' : formatCompactTokens(totalTokens, locale, true)}
                 </div>
               </div>
 
@@ -538,7 +651,7 @@ export function TrayWindow() {
                   <span>{t('menu_panel.tile.requests')}</span>
                 </div>
                 <div className="tabular" style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, marginTop: 4 }}>
-                  {formatInteger(reqCount, locale)}
+                  {usageUnavailable ? '—' : formatInteger(reqCount, locale)}
                 </div>
               </div>
 
@@ -548,7 +661,7 @@ export function TrayWindow() {
                   <span>{t('menu_panel.tile.cost')}</span>
                 </div>
                 <div className="tabular" style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, marginTop: 4 }}>
-                  {formatUsd(estUsd)}
+                  {usageUnavailable ? '—' : isAllUnpriced ? t('menu_panel.usage.unpriced') : formatUsd(estUsd)}
                 </div>
               </div>
 
@@ -558,10 +671,16 @@ export function TrayWindow() {
                   <span>{t('menu_panel.tile.cache')}</span>
                 </div>
                 <div className="tabular" style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.2, marginTop: 4 }}>
-                  {cacheHit.toFixed(1)}%
+                  {usageUnavailable ? '—' : `${cacheHit.toFixed(1)}%`}
                 </div>
               </div>
             </div>
+
+            {usageUnavailable && (
+              <div style={{ fontSize: 11, color: 'var(--warning)', padding: '0 2px' }}>
+                {t('menu_panel.usage.db_unavailable')}
+              </div>
+            )}
 
             {/* Trend Card */}
             <div className="gb-tray-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -716,21 +835,100 @@ export function TrayWindow() {
           </div>
         )}
 
-        {/* TAB 1: QUOTA */}
+        {/* TAB 1: QUOTA (VC-P1-27: SSH environment switcher) */}
         {tab === 1 && (
           <div className="gb-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-            {activeAccount || dashboard?.accounts?.activeEmail ? (
+            {normalizedSshHosts.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                <Server size={11} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                <div
+                  className="gb-segmented"
+                  role="tablist"
+                  aria-label={t('menu_panel.ssh.scope_picker_a11y')}
+                  style={{ minWidth: 0, overflow: 'hidden' }}
+                >
+                  <button
+                    type="button"
+                    className={`gb-segmented-btn ${quotaEnvId === 'local' ? 'active' : ''}`}
+                    style={{ height: 21, padding: '0 7px', fontSize: 10.5 }}
+                    onClick={() => setQuotaEnvId('local')}
+                  >
+                    {t('menu_panel.ssh.scope_local')}
+                  </button>
+                  {normalizedSshHosts.slice(0, 2).map((host) => (
+                    <button
+                      key={host.id}
+                      type="button"
+                      title={host.hostLabel}
+                      className={`gb-segmented-btn ${quotaEnvId === host.id ? 'active' : ''}`}
+                      style={{
+                        height: 21,
+                        padding: '0 7px',
+                        fontSize: 10.5,
+                        maxWidth: 100,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                      onClick={() => setQuotaEnvId(host.id)}
+                    >
+                      {host.hostLabel}
+                    </button>
+                  ))}
+                </div>
+                {normalizedSshHosts.length > 2 && (
+                  <select
+                    className="gb-select"
+                    style={{ height: 21, fontSize: 10.5, padding: '0 5px', maxWidth: 86 }}
+                    aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 2 })}
+                    value={normalizedSshHosts.slice(2).some((h) => h.id === quotaEnvId) ? quotaEnvId : ''}
+                    onChange={(e) => {
+                      if (e.target.value) setQuotaEnvId(e.target.value);
+                    }}
+                  >
+                    <option value="">+{normalizedSshHosts.length - 2}</option>
+                    {normalizedSshHosts.slice(2).map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.hostLabel}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+
+            {selectedQuotaSshHost || activeAccount || dashboard?.accounts?.activeEmail ? (
               <>
                 {(() => {
-                  const activeIdentity = displayAccountIdentity(
-                    activeAccount?.name ?? dashboard?.accounts?.activeName,
-                    activeAccount?.email ?? dashboard?.accounts?.activeEmail,
+                  const activeIdentity = selectedQuotaSshHost
+                    ? displayAccountIdentity(
+                        selectedQuotaSshHost.name,
+                        selectedQuotaSshHost.email,
+                        locale,
+                        masked,
+                      )
+                    : displayAccountIdentity(
+                        activeAccount?.name ?? dashboard?.accounts?.activeName,
+                        activeAccount?.email ?? dashboard?.accounts?.activeEmail,
+                        locale,
+                        masked,
+                      );
+                  const displayTitle = selectedQuotaSshHost
+                    ? selectedQuotaSshHost.email || selectedQuotaSshHost.name
+                      ? activeIdentity.name
+                      : selectedQuotaSshHost.hostLabel
+                    : activeIdentity.name;
+                  const displaySub = selectedQuotaSshHost
+                    ? activeIdentity.email || t('ssh.context.remote_readonly_badge')
+                    : activeIdentity.email;
+                  const displayTier = normalizeTier(
+                    selectedQuotaSshHost
+                      ? selectedQuotaSshHost.tier
+                      : (activeAccount?.subscription_tier ?? dashboard?.accounts?.activeTier),
                     locale,
-                    masked,
                   );
                   return (
                     <div className="gb-tray-card" style={{ padding: '11px 12px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
                         <span
                           key={`tray-name-${masked ? 'm' : 'p'}`}
                           className="gb-privacy-text-fade"
@@ -742,14 +940,18 @@ export function TrayWindow() {
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {activeIdentity.name}
+                          {displayTitle}
                         </span>
-                        <TierBadge
-                          tier={normalizeTier(
-                            activeAccount?.subscription_tier ?? dashboard?.accounts?.activeTier,
-                            locale,
-                          )}
-                        />
+                        <TierBadge tier={displayTier} />
+                        {selectedQuotaSshHost && (
+                          <span
+                            className={`gb-pill gb-pill-truncate ${sshStatePillClass(selectedQuotaSshHost.state)}`}
+                            style={{ maxWidth: 120 }}
+                            title={selectedQuotaSshHost.hostLabel}
+                          >
+                            {t(sshStateI18nKey(selectedQuotaSshHost.state))}
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="gb-btn gb-privacy-eye-btn gb-icon-btn"
@@ -780,8 +982,13 @@ export function TrayWindow() {
                           whiteSpace: 'nowrap',
                         }}
                       >
-                        {activeIdentity.email}
+                        {displaySub}
                       </div>
+                      {selectedQuotaSshHost?.lastError && (
+                        <div style={{ fontSize: 11, color: 'var(--warning)', marginTop: 4 }}>
+                          {maskText(selectedQuotaSshHost.lastError)}
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
@@ -840,12 +1047,17 @@ export function TrayWindow() {
           </div>
         )}
 
-        {/* TAB 2: ACCOUNTS */}
+        {/* TAB 2: ACCOUNTS (VC-P1-27: recommended badge, auth/refresh alerts, local-only hint & unmanaged SSH entry) */}
         {tab === 2 && (
           <div className="gb-fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                 <span style={{ fontSize: 12.5, fontWeight: 600 }}>{t('menu_panel.accounts.section_title')}</span>
+                {normalizedSshHosts.length > 0 && (
+                  <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                    {t('menu_panel.accounts.local_only_note')}
+                  </span>
+                )}
                 <button
                   type="button"
                   className="gb-btn gb-privacy-eye-btn gb-icon-btn"
@@ -863,7 +1075,7 @@ export function TrayWindow() {
                   </span>
                 </button>
               </div>
-              <span className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              <span className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', flexShrink: 0 }}>
                 {t('menu_panel.accounts.count', { count: accounts.length })}
               </span>
             </div>
@@ -875,11 +1087,14 @@ export function TrayWindow() {
             ) : (
               accounts.map((acc) => {
                 const isActive = acc.id === activeAccountId;
+                const isRecommended = acc.id === recommendedId && !isActive;
+                const needsAuth = acc.credentialReadiness?.state === 'needs_authorization';
                 const expanded = expandedAccountIds.has(acc.id);
                 const contract = parseQuotaContract(acc as Record<string, unknown>, locale, { compact: true });
                 const tier = normalizeTier(acc.subscription_tier, locale);
                 const updatedTs = Number(acc.quota_last_updated ?? acc.quotaLastUpdated ?? 0);
                 const identity = displayAccountIdentity(acc.name, acc.email, locale, masked);
+                const singleRefreshing = quotaRefreshing || refreshingAccountIds.has(acc.id);
 
                 return (
                   <div
@@ -910,11 +1125,21 @@ export function TrayWindow() {
                         <Circle size={16} style={{ color: 'var(--text-tertiary)', flexShrink: 0 }} />
                       )}
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                           <span style={{ fontSize: 13.5, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {identity.name}
                           </span>
                           <TierBadge tier={tier} />
+                          {isRecommended && (
+                            <span className="gb-pill gb-pill-success" style={{ height: 18, fontSize: 9.5 }}>
+                              {t('menu_panel.account_card.recommended')}
+                            </span>
+                          )}
+                          {(needsAuth || acc.quota_refresh_error) && !expanded && (
+                            <span className="gb-pill gb-pill-warning" style={{ height: 18, fontSize: 9.5 }}>
+                              !
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {identity.email}
@@ -944,6 +1169,16 @@ export function TrayWindow() {
                             )),
                           )}
                         </div>
+                        {needsAuth && (
+                          <div style={{ fontSize: 11, color: 'var(--warning)' }}>
+                            {t('menu_panel.quota.reauth_needed')}
+                          </div>
+                        )}
+                        {acc.quota_refresh_error && (
+                          <div style={{ fontSize: 11, color: 'var(--warning)' }}>
+                            {maskText(acc.quota_refresh_error)}
+                          </div>
+                        )}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 2 }}>
                           <span className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                             {updatedTs > 0 ? t('common.updated_at', { time: formatShortTime(updatedTs) }) : ''}
@@ -952,10 +1187,11 @@ export function TrayWindow() {
                             <button
                               type="button"
                               className="gb-btn gb-btn-sm"
-                              disabled={!reachable || quotaRefreshing}
+                              disabled={!reachable || singleRefreshing}
                               onClick={() => void refreshSingleAccountQuota(acc.id)}
                             >
-                              {t('common.refresh_quota')}
+                              {singleRefreshing && <RotateCw size={10.5} className="gb-spin" />}
+                              <span>{t('common.refresh_quota')}</span>
                             </button>
                           ) : (
                             <button
@@ -975,6 +1211,65 @@ export function TrayWindow() {
                   </div>
                 );
               })
+            )}
+
+            {/* Unmanaged SSH remote hosts entry (VC-P1-27) */}
+            {unmanagedSshHosts.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    {t('accounts.ssh.remote_section_header')}
+                  </span>
+                  <span className="gb-pill gb-pill-neutral" style={{ height: 17, fontSize: 9.5 }}>
+                    {t('accounts.ssh.remote_section_readonly_note')}
+                  </span>
+                </div>
+                {unmanagedSshHosts.map((host) => {
+                  const hostId = displayAccountIdentity(host.name, host.email, locale, masked);
+                  return (
+                    <button
+                      key={host.id || host.hostLabel}
+                      type="button"
+                      className="gb-tray-card gb-focusable"
+                      style={{
+                        width: '100%',
+                        textAlign: 'left',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '8px 10px',
+                        color: 'inherit',
+                        fontFamily: 'inherit',
+                      }}
+                      title={host.hostLabel}
+                      onClick={() => {
+                        setQuotaEnvId(host.id);
+                        selectTab(1);
+                      }}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <Server size={12} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                          <span style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {host.hostLabel}
+                          </span>
+                          <span className={`gb-pill ${sshStatePillClass(host.state)}`} style={{ height: 17, fontSize: 9.5 }}>
+                            {t(sshStateI18nKey(host.state))}
+                          </span>
+                        </div>
+                        {host.email && (
+                          <div style={{ fontSize: 10.5, color: 'var(--text-secondary)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {hostId.email}
+                          </div>
+                        )}
+                      </div>
+                      <ArrowUpRight size={13} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
@@ -1004,18 +1299,21 @@ export function TrayWindow() {
         </button>
       </footer>
 
-      <ToastBanner toast={toast} onClose={clearToast} />
+      <ToastBanner toast={toast} onClose={clearToast} maskText={maskText} />
 
       <Modal
         open={Boolean(confirmDialog)}
         onClose={() => confirmDialog?.resolve(false)}
         maxWidth={370}
+        ariaLabelledBy="gb-tray-confirm-title"
       >
         {confirmDialog && (
           <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <h4 style={{ margin: 0, fontSize: 14.5, fontWeight: 700 }}>{confirmDialog.title}</h4>
+            <h4 id="gb-tray-confirm-title" style={{ margin: 0, fontSize: 14.5, fontWeight: 700 }}>
+              {maskText(confirmDialog.title)}
+            </h4>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45, whiteSpace: 'pre-line' }}>
-              {confirmDialog.body}
+              {maskText(confirmDialog.body)}
             </div>
             <div className="gb-divider" />
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

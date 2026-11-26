@@ -6,7 +6,7 @@ export interface DonutSlice {
   color: string;
 }
 
-export const DONUT_PALETTE = [
+export const DONUT_PALETTE_LIGHT = [
   '#2563eb',
   '#0d9488',
   '#7c3aed',
@@ -14,6 +14,21 @@ export const DONUT_PALETTE = [
   '#4f46e5',
   '#db2777',
 ];
+
+export const DONUT_PALETTE_DARK = [
+  '#60a5fa',
+  '#2dd4bf',
+  '#a78bfa',
+  '#fbbf24',
+  '#818cf8',
+  '#f472b6',
+];
+
+export const DONUT_PALETTE = DONUT_PALETTE_LIGHT;
+
+export function getDonutPalette(isDark: boolean): string[] {
+  return isDark ? DONUT_PALETTE_DARK : DONUT_PALETTE_LIGHT;
+}
 
 export function DonutChart({
   slices,

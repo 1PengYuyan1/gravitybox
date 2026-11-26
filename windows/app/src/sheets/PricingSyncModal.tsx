@@ -23,7 +23,7 @@ export function PricingSyncModal({
   initialPayload?: PricingPayload | null;
   onClose: () => void;
 }) {
-  const { t, fetchDashboard, fetchUsage, showToast } = useApp();
+  const { t, fetchDashboard, fetchUsage, showToast, maskText } = useApp();
   const [payload, setPayload] = useState<PricingPayload | null>(initialPayload ?? null);
   const [checking, setChecking] = useState(false);
   const [retiredExpanded, setRetiredExpanded] = useState(false);
@@ -215,7 +215,7 @@ export function PricingSyncModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} maxWidth={650}>
+    <Modal open={open} onClose={onClose} maxWidth={650} ariaLabelledBy="gb-pricing-sync-title">
       <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12, maxHeight: '85vh' }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -233,10 +233,10 @@ export function PricingSyncModal({
               {payload?.synced ? <CheckCircle2 size={16} /> : <DollarSign size={16} />}
             </div>
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 16, fontWeight: 700 }}>{t('pricing_sheet.title')}</div>
+              <div id="gb-pricing-sync-title" style={{ fontSize: 16, fontWeight: 700 }}>{t('pricing_sheet.title')}</div>
               <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 1 }}>
                 {payload?.error
-                  ? t('pricing_sheet.check_hint', { error: payload.error })
+                  ? t('pricing_sheet.check_hint', { error: maskText(payload.error) })
                   : healedRecords > 0
                   ? t('pricing_sheet.healed_sub', { count: healedRecords })
                   : payload?.synced

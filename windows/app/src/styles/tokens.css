@@ -52,6 +52,15 @@
   --tray-footer: rgba(255, 255, 255, 0.42);
   --scrollbar-thumb: rgba(0, 0, 0, 0.18);
   --scrollbar-thumb-hover: rgba(0, 0, 0, 0.30);
+  --tier-ultra-bg: rgba(124, 58, 237, 0.11);
+  --tier-ultra-text: #6d28d9;
+  --tier-ultra-border: rgba(124, 58, 237, 0.28);
+  --bar-grad-top: #2b86ff;
+  --bar-grad-bottom: #1565e8;
+  --quota-low: #c62828;
+  --quota-warn: #b45309;
+  --weekly-other: #d97706;
+  --weekly-mixed: #a1a1aa;
 }
 
 [data-theme="dark"] {
@@ -107,4 +116,13 @@
   --tray-footer: rgba(255, 255, 255, 0.035);
   --scrollbar-thumb: rgba(255, 255, 255, 0.18);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.30);
+  --tier-ultra-bg: rgba(167, 139, 250, 0.16);
+  --tier-ultra-text: #c4b5fd;
+  --tier-ultra-border: rgba(167, 139, 250, 0.36);
+  --bar-grad-top: #60a5fa;
+  --bar-grad-bottom: #3b82f6;
+  --quota-low: #fb7185;
+  --quota-warn: #fbbf24;
+  --weekly-other: #f59e0b;
+  --weekly-mixed: #71717a;
 }

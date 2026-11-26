@@ -1,12 +1,22 @@
 import modelCatalogJson from '@root-assets/model-catalog.json';
-import type { ModelUsageRaw } from './types';
+import type { DailyTrendRaw, ModelUsageRaw, TrendBarPoint } from './types';
 import { translate, type ResolvedLocale } from './i18n';
 
 const CATALOG_NAMES: Record<string, string> =
   ((modelCatalogJson as { names?: Record<string, string> })?.names) ?? {};
 
 const STANDALONE_GEMINI_RE = /^gemini-((?:3\.[5-9]|[4-9](?:\.[0-9]+)?))-([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$/i;
-const THINKING_SUFFIX_RE = /(?:-(?:tiered|extra-high|extra-low|xhigh|extra|high|medium|low|minimal|thinking|max))+$/i;
+const THINKING_SUFFIX_RE =
+  /(?:-(?:tiered|extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|thinking|max))+$/i;
+
+const INT_FORMATTERS: Record<ResolvedLocale, Intl.NumberFormat> = {
+  'zh-Hans': new Intl.NumberFormat('zh-CN'),
+  en: new Intl.NumberFormat('en-US'),
+};
+const USD_LARGE_FORMATTER = new Intl.NumberFormat('en-US', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 
 const EFFORT_SET = new Set([
   'high', 'medium', 'low', 'extra low', 'extra-low',
@@ -109,7 +119,7 @@ export function inferredBrands(title: string): Array<'gemini' | 'claude' | 'open
 
 export function formatInteger(value: number, locale: ResolvedLocale): string {
   const n = Number.isFinite(value) ? Math.round(value) : 0;
-  return new Intl.NumberFormat(locale === 'en' ? 'en-US' : 'zh-CN').format(n);
+  return (INT_FORMATTERS[locale] ?? INT_FORMATTERS['zh-Hans']).format(n);
 }
 
 export function formatCompactTokens(count: number, locale: ResolvedLocale, formatSmallWithLocale = false): string {
@@ -135,7 +145,7 @@ export function formatUsd(value: number): string {
   if (value < 0.001) return '<$0.001';
   if (value < 0.01) return `$${value.toFixed(3)}`;
   if (value >= 1000) {
-    return '$' + new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+    return '$' + USD_LARGE_FORMATTER.format(value);
   }
   return `$${value.toFixed(2)}`;
 }
@@ -156,6 +166,9 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatShortDateTime(timestampSecOrMs: number | Date): string {
+  if (typeof timestampSecOrMs === 'number' && (!Number.isFinite(timestampSecOrMs) || timestampSecOrMs <= 0)) {
+    return '';
+  }
   const d = timestampSecOrMs instanceof Date
     ? timestampSecOrMs
     : new Date(timestampSecOrMs < 1e11 ? timestampSecOrMs * 1000 : timestampSecOrMs);
@@ -165,6 +178,72 @@ export function formatShortDateTime(timestampSecOrMs: number | Date): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${mm}-${dd} ${hh}:${min}`;
+}
+
+export function formatFullDateTime(timestampSecOrMs: number | Date): string {
+  if (typeof timestampSecOrMs === 'number' && (!Number.isFinite(timestampSecOrMs) || timestampSecOrMs <= 0)) {
+    return '';
+  }
+  const d = timestampSecOrMs instanceof Date
+    ? timestampSecOrMs
+    : new Date(timestampSecOrMs < 1e11 ? timestampSecOrMs * 1000 : timestampSecOrMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const yyyy = String(d.getFullYear());
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  const sec = String(d.getSeconds()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}`;
+}
+
+export function bucketDailyTrends(
+  daily: DailyTrendRaw[],
+  metric: 'tokens' | 'requests' | 'cost',
+): TrendBarPoint[] {
+  const valOf = (d: DailyTrendRaw): number =>
+    metric === 'requests'
+      ? Number(d.requestCount ?? d.request_count ?? 0) || 0
+      : metric === 'cost'
+      ? Number(d.estimatedUsd ?? d.estimated_usd ?? 0) || 0
+      : Number(d.totalTokens ?? d.total_tokens ?? 0) || 0;
+
+  if (daily.length > 90) {
+    const map = new Map<string, number>();
+    const order: string[] = [];
+    for (const d of daily) {
+      const monthKey = d.date.slice(0, 7);
+      if (!map.has(monthKey)) order.push(monthKey);
+      map.set(monthKey, (map.get(monthKey) ?? 0) + valOf(d));
+    }
+    return order.map((m) => ({
+      label: m.length >= 7 ? m.slice(2) : m,
+      tooltipLabel: m,
+      value: map.get(m) ?? 0,
+    }));
+  }
+
+  if (daily.length > 31) {
+    const buckets: TrendBarPoint[] = [];
+    for (let i = 0; i < daily.length; i += 7) {
+      const slice = daily.slice(i, i + 7);
+      const first = slice[0].date;
+      const last = slice[slice.length - 1].date;
+      const sum = slice.reduce((acc, item) => acc + valOf(item), 0);
+      buckets.push({
+        label: first.length >= 10 ? first.slice(5) : first,
+        tooltipLabel: first === last ? first : `${first} ~ ${last}`,
+        value: sum,
+      });
+    }
+    return buckets;
+  }
+
+  return daily.map((d) => ({
+    label: d.date.length >= 10 ? d.date.slice(5) : d.date,
+    tooltipLabel: d.date,
+    value: valOf(d),
+  }));
 }
 
 export function formatShortTime(timestampSecOrMs: number | Date): string {
@@ -485,6 +564,7 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     anyExpired: boolean;
     pricingStatus: string;
     medianOutputTps: number | null;
+    bestSpeedSampleCount: number;
     speedSampleCount: number;
   }>();
 
@@ -528,8 +608,9 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       if ((!existing.pricingStatus || existing.pricingStatus === 'unpriced') && status && status !== 'unpriced') {
         existing.pricingStatus = status;
       }
-      if (tps !== null && (existing.medianOutputTps === null || sampleCount > existing.speedSampleCount)) {
+      if (tps !== null && (existing.medianOutputTps === null || sampleCount > existing.bestSpeedSampleCount)) {
         existing.medianOutputTps = tps;
+        existing.bestSpeedSampleCount = sampleCount;
       }
       existing.speedSampleCount += sampleCount;
     } else {
@@ -550,6 +631,7 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
         anyExpired: itemExpired,
         pricingStatus: status,
         medianOutputTps: tps,
+        bestSpeedSampleCount: tps !== null ? sampleCount : -1,
         speedSampleCount: sampleCount,
       });
     }

@@ -13,6 +13,7 @@ export function ToggleSwitch({
     <button
       type="button"
       role="switch"
+      className="gb-switch"
       aria-checked={checked}
       aria-label={ariaLabel}
       disabled={disabled}
@@ -33,6 +34,7 @@ export function ToggleSwitch({
       }}
     >
       <span
+        className="gb-switch-thumb"
         style={{
           width: 18,
           height: 18,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   DollarSign,
@@ -63,6 +63,7 @@ export function SettingsPage() {
     setLanguage,
     themeMode,
     setThemeMode,
+    appInfo,
     reachable,
     status,
     maintenanceScan,
@@ -70,6 +71,7 @@ export function SettingsPage() {
     sshEnvironments,
     remoteSyncing,
     relaunching,
+    maskText,
     toggleLocalization,
     toggleHud,
     fetchMaintenanceScan,
@@ -151,15 +153,24 @@ export function SettingsPage() {
       : t('settings.storage.default_subtitle');
 
   const antigravityRunning =
+    appInfo?.antigravity?.running === true ||
     status.mode === 'connected' ||
     status.mode === 'adaptive' ||
     status.mode === 'waiting-window' ||
     status.mode === 'debug-port-missing' ||
     status.mode === 'paused';
 
+  const prevRunningRef = useRef(antigravityRunning);
+  useEffect(() => {
+    if (prevRunningRef.current && !antigravityRunning) {
+      setProxyDirtyRelaunch(false);
+    }
+    prevRunningRef.current = antigravityRunning;
+  }, [antigravityRunning]);
+
   const proxyStatus = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active'; showRelaunch: boolean }>(() => {
     if (proxyError) {
-      return { text: proxyError, tone: 'warning', showRelaunch: false };
+      return { text: maskText(proxyError), tone: 'warning', showRelaunch: false };
     }
     if (proxyModeDraft === 'off') {
       return {
@@ -188,14 +199,22 @@ export function SettingsPage() {
     }
     if (redactedEffective) {
       if (antigravityRunning) {
-        const key = proxyDirtyRelaunch
-          ? proxyModeDraft === 'manual'
+        const runtimeState = proxyInfo?.runningState;
+        // VC-P1-28: Never report fake green unless host/backend explicitly confirms runningState === 'matched'
+        if (!proxyDirtyRelaunch && runtimeState === 'matched') {
+          return {
+            text: t('settings.proxy.status.matched', { url: redactedEffective }),
+            tone: 'active',
+            showRelaunch: false,
+          };
+        }
+        const key =
+          proxyModeDraft === 'manual'
             ? 'settings.proxy.status.missing_manual'
-            : 'settings.proxy.status.missing_system'
-          : 'settings.proxy.status.matched';
+            : 'settings.proxy.status.missing_system';
         return {
           text: t(key, { url: redactedEffective }),
-          tone: proxyDirtyRelaunch ? 'warning' : 'active',
+          tone: 'warning',
           showRelaunch: true,
         };
       }
@@ -210,7 +229,7 @@ export function SettingsPage() {
       tone: 'muted',
       showRelaunch: false,
     };
-  }, [antigravityRunning, proxyDirtyRelaunch, proxyError, proxyInfo, proxyManualInput, proxyModeDraft, t]);
+  }, [antigravityRunning, maskText, proxyDirtyRelaunch, proxyError, proxyInfo, proxyManualInput, proxyModeDraft, t]);
 
   const handleProxyModeChange = async (nextMode: ProxyMode) => {
     setProxyModeDraft(nextMode);
@@ -334,6 +353,7 @@ export function SettingsPage() {
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
+              aria-label={t('settings.language.title')}
               value={languageSetting}
               onChange={(e) => void setLanguage(e.target.value as LanguageSetting)}
             >
@@ -367,6 +387,7 @@ export function SettingsPage() {
               checked={translationOn}
               disabled={!reachable || status.mode === 'unsupported'}
               onChange={(next) => void toggleLocalization(next)}
+              ariaLabel={locale === 'en' ? 'Interface Hot-Localization' : '界面热汉化'}
             />
           </div>
 
@@ -506,10 +527,11 @@ export function SettingsPage() {
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
+              aria-label={locale === 'en' ? 'Appearance Theme' : '外观主题'}
               value={themeMode}
               onChange={(e) => void setThemeMode(e.target.value as ThemeMode)}
             >
-              <option value="system">{locale === 'en' ? 'Follow System' : '跟随系统'}</option>
+              <option value="system">{t('language.system')}</option>
               <option value="light">{locale === 'en' ? 'Light' : '浅色'}</option>
               <option value="dark">{locale === 'en' ? 'Dark' : '深色'}</option>
             </select>
@@ -540,6 +562,7 @@ export function SettingsPage() {
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
+              aria-label={t('settings.refresh.title')}
               value={config.quotaRefreshMinutes}
               onChange={(e) => void updateConfig({ quotaRefreshMinutes: Number(e.target.value) })}
             >
@@ -691,6 +714,8 @@ export function SettingsPage() {
                       type="button"
                       className="gb-btn gb-btn-ghost gb-btn-sm"
                       disabled={!reachable || remoteSyncing}
+                      title={t('common.refresh')}
+                      aria-label={`${t('common.refresh')} ${host.hostLabel}`}
                       onClick={() => void refreshRemoteEnvironments(host.id)}
                     >
                       <RotateCw size={11} className={remoteSyncing ? 'gb-spin' : undefined} />

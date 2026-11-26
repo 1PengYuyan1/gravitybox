@@ -13,17 +13,31 @@ export function RenameAccountModal({
 }) {
   const { t, locale, config, fetchAccounts, showToast } = useApp();
   const [name, setName] = useState('');
+  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const masked = Boolean(config.privacyMaskAccounts);
+
   useEffect(() => {
-    if (account) setName(account.name ?? '');
+    setDirty(false);
+    setName(account?.name ?? '');
   }, [account]);
 
+  const inputValue = masked && !dirty ? '' : name;
+  const maskedPlaceholder =
+    masked && account
+      ? displayAccountIdentity(account.name, account.email, locale, true).name ||
+        t('accounts.rename.placeholder')
+      : t('accounts.rename.placeholder');
   const trimmed = name.trim();
-  const canSave = Boolean(account) && trimmed.length <= 80 && trimmed !== (account?.name ?? '').trim();
+  const canSave =
+    Boolean(account) &&
+    (!masked || dirty) &&
+    trimmed.length <= 80 &&
+    trimmed !== (account?.name ?? '').trim();
 
   const handleSave = async () => {
-    if (!account || !canSave) return;
+    if (!account || !canSave || saving) return;
     setSaving(true);
     try {
       await backendRequest({ command: 'account_rename', id: account.id, name: trimmed });
@@ -37,13 +51,22 @@ export function RenameAccountModal({
   };
 
   return (
-    <Modal open={Boolean(account)} onClose={onClose} maxWidth={390}>
+    <Modal
+      open={Boolean(account)}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
+      maxWidth={390}
+      ariaLabelledBy="gb-rename-account-title"
+    >
       <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div>
-          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>{t('accounts.rename.title')}</h3>
+          <h3 id="gb-rename-account-title" style={{ margin: 0, fontSize: 15, fontWeight: 700 }}>
+            {t('accounts.rename.title')}
+          </h3>
           <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 3 }}>
             {account
-              ? displayAccountIdentity(account.name, account.email, locale, Boolean(config.privacyMaskAccounts)).email
+              ? displayAccountIdentity(account.name, account.email, locale, masked).email
               : ''}
           </div>
         </div>
@@ -51,18 +74,23 @@ export function RenameAccountModal({
           type="text"
           className="gb-input"
           style={{ width: '100%', height: 32 }}
+          aria-label={t('accounts.rename.a11y')}
           maxLength={80}
-          placeholder={t('accounts.rename.placeholder')}
-          value={name}
+          placeholder={maskedPlaceholder}
+          value={inputValue}
+          disabled={saving}
           autoFocus
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setDirty(true);
+            setName(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && canSave) void handleSave();
           }}
         />
         <div className="gb-divider" />
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="gb-btn" onClick={onClose}>
+          <button type="button" className="gb-btn" disabled={saving} onClick={onClose}>
             {t('common.cancel')}
           </button>
           <button

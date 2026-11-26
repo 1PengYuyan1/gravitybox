@@ -64,6 +64,7 @@ export function AccountsPage() {
     switchingAccount,
     sshEnvironments,
     remoteSyncing,
+    maskText,
     fetchAccounts,
     fetchAutoSwitch,
     refreshAllQuotas,
@@ -84,12 +85,33 @@ export function AccountsPage() {
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
+  const prevCollapsedPrefRef = useRef<boolean | null>(null);
+  const knownAccountIdsRef = useRef<Set<string>>(new Set());
 
+  // VC-P2-35: Only bulk-reset collapse state when config.accountsCollapsed flips; keep manually expanded cards when accounts change
   useEffect(() => {
-    if (config.accountsCollapsed && accounts.length > 0) {
-      setCollapsedIds(new Set(accounts.map((a) => a.id)));
+    const pref = Boolean(config.accountsCollapsed);
+    const currentIds = new Set(accounts.map((a) => a.id));
+    if (prevCollapsedPrefRef.current !== pref) {
+      prevCollapsedPrefRef.current = pref;
+      knownAccountIdsRef.current = currentIds;
+      setCollapsedIds(pref ? new Set(currentIds) : new Set());
+      return;
     }
-  }, [config.accountsCollapsed, accounts.length]);
+    setCollapsedIds((prev) => {
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (currentIds.has(id) || id.startsWith('ssh:')) next.add(id);
+      }
+      if (pref) {
+        for (const a of accounts) {
+          if (!knownAccountIdsRef.current.has(a.id)) next.add(a.id);
+        }
+      }
+      knownAccountIdsRef.current = currentIds;
+      return next;
+    });
+  }, [config.accountsCollapsed, accounts]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -293,7 +315,7 @@ export function AccountsPage() {
       ? (autoSwitchPreview.account?.id ?? autoSwitchPreview.bestCandidate?.id ?? null)
       : null;
 
-  const monitoredLabel = monitoredModelDisplayName(autoSwitchConfig.monitored_model, locale);
+  const monitoredLabel = monitoredModelDisplayName(autoSwitchConfig.monitored_model, locale, accounts);
 
   const masked = Boolean(config.privacyMaskAccounts);
 
@@ -320,6 +342,36 @@ export function AccountsPage() {
       .map((env) => normalizeSshEnvironment(env, fallback))
       .sort((a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel));
   }, [sshEnvironments, t]);
+
+  // VC-P2-33: Merge matched SSH hosts onto local account cards; keep only unmanaged SSH hosts in bottom read-only section
+  const { sshByLocalId, unmanagedSshHosts } = useMemo(() => {
+    const byLocal = new Map<string, ReturnType<typeof normalizeSshEnvironment>[]>();
+    const unmanaged: ReturnType<typeof normalizeSshEnvironment>[] = [];
+    for (const host of normalizedSshHosts) {
+      const local = accounts.find(
+        (a) =>
+          (host.matchedLocalAccountId && a.id === host.matchedLocalAccountId) ||
+          (host.email && a.email.toLowerCase() === host.email.toLowerCase()),
+      );
+      if (local) {
+        const list = byLocal.get(local.id) ?? [];
+        list.push(host);
+        byLocal.set(local.id, list);
+      } else {
+        unmanaged.push(host);
+      }
+    }
+    return { sshByLocalId: byLocal, unmanagedSshHosts: unmanaged };
+  }, [accounts, normalizedSshHosts]);
+
+  const staleAccountsCount = useMemo(
+    () =>
+      accounts.filter((a) => {
+        const sg = a.staleGroups ?? a.stale_groups;
+        return Array.isArray(sg) && sg.length > 0;
+      }).length,
+    [accounts],
+  );
 
   return (
     <div className="gb-page-inner gb-fade-in">
@@ -469,6 +521,20 @@ export function AccountsPage() {
         )}
       </div>
 
+      {/* Stale quota groups summary banner (VC-P2-33) */}
+      {staleAccountsCount > 0 && (
+        <div
+          className="gb-subcard"
+          style={{
+            padding: '8px 12px',
+            fontSize: 11.5,
+            color: 'var(--warning)',
+          }}
+        >
+          {t('accounts.stale.summary_banner', { count: staleAccountsCount })}
+        </div>
+      )}
+
       {/* SSH Local-Only Scope Notice (v1.2.0) */}
       {normalizedSshHosts.length > 0 && (
         <div
@@ -566,7 +632,7 @@ export function AccountsPage() {
                 {/* Header Row */}
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
                       <span
                         style={{
                           fontSize: 15,
@@ -582,23 +648,51 @@ export function AccountsPage() {
                       {isRecommended && (
                         <span className="gb-pill gb-pill-success">{t('accounts.badge.recommended')}</span>
                       )}
+                      {(sshByLocalId.get(acc.id) ?? []).map((matchedHost) => (
+                        <span
+                          key={matchedHost.id || matchedHost.hostLabel}
+                          className={`gb-pill gb-pill-truncate ${sshStatePillClass(matchedHost.state)}`}
+                          title={`${matchedHost.hostLabel} · ${t(sshStateI18nKey(matchedHost.state))}`}
+                        >
+                          {t('ssh.context.remote', { host: matchedHost.hostLabel })}
+                        </span>
+                      ))}
                     </div>
                     <div
                       style={{
                         display: 'flex',
                         alignItems: 'center',
-                        gap: 6,
+                        flexWrap: 'wrap',
+                        gap: '2px 8px',
                         marginTop: 2,
                         fontSize: 11.5,
                         color: 'var(--text-secondary)',
-                        overflow: 'hidden',
                       }}
                     >
-                      <span className="selectable" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span
+                        className="selectable"
+                        style={{
+                          minWidth: 120,
+                          flex: '1 1 auto',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {displayEmail}
                       </span>
                       {isCollapsed && (
-                        <span className="tabular" style={{ color: 'var(--pill-neutral-text)', fontWeight: 500, flexShrink: 0 }}>
+                        <span
+                          className="tabular"
+                          style={{
+                            color: 'var(--pill-neutral-text)',
+                            fontWeight: 500,
+                            maxWidth: '100%',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
                           {formatCollapsedQuotaSummary(contract, locale)}
                         </span>
                       )}
@@ -738,7 +832,7 @@ export function AccountsPage() {
 
                     {acc.quota_refresh_error && (
                       <div style={{ fontSize: 11.5, color: 'var(--warning)' }}>
-                        {acc.quota_refresh_error}
+                        {maskText(acc.quota_refresh_error)}
                       </div>
                     )}
 
@@ -759,15 +853,15 @@ export function AccountsPage() {
         </div>
       )}
 
-      {/* Remote SSH Active Accounts (Read-Only, v1.2.0) */}
-      {normalizedSshHosts.length > 0 && (
+      {/* Remote SSH Unmanaged Accounts (Read-Only, VC-P2-33) */}
+      {unmanagedSshHosts.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                 <span style={{ fontSize: 13.5, fontWeight: 700 }}>{t('accounts.ssh.remote_section_title')}</span>
                 <span className="gb-pill gb-pill-neutral">
-                  {t('accounts.ssh.remote_section_count', { count: normalizedSshHosts.length })}
+                  {t('accounts.ssh.remote_section_count', { count: unmanagedSshHosts.length })}
                 </span>
               </div>
               <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
@@ -785,7 +879,9 @@ export function AccountsPage() {
             </button>
           </div>
 
-          {normalizedSshHosts.map((host) => {
+          {unmanagedSshHosts.map((host) => {
+            const remoteCardKey = `ssh:${host.id || host.hostLabel}`;
+            const remoteCollapsed = collapsedIds.has(remoteCardKey);
             const remoteContract = parseQuotaContract(host.raw as Record<string, unknown>, locale, { compact: true });
             const remoteTier = normalizeTier(host.tier, locale);
             const remoteIdentity = displayAccountIdentity(host.name, host.email, locale, masked);
@@ -799,67 +895,98 @@ export function AccountsPage() {
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                       <span style={{ fontSize: 14, fontWeight: 700 }}>
-                        {host.email
-                          ? remoteIdentity.name
-                          : host.hostLabel}
+                        {host.email || host.name ? remoteIdentity.name : host.hostLabel}
                       </span>
                       {host.tier && <TierBadge tier={remoteTier} />}
-                      <span className={`gb-pill ${sshStatePillClass(host.state)}`}>
+                      <span
+                        className={`gb-pill gb-pill-truncate ${sshStatePillClass(host.state)}`}
+                        title={host.hostLabel}
+                      >
                         {t('accounts.ssh.used_on_host', { host: host.hostLabel })} · {t(sshStateI18nKey(host.state))}
                       </span>
                       <span className="gb-pill gb-pill-neutral">{t('accounts.ssh.remote_section_readonly_note')}</span>
                     </div>
-                    <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
-                      {[
-                        host.email ? remoteIdentity.email : '',
-                        host.windowCount > 0 ? t('accounts.ssh.remote_window_count', { count: host.windowCount }) : '',
-                        t('accounts.ssh.remote_readonly_hint'),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '2px 8px',
+                        fontSize: 11.5,
+                        color: 'var(--text-secondary)',
+                        marginTop: 2,
+                      }}
+                    >
+                      <span>
+                        {[
+                          host.email ? remoteIdentity.email : '',
+                          host.windowCount > 0 ? t('accounts.ssh.remote_window_count', { count: host.windowCount }) : '',
+                          t('accounts.ssh.remote_readonly_hint'),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </span>
+                      {remoteCollapsed && (
+                        <span className="tabular" style={{ color: 'var(--pill-neutral-text)', fontWeight: 500 }}>
+                          {formatCollapsedQuotaSummary(remoteContract, locale)}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="gb-btn gb-btn-sm"
-                    disabled={!reachable || remoteSyncing}
-                    onClick={() => void refreshRemoteEnvironments(host.id)}
-                  >
-                    <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
-                    <span>{t('common.refresh')}</span>
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-sm"
+                      disabled={!reachable || remoteSyncing}
+                      onClick={() => void refreshRemoteEnvironments(host.id)}
+                    >
+                      <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
+                      <span>{t('common.refresh')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-ghost gb-icon-btn"
+                      onClick={() => toggleSingleCollapse(remoteCardKey)}
+                      aria-label={
+                        remoteCollapsed
+                          ? t('accounts.a11y.expand_details', { account: host.hostLabel })
+                          : t('accounts.a11y.collapse_details', { account: host.hostLabel })
+                      }
+                    >
+                      {remoteCollapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+                    </button>
+                  </div>
                 </div>
 
-                {remoteContract.displayGroups.length > 0 && (
+                {!remoteCollapsed && (
                   <>
-                    <div className="gb-divider" />
-                    <QuotaGroupsGrid
-                      coreGroups={remoteContract.coreGroups}
-                      standaloneGroups={remoteContract.standaloneGroups}
-                      locale={locale}
-                      isDark={isDark}
-                      compact
-                      weeklyHintByPool={indexWeeklyHintByPool(
-                        accounts.find(
-                          (a) =>
-                            (host.matchedLocalAccountId && a.id === host.matchedLocalAccountId) ||
-                            (host.email && a.email.toLowerCase() === host.email.toLowerCase()),
-                        )?.weeklyOtherClientHint ??
-                          (host.raw.weeklyOtherClientHint as WeeklyOtherClientHint | null | undefined),
-                      )}
-                    />
+                    {remoteContract.displayGroups.length > 0 && (
+                      <>
+                        <div className="gb-divider" />
+                        <QuotaGroupsGrid
+                          coreGroups={remoteContract.coreGroups}
+                          standaloneGroups={remoteContract.standaloneGroups}
+                          locale={locale}
+                          isDark={isDark}
+                          compact
+                          weeklyHintByPool={indexWeeklyHintByPool(
+                            host.raw.weeklyOtherClientHint as WeeklyOtherClientHint | null | undefined,
+                          )}
+                        />
+                      </>
+                    )}
+
+                    {host.lastError && (
+                      <div style={{ fontSize: 11, color: 'var(--warning)' }}>{maskText(host.lastError)}</div>
+                    )}
+
+                    {host.quotaLastUpdated > 0 && (
+                      <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {t('accounts.ssh.quota_from_remote', { host: host.hostLabel })} ·{' '}
+                        {t('accounts.updated_at', { time: formatShortDateTime(host.quotaLastUpdated) })}
+                      </div>
+                    )}
                   </>
-                )}
-
-                {host.lastError && (
-                  <div style={{ fontSize: 11, color: 'var(--warning)' }}>{host.lastError}</div>
-                )}
-
-                {host.quotaLastUpdated > 0 && (
-                  <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                    {t('accounts.ssh.quota_from_remote', { host: host.hostLabel })} ·{' '}
-                    {t('accounts.updated_at', { time: formatShortDateTime(host.quotaLastUpdated) })}
-                  </div>
                 )}
               </div>
             );

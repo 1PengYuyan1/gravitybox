@@ -19,7 +19,8 @@ export interface NormalizedSshEnv {
 }
 
 export function normalizeSshState(env: EnvironmentNode): SshHostState {
-  const raw = String(env.lifecycleState ?? env.state ?? '')
+  const rec = env as Record<string, unknown>;
+  const raw = String(env.lifecycleState ?? rec.lifecycle_state ?? env.state ?? '')
     .trim()
     .toLowerCase();
   if (raw === 'auth_expired') return 'auth_expired';
@@ -39,29 +40,69 @@ export function cleanSshHostLabel(raw: string | undefined, fallback: string): st
   return cleaned || fallback;
 }
 
+export function toEpochMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw < 10_000_000_000 ? raw * 1000 : raw;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 10_000_000_000 ? asNum * 1000 : asNum;
+    }
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
 export function normalizeSshEnvironment(env: EnvironmentNode, remoteFallback: string): NormalizedSshEnv {
+  const rec = env as Record<string, unknown>;
+  const quotaObj =
+    rec.quota && typeof rec.quota === 'object' ? (rec.quota as Record<string, unknown>) : null;
   const id = String(env.environmentId ?? env.id ?? env.remoteKey ?? '').trim();
-  const hostLabel = cleanSshHostLabel(env.hostLabel ?? env.host_label ?? env.label ?? id, remoteFallback);
-  const state = normalizeSshState(env);
-  const rawQuotaTs = Number(env.quotaLastUpdated ?? env.observedAt ?? 0);
-  const quotaLastUpdated = rawQuotaTs > 0 && rawQuotaTs < 10_000_000_000 ? rawQuotaTs * 1000 : rawQuotaTs;
-  const rawSyncTs = Number(env.lastUsageSyncedAt ?? 0);
-  const lastUsageSyncedAt = rawSyncTs > 0 && rawSyncTs < 10_000_000_000 ? rawSyncTs * 1000 : rawSyncTs;
+  const hostLabel = cleanSshHostLabel(
+    env.hostLabel ?? env.host_label ?? env.label ?? id,
+    remoteFallback,
+  );
+  const state = normalizeSshState({
+    ...env,
+    lifecycleState:
+      env.lifecycleState ?? (rec.lifecycle_state as EnvironmentNode['lifecycleState']),
+  });
+  const quotaLastUpdated = toEpochMs(
+    rec.lastQuotaObservedAt ??
+      rec.last_quota_observed_at ??
+      env.quotaLastUpdated ??
+      env.observedAt ??
+      quotaObj?.last_updated ??
+      quotaObj?.lastUpdated,
+  );
+  const lastUsageSyncedAt = toEpochMs(
+    env.lastUsageSyncedAt ?? rec.last_synced_at ?? rec.lastSyncedAt,
+  );
+  const flattenedRaw: EnvironmentNode = quotaObj ? { ...quotaObj, ...env } : env;
 
   return {
     id,
     hostLabel,
     state,
-    windowCount: Number(env.windowCount ?? 0) || 0,
-    email: String(env.email ?? '').trim(),
-    name: String(env.name ?? '').trim(),
-    tier: String(env.tier ?? '').trim(),
-    matchedLocalAccountId: env.matchedLocalAccountId || undefined,
-    lastError: String(env.lastError ?? '').trim(),
+    windowCount: Number(env.windowCount ?? rec.window_count ?? 0) || 0,
+    email: String(
+      rec.accountEmail ?? rec.account_email ?? env.email ?? quotaObj?.email ?? '',
+    ).trim(),
+    name: String(
+      rec.accountName ?? rec.account_name ?? env.name ?? quotaObj?.name ?? '',
+    ).trim(),
+    tier: String(
+      env.tier ?? quotaObj?.tier ?? quotaObj?.subscription_tier ?? rec.subscriptionTier ?? rec.subscription_tier ?? '',
+    ).trim(),
+    matchedLocalAccountId:
+      String(env.matchedLocalAccountId ?? rec.matched_local_account_id ?? '').trim() || undefined,
+    lastError: String(env.lastError ?? rec.last_error ?? '').trim(),
     quotaLastUpdated,
     lastUsageSyncedAt,
     focused: env.focused === true,
-    raw: env,
+    raw: flattenedRaw,
   };
 }
 

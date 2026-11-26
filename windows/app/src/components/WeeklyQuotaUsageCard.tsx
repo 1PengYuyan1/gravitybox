@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Server } from 'lucide-react';
+import { ChevronDown, ChevronRight, RotateCw, Server } from 'lucide-react';
 import { BrandIcons } from './ModelIcon';
 import { TierBadge } from './TierBadge';
 import {
@@ -30,11 +30,27 @@ export interface WeeklyQuotaUsageCardProps {
   expanded: boolean;
   onExpandedChange: (next: boolean) => void;
   loading: boolean;
+  error?: string | null;
   historyLoaded: boolean;
   onRequestLoad: (includeHistory: boolean) => void;
+  onRetry?: () => void;
   locale: ResolvedLocale;
   isDark: boolean;
   t: (key: string, params?: Record<string, string | number>, fallback?: string) => string;
+}
+
+function clampPct(raw: number | undefined | null): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(100, raw));
+}
+
+function resolveAccountActive(
+  acc: AccountWeeklyAttribution,
+  activeAccountId?: string,
+  activeEmail?: string,
+): boolean {
+  if (typeof acc.isActive === 'boolean') return acc.isActive;
+  return isMatchingAccount(acc, activeAccountId, activeEmail);
 }
 
 function confidencePillClass(confidence: WeeklyAttributionConfidence): string {
@@ -80,22 +96,52 @@ function PoolBreakdownTile({
   isDark: boolean;
   t: (key: string, params?: Record<string, string | number>, fallback?: string) => string;
 }) {
-  const cycleStartText = formatShortDateTime(pool.cycleStartSec);
-  const cycleEndText = formatShortDateTime(pool.resetTimeSec);
+  const cycleStartText = pool.cycleStartSec > 0 ? formatShortDateTime(pool.cycleStartSec) : '';
+  const cycleEndText = pool.resetTimeSec > 0 ? formatShortDateTime(pool.resetTimeSec) : '';
 
-  const totalUsed = Math.max(0, Math.min(100, pool.totalUsedPct));
-  const observedLocal = Math.max(0, Math.min(totalUsed, pool.observedLocalUsedPct));
-  const confirmedOther = Math.max(0, Math.min(totalUsed - observedLocal, pool.confirmedOtherUsedPct));
-  const unobservedMixed = Math.max(0, Math.min(totalUsed - observedLocal - confirmedOther, pool.unobservedMixedUsedPct));
+  const totalUsed = clampPct(pool.totalUsedPct);
+  const observedLocal = Math.min(totalUsed, clampPct(pool.observedLocalUsedPct));
+  const confirmedOther = Math.min(totalUsed - observedLocal, clampPct(pool.confirmedOtherUsedPct));
+  const unobservedMixed = Math.min(
+    totalUsed - observedLocal - confirmedOther,
+    clampPct(pool.unobservedMixedUsedPct),
+  );
 
-  const otherColor = isDark ? '#f59e0b' : '#d97706';
-  const mixedColor = isDark ? '#71717a' : '#a1a1aa';
+  const otherColor = 'var(--weekly-other)';
+  const mixedColor = 'var(--weekly-mixed)';
   const brandFallback =
     pool.poolKey.toLowerCase() === 'claude' ? 'Claude/GPT' : pool.displayName || pool.poolKey;
+
+  const sshPart =
+    (pool.sshRequests ?? 0) > 0
+      ? t('weekly_attribution.tooltip.ssh_part', {
+          requests: formatInteger(pool.sshRequests ?? 0, locale),
+          tokens: formatCompactTokens(pool.sshTokens ?? 0, locale, true),
+        })
+      : '';
+  const poolTooltip = [
+    cycleStartText && cycleEndText
+      ? t('weekly_attribution.tooltip.cycle', { start: cycleStartText, end: cycleEndText })
+      : '',
+    t('weekly_attribution.tooltip.local_usage', {
+      tokens: formatCompactTokens(pool.localTokens, locale, true),
+      requests: formatInteger(pool.localRequests, locale),
+      sshPart,
+    }),
+    t('weekly_attribution.tooltip.confidence', {
+      confidence: t(`weekly_attribution.confidence.${pool.confidence}`),
+      samples: pool.calibrationSamples,
+      snapshots: pool.snapshotCount,
+    }),
+    t('weekly_attribution.tooltip.passive_note'),
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   return (
     <div
       className="gb-subcard"
+      title={poolTooltip}
       style={{
         padding: '12px 13px',
         display: 'flex',
@@ -106,7 +152,7 @@ function PoolBreakdownTile({
     >
       {/* Pool Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
           <BrandIcons fallbackName={brandFallback} size={15} isDark={isDark} />
           <span
             style={{
@@ -132,7 +178,7 @@ function PoolBreakdownTile({
 
         <div className="tabular" style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text)' }}>
           {t('weekly_attribution.pool.official_used')} {formatPctNumber(totalUsed)}% ·{' '}
-          {t('weekly_attribution.pool.remaining', { pct: formatPctNumber(pool.remainingPct) })}
+          {t('weekly_attribution.pool.remaining', { pct: formatPctNumber(clampPct(pool.remainingPct)) })}
         </div>
       </div>
 
@@ -153,6 +199,7 @@ function PoolBreakdownTile({
       >
         {observedLocal > 0.05 && (
           <div
+            className="gb-quota-fill"
             style={{
               width: `${observedLocal}%`,
               height: '100%',
@@ -163,6 +210,7 @@ function PoolBreakdownTile({
         )}
         {confirmedOther > 0.05 && (
           <div
+            className="gb-quota-fill"
             style={{
               width: `${confirmedOther}%`,
               height: '100%',
@@ -173,6 +221,7 @@ function PoolBreakdownTile({
         )}
         {unobservedMixed > 0.05 && (
           <div
+            className="gb-quota-fill"
             style={{
               width: `${unobservedMixed}%`,
               height: '100%',
@@ -184,14 +233,7 @@ function PoolBreakdownTile({
       </div>
 
       {/* 3-Tier Summary Chips */}
-      <div
-        className="tabular"
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-          gap: 10,
-        }}
-      >
+      <div className="tabular gb-weekly-tiers-grid">
         {[
           {
             key: 'observed_local',
@@ -300,8 +342,10 @@ export function WeeklyQuotaUsageCard({
   expanded,
   onExpandedChange,
   loading,
+  error,
   historyLoaded,
   onRequestLoad,
+  onRetry,
   locale,
   isDark,
   t,
@@ -316,8 +360,8 @@ export function WeeklyQuotaUsageCard({
       return withWeekly.filter((acc) => isMatchingAccount(acc, selectedAccountId, selectedAccountEmail));
     }
     return [...withWeekly].sort((a, b) => {
-      const aActive = a.isActive || isMatchingAccount(a, activeAccountId, activeEmail) ? 1 : 0;
-      const bActive = b.isActive || isMatchingAccount(b, activeAccountId, activeEmail) ? 1 : 0;
+      const aActive = resolveAccountActive(a, activeAccountId, activeEmail) ? 1 : 0;
+      const bActive = resolveAccountActive(b, activeAccountId, activeEmail) ? 1 : 0;
       return bActive - aActive;
     });
   }, [accounts, activeAccountId, activeEmail, selectedAccountEmail, selectedAccountId]);
@@ -330,34 +374,43 @@ export function WeeklyQuotaUsageCard({
   const collapsedSummary = useMemo(() => {
     if (currentAccount && currentAccount.pools.length > 0) {
       const pools = currentAccount.pools;
-      const maxOther = pools.reduce((m, p) => Math.max(m, p.confirmedOtherUsedPct ?? 0), 0);
-      const maxMixed = pools.reduce((m, p) => Math.max(m, p.unobservedMixedUsedPct ?? 0), 0);
-      const topPool = pools.reduce(
-        (best, p) => (p.totalUsedPct > best.totalUsedPct ? p : best),
-        pools[0],
-      );
-      const localPct = formatPctNumber(topPool.observedLocalUsedPct);
-      if (maxOther >= 1.0) {
+      // Pick one focus pool (confirmed other >= 1% prioritized, else highest totalUsedPct) so local + other stay consistent
+      const otherPools = pools.filter((p) => clampPct(p.confirmedOtherUsedPct) >= 1.0);
+      const focusPool =
+        otherPools.length > 0
+          ? otherPools.reduce(
+              (best, p) => (clampPct(p.confirmedOtherUsedPct) > clampPct(best.confirmedOtherUsedPct) ? p : best),
+              otherPools[0],
+            )
+          : pools.reduce(
+              (best, p) => (clampPct(p.totalUsedPct) > clampPct(best.totalUsedPct) ? p : best),
+              pools[0],
+            );
+      const poolPrefix = pools.length > 1 ? `${focusPool.displayName || focusPool.poolKey} · ` : '';
+      const localPct = formatPctNumber(clampPct(focusPool.observedLocalUsedPct));
+      const otherPct = clampPct(focusPool.confirmedOtherUsedPct);
+      const mixedPct = clampPct(focusPool.unobservedMixedUsedPct);
+      if (otherPct >= 1.0) {
         return {
           hasAmberDot: true,
-          text: t('weekly_attribution.collapsed.summary_other', {
+          text: `${poolPrefix}${t('weekly_attribution.collapsed.summary_other', {
             localPct,
-            otherPct: formatPctNumber(maxOther),
-          }),
+            otherPct: formatPctNumber(otherPct),
+          })}`,
         };
       }
-      if (maxMixed >= 1.0) {
+      if (mixedPct >= 1.0) {
         return {
           hasAmberDot: false,
-          text: t('weekly_attribution.collapsed.summary_mixed', {
+          text: `${poolPrefix}${t('weekly_attribution.collapsed.summary_mixed', {
             localPct,
-            mixedPct: formatPctNumber(maxMixed),
-          }),
+            mixedPct: formatPctNumber(mixedPct),
+          })}`,
         };
       }
       return {
         hasAmberDot: false,
-        text: t('weekly_attribution.collapsed.summary_single', { localPct }),
+        text: `${poolPrefix}${t('weekly_attribution.collapsed.summary_single', { localPct })}`,
       };
     }
 
@@ -373,25 +426,32 @@ export function WeeklyQuotaUsageCard({
     return { hasAmberDot: false, text: '' };
   }, [currentAccount, externalHint, t]);
 
-  const historyRows: WeeklyCycleHistoryEntry[] = useMemo(() => {
+  // PE-01: Aggregate all pools using real field `pool.displayName` and sort descending by cycleStartSec
+  const historyRows: Array<{ poolKey: string; poolName: string; entry: WeeklyCycleHistoryEntry }> = useMemo(() => {
     if (!currentAccount || !historyLoaded) return [];
-    return currentAccount.pools[0]?.recentCycles ?? [];
+    return currentAccount.pools
+      .flatMap((pool) =>
+        (pool.recentCycles ?? []).map((entry) => ({
+          poolKey: pool.poolKey,
+          poolName: pool.displayName || pool.poolKey,
+          entry,
+        })),
+      )
+      .sort((a, b) => (b.entry.cycleStartSec ?? 0) - (a.entry.cycleStartSec ?? 0));
   }, [currentAccount, historyLoaded]);
 
+  // PE-01: Unified single-effect fetch in UsagePage — never duplicate-fire onRequestLoad here
   const handleToggleHeader = () => {
-    const next = !expanded;
-    onExpandedChange(next);
-    if (next && accounts.length === 0 && !loading) {
-      onRequestLoad(historyLoaded);
-    }
+    onExpandedChange(!expanded);
   };
 
   const identity = currentAccount
     ? displayAccountIdentity(currentAccount.name, currentAccount.email, locale, privacyMasked)
     : null;
+  const trimmedAccountName = (currentAccount?.name ?? '').trim();
   const currentTier = currentAccount ? normalizeTier(currentAccount.tier, locale) : '';
   const currentIsActive = currentAccount
-    ? Boolean(currentAccount.isActive || isMatchingAccount(currentAccount, activeAccountId, activeEmail))
+    ? resolveAccountActive(currentAccount, activeAccountId, activeEmail)
     : false;
   const totalSshReqs = currentAccount
     ? currentAccount.pools.reduce((sum, p) => sum + (p.sshRequests ?? 0), 0)
@@ -405,6 +465,7 @@ export function WeeklyQuotaUsageCard({
       {/* Collapsible Header Button */}
       <button
         type="button"
+        className="gb-focusable"
         aria-expanded={expanded}
         aria-label={t(expanded ? 'weekly_attribution.collapsed.collapse_a11y' : 'weekly_attribution.collapsed.expand_a11y')}
         onClick={handleToggleHeader}
@@ -412,6 +473,7 @@ export function WeeklyQuotaUsageCard({
           width: '100%',
           minHeight: 26,
           border: 'none',
+          borderRadius: 6,
           background: 'transparent',
           padding: 0,
           margin: 0,
@@ -444,7 +506,7 @@ export function WeeklyQuotaUsageCard({
                 width: 6,
                 height: 6,
                 borderRadius: '50%',
-                background: isDark ? '#f59e0b' : '#d97706',
+                background: 'var(--weekly-other)',
                 flexShrink: 0,
               }}
             />
@@ -471,9 +533,24 @@ export function WeeklyQuotaUsageCard({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="gb-divider" />
 
-          {loading && accounts.length === 0 ? (
+          {loading && !currentAccount ? (
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
               {t('usage_log.loading')}
+            </div>
+          ) : !currentAccount && error ? (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--warning)' }}>{error}</span>
+              {onRetry && (
+                <button
+                  type="button"
+                  className="gb-btn gb-btn-sm"
+                  disabled={loading}
+                  onClick={onRetry}
+                >
+                  <RotateCw size={11} className={loading ? 'gb-spin' : undefined} />
+                  <span>{t('about.status.retry_meta')}</span>
+                </button>
+              )}
             </div>
           ) : !currentAccount ? (
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -483,7 +560,7 @@ export function WeeklyQuotaUsageCard({
             <>
               {/* Multi-account Switcher */}
               {selectedAccountId === 'all' && eligibleAccounts.length > 1 && (
-                <div className="gb-segmented" style={{ alignSelf: 'flex-start' }}>
+                <div className="gb-segmented" style={{ alignSelf: 'flex-start', maxWidth: '100%', overflowX: 'auto' }}>
                   {eligibleAccounts.map((acc) => {
                     const key = accountStableKey(acc);
                     const selected = key === accountStableKey(currentAccount);
@@ -506,9 +583,9 @@ export function WeeklyQuotaUsageCard({
               {identity && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text)' }}>
-                    {currentAccount.name &&
+                    {trimmedAccountName &&
                     identity.email &&
-                    currentAccount.name.toLowerCase() !== currentAccount.email.toLowerCase()
+                    trimmedAccountName.toLowerCase() !== currentAccount.email.trim().toLowerCase()
                       ? locale === 'en'
                         ? `${identity.name} (${identity.email})`
                         : `${identity.name}（${identity.email}）`
@@ -549,10 +626,29 @@ export function WeeklyQuotaUsageCard({
                 ))}
               </div>
 
+              {/* Inline error banner when current-week pools are visible (e.g. history load failed) */}
+              {error && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--warning)' }}>{error}</span>
+                  {onRetry && (
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-sm"
+                      disabled={loading}
+                      onClick={onRetry}
+                    >
+                      <RotateCw size={11} className={loading ? 'gb-spin' : undefined} />
+                      <span>{t('about.status.retry_meta')}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* On-demand History Toggle & Rows */}
               {!historyLoaded ? (
                 <button
                   type="button"
+                  className="gb-focusable"
                   disabled={loading}
                   onClick={() => {
                     setHistoryOpen(true);
@@ -561,8 +657,9 @@ export function WeeklyQuotaUsageCard({
                   style={{
                     alignSelf: 'flex-start',
                     border: 'none',
+                    borderRadius: 4,
                     background: 'transparent',
-                    padding: 0,
+                    padding: '2px 0',
                     fontFamily: 'inherit',
                     fontSize: 11.5,
                     fontWeight: 500,
@@ -570,18 +667,20 @@ export function WeeklyQuotaUsageCard({
                     cursor: loading ? 'default' : 'pointer',
                   }}
                 >
-                  {t('weekly_attribution.history.load_btn')}
+                  {loading ? t('usage_log.loading') : t('weekly_attribution.history.load_btn')}
                 </button>
               ) : historyRows.length > 0 ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <button
                     type="button"
+                    className="gb-focusable"
                     onClick={() => setHistoryOpen((prev) => !prev)}
                     style={{
                       alignSelf: 'flex-start',
                       border: 'none',
+                      borderRadius: 4,
                       background: 'transparent',
-                      padding: 0,
+                      padding: '2px 0',
                       fontFamily: 'inherit',
                       fontSize: 11.5,
                       fontWeight: 500,
@@ -599,26 +698,26 @@ export function WeeklyQuotaUsageCard({
 
                   {historyOpen && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      {historyRows.map((entry) => {
-                        const startStr = formatShortDateTime(entry.cycleStartSec);
-                        const endStr = formatShortDateTime(entry.resetTimeSec);
+                      {historyRows.map(({ poolKey, poolName, entry }) => {
+                        const startStr = entry.cycleStartSec > 0 ? formatShortDateTime(entry.cycleStartSec) : '--';
+                        const endStr = entry.resetTimeSec > 0 ? formatShortDateTime(entry.resetTimeSec) : '--';
                         const summary = [
                           t('weekly_attribution.history.total_used', {
-                            pct: formatPctNumber(entry.totalUsedPct),
+                            pct: formatPctNumber(clampPct(entry.totalUsedPct)),
                           }),
                           t('weekly_attribution.history.local_used', {
-                            pct: formatPctNumber(entry.observedLocalUsedPct),
+                            pct: formatPctNumber(clampPct(entry.observedLocalUsedPct)),
                           }),
                           t('weekly_attribution.history.others_used', {
-                            pct: formatPctNumber(entry.confirmedOtherUsedPct),
+                            pct: formatPctNumber(clampPct(entry.confirmedOtherUsedPct)),
                           }),
                           t('weekly_attribution.history.mixed_used', {
-                            pct: formatPctNumber(entry.unobservedMixedUsedPct),
+                            pct: formatPctNumber(clampPct(entry.unobservedMixedUsedPct)),
                           }),
                         ].join(' · ');
                         return (
                           <div
-                            key={`${entry.cycleStartSec}-${entry.resetTimeSec}`}
+                            key={`${poolKey}-${entry.cycleStartSec}-${entry.resetTimeSec}`}
                             className="tabular"
                             style={{
                               display: 'flex',
@@ -630,7 +729,12 @@ export function WeeklyQuotaUsageCard({
                               color: 'var(--text-secondary)',
                             }}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                              {currentAccount.pools.length > 1 && (
+                                <span className="gb-pill gb-pill-neutral" style={{ height: 17, fontSize: 9.5, padding: '0 6px' }}>
+                                  {poolName}
+                                </span>
+                              )}
                               <span style={{ fontWeight: 600, color: 'var(--text)' }}>
                                 {t('weekly_attribution.history.row_summary', {
                                   start: startStr,

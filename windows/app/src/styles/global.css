@@ -233,9 +233,62 @@ body,
 
 @media (prefers-reduced-motion: reduce) {
   .gb-privacy-eye-glyph,
-  .gb-privacy-text-fade {
-    animation: none;
+  .gb-privacy-text-fade,
+  .gb-fade-in,
+  .gb-dropdown,
+  .gb-modal-overlay {
+    animation: none !important;
   }
+  .gb-btn,
+  .gb-nav-item,
+  .gb-segmented-btn,
+  .gb-switch,
+  .gb-switch-thumb,
+  .gb-quota-fill,
+  .gb-card {
+    transition: none !important;
+  }
+}
+
+.gb-btn:focus-visible,
+.gb-nav-item:focus-visible,
+.gb-segmented-btn:focus-visible,
+.gb-switch:focus-visible,
+.gb-dropdown-item:focus-visible,
+.gb-focusable:focus-visible {
+  outline: 2px solid var(--blue-bright);
+  outline-offset: 2px;
+}
+
+.gb-usage-mid-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.gb-overview-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+}
+
+.gb-overview-bento-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.gb-pill-truncate {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gb-weekly-tiers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 10px;
 }
 
 /* Segmented Control */
