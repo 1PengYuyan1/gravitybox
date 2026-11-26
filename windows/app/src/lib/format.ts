@@ -354,6 +354,7 @@ export function baseModelKey(rawModel: string): string {
 export interface FoldedModelUsage {
   model: string;
   modelId: string;
+  thinkingEffort?: string | null;
   totalTokens: number;
   promptTokens: number;
   candidatesTokens: number;
@@ -365,6 +366,105 @@ export interface FoldedModelUsage {
   priced: boolean;
   partiallyPriced: boolean;
   pricingStatus: string;
+  medianOutputTps?: number | null;
+  speedSampleCount?: number;
+}
+
+function readOptionalPositiveTps(item: {
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  outputTps?: number | null;
+  output_tps?: number | null;
+}): number | null {
+  const raw = item.medianOutputTps ?? item.median_output_tps ?? item.outputTps ?? item.output_tps;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
+}
+
+export function formatOutputTps(value: number | null | undefined): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  return `${value.toFixed(1)} tok/s`;
+}
+
+export function thinkingEffortDisplayLabel(raw: string | null | undefined): string | null {
+  const key = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, '_');
+  switch (key) {
+    case 'minimal':
+      return 'Minimal';
+    case 'extra_low':
+    case 'extralow':
+      return 'Extra Low';
+    case 'low':
+      return 'Low';
+    case 'medium':
+      return 'Medium';
+    case 'high':
+      return 'High';
+    case 'xhigh':
+    case 'extra_high':
+    case 'extrahigh':
+    case 'extra':
+      return 'XHigh';
+    case 'max':
+      return 'Max';
+    case 'thinking':
+      return 'Thinking';
+    default:
+      return null;
+  }
+}
+
+export function formatLocalIsoDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function defaultCustomDateRange(now: Date = new Date()): { startDate: string; endDate: string } {
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  return {
+    startDate: formatLocalIsoDate(start),
+    endDate: formatLocalIsoDate(end),
+  };
+}
+
+export function normalizeEffortModelRows(rows: ModelUsageRaw[]): FoldedModelUsage[] {
+  const out: FoldedModelUsage[] = rows.map((item) => {
+    const raw = (item.model ?? '').trim();
+    const total = Number(item.totalTokens ?? item.total_tokens ?? 0) || 0;
+    const input = Number(item.promptTokens ?? item.input_tokens ?? 0) || 0;
+    const output = Number(item.candidatesTokens ?? item.output_tokens ?? 0) || 0;
+    const cached = Number(item.cachedTokens ?? item.cached_tokens ?? 0) || 0;
+    const cacheWrite = Number(item.cacheWriteTokens ?? item.cache_write_tokens ?? 0) || 0;
+    const req = Number(item.requestCount ?? item.request_count ?? 0) || 0;
+    const usd = Number(item.estimatedUsd ?? item.estimated_usd ?? 0) || 0;
+    const unpriced = Number(item.unpricedTokens ?? item.unpriced_tokens ?? 0) || 0;
+    const itemPartial = item.partiallyPriced === true;
+    const itemPriced = item.priced ?? (usd > 0 || (unpriced === 0 && total > 0 && item.priced === undefined));
+    return {
+      model: raw,
+      modelId: String(item.modelId ?? item.model_id ?? raw),
+      thinkingEffort: item.thinkingEffort ?? item.thinking_effort ?? null,
+      totalTokens: total,
+      promptTokens: input,
+      candidatesTokens: output,
+      cachedTokens: cached,
+      cacheWriteTokens: cacheWrite,
+      requestCount: req,
+      estimatedUsd: usd,
+      unpricedTokens: unpriced,
+      priced: Boolean(itemPriced && !itemPartial && unpriced === 0),
+      partiallyPriced: Boolean(itemPartial || ((itemPriced || usd > 0) && unpriced > 0)),
+      pricingStatus: String(item.pricingStatus ?? ''),
+      medianOutputTps: readOptionalPositiveTps(item),
+      speedSampleCount: Number(item.speedSampleCount ?? item.speed_sample_count ?? 0) || 0,
+    };
+  });
+  return sortModelsByUsage(out);
 }
 
 export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] {
@@ -384,6 +484,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     allPriced: boolean;
     anyExpired: boolean;
     pricingStatus: string;
+    medianOutputTps: number | null;
+    speedSampleCount: number;
   }>();
 
   for (const item of rows) {
@@ -404,6 +506,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     const status = String(item.pricingStatus ?? '');
     const itemExpired = status === 'expired';
     const rawId = String(item.modelId ?? item.model_id ?? raw);
+    const tps = readOptionalPositiveTps(item);
+    const sampleCount = Number(item.speedSampleCount ?? item.speed_sample_count ?? 0) || 0;
 
     const existing = map.get(key);
     if (existing) {
@@ -424,6 +528,10 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       if ((!existing.pricingStatus || existing.pricingStatus === 'unpriced') && status && status !== 'unpriced') {
         existing.pricingStatus = status;
       }
+      if (tps !== null && (existing.medianOutputTps === null || sampleCount > existing.speedSampleCount)) {
+        existing.medianOutputTps = tps;
+      }
+      existing.speedSampleCount += sampleCount;
     } else {
       order.push(key);
       map.set(key, {
@@ -441,6 +549,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
         allPriced: itemPriced && !itemPartial,
         anyExpired: itemExpired,
         pricingStatus: status,
+        medianOutputTps: tps,
+        speedSampleCount: sampleCount,
       });
     }
   }
@@ -463,6 +573,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       priced,
       partiallyPriced,
       pricingStatus: b.anyExpired ? 'expired' : b.pricingStatus,
+      medianOutputTps: b.medianOutputTps,
+      speedSampleCount: b.speedSampleCount,
     };
   });
 }

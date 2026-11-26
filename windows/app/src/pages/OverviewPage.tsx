@@ -35,9 +35,8 @@ import {
   sortModelsByUsage,
 } from '../lib/format';
 import {
-  indexWeeklyAttributionByPool,
+  indexWeeklyHintByPool,
   parseQuotaContract,
-  resolveWeeklyAttributionForAccount,
 } from '../lib/quota';
 import {
   normalizeSshEnvironment,
@@ -57,8 +56,6 @@ export function OverviewPage() {
     reachable,
     status,
     dashboard,
-    activeAccountId,
-    weeklyAttributionList,
     usageByPeriod,
     maintenanceScan,
     sshEnvironments,
@@ -112,26 +109,10 @@ export function OverviewPage() {
     [dashAccounts, locale],
   );
 
-  const activeWeeklyAttributionByPool = useMemo(() => {
-    const attr = resolveWeeklyAttributionForAccount(
-      dashAccounts?.weeklyAttribution,
-      weeklyAttributionList,
-      {
-        accountId: dashAccounts?.currentAccountId ?? dashAccounts?.id ?? activeAccountId,
-        email: dashAccounts?.activeEmail ?? dashAccounts?.email ?? status.activeAccountEmail,
-      },
-    );
-    return indexWeeklyAttributionByPool(attr);
-  }, [
-    activeAccountId,
-    dashAccounts?.activeEmail,
-    dashAccounts?.currentAccountId,
-    dashAccounts?.email,
-    dashAccounts?.id,
-    dashAccounts?.weeklyAttribution,
-    status.activeAccountEmail,
-    weeklyAttributionList,
-  ]);
+  const activeWeeklyHintByPool = useMemo(
+    () => indexWeeklyHintByPool(dashAccounts?.weeklyOtherClientHint),
+    [dashAccounts?.weeklyOtherClientHint],
+  );
 
   const quotaUpdatedTs = Number(dashAccounts?.quotaLastUpdated ?? dashAccounts?.lastUpdated ?? 0);
 
@@ -432,7 +413,7 @@ export function OverviewPage() {
             locale={locale}
             isDark={isDark}
             compact
-            weeklyAttributionByPool={activeWeeklyAttributionByPool}
+            weeklyHintByPool={activeWeeklyHintByPool}
           />
         ) : (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '6px 0' }}>

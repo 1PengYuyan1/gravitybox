@@ -1,7 +1,6 @@
 import type { QuotaGroupView, QuotaWindowView } from '../lib/quota';
-import { formatBarTitle, formatWeeklyAttributionInline } from '../lib/quota';
-import type { ResolvedLocale } from '../lib/i18n';
-import type { WeeklyPoolAttribution } from '../lib/types';
+import { formatBarTitle, formatPctNumber } from '../lib/quota';
+import { translate, type ResolvedLocale } from '../lib/i18n';
 import { BrandIcons } from './ModelIcon';
 
 function barTone(pct: number | null, stale: boolean): { fill: string; textColor: string } {
@@ -29,7 +28,7 @@ export function QuotaMeterRow({
   compact = false,
   poolKey,
   locale = 'zh-Hans',
-  weeklyAttributionByPool,
+  weeklyHintByPool,
 }: {
   title: string;
   brands?: Array<'gemini' | 'claude' | 'openai'>;
@@ -39,17 +38,20 @@ export function QuotaMeterRow({
   compact?: boolean;
   poolKey?: string;
   locale?: ResolvedLocale;
-  weeklyAttributionByPool?: ReadonlyMap<string, WeeklyPoolAttribution>;
+  weeklyHintByPool?: ReadonlyMap<string, number>;
 }) {
   const { fill, textColor } = barTone(win.percentage, win.stale);
   const pct = win.percentage;
   const fillWidth = pct === null ? 0 : pct === 0 ? 0 : Math.max(2, Math.min(100, pct));
   const normalizedPoolKey = (poolKey ?? '').trim().toLowerCase();
-  const weeklyPool =
-    win.period.trim().toLowerCase() === 'weekly' && normalizedPoolKey && weeklyAttributionByPool
-      ? weeklyAttributionByPool.get(normalizedPoolKey)
+  const confirmedOtherPct =
+    win.period.trim().toLowerCase() === 'weekly' && normalizedPoolKey && weeklyHintByPool
+      ? weeklyHintByPool.get(normalizedPoolKey)
       : undefined;
-  const weeklyInline = weeklyPool ? formatWeeklyAttributionInline(weeklyPool, locale) : null;
+  const hintPctText =
+    typeof confirmedOtherPct === 'number' && Number.isFinite(confirmedOtherPct) && confirmedOtherPct >= 1.0
+      ? formatPctNumber(confirmedOtherPct)
+      : null;
 
   return (
     <div
@@ -150,33 +152,39 @@ export function QuotaMeterRow({
         )}
       </div>
 
-      {weeklyInline && (
+      {hintPctText && (
         <div
           className="tabular"
-          title={weeklyInline.tooltip}
+          title={translate(locale, 'weekly_attribution.hint.tooltip', { pct: hintPctText })}
           style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 6,
-            fontSize: 10.5,
+            gap: 5,
+            fontSize: 10,
             lineHeight: 1.25,
-            color: 'var(--text-secondary)',
+            color: 'var(--warning)',
             minWidth: 0,
           }}
         >
+          <span
+            style={{
+              width: 5,
+              height: 5,
+              borderRadius: '50%',
+              background: isDark ? '#f59e0b' : '#d97706',
+              flexShrink: 0,
+            }}
+          />
           <span
             style={{
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
               minWidth: 0,
-              color: weeklyInline.state === 'calibrating' ? 'var(--warning)' : 'var(--text-secondary)',
             }}
           >
-            {weeklyInline.left}
+            {translate(locale, 'weekly_attribution.hint.confirmed_other', { pct: hintPctText })}
           </span>
-          <span style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>{weeklyInline.right}</span>
         </div>
       )}
     </div>
@@ -189,14 +197,14 @@ export function QuotaGroupsGrid({
   locale,
   isDark,
   compact = false,
-  weeklyAttributionByPool,
+  weeklyHintByPool,
 }: {
   coreGroups: QuotaGroupView[];
   standaloneGroups: QuotaGroupView[];
   locale: ResolvedLocale;
   isDark: boolean;
   compact?: boolean;
-  weeklyAttributionByPool?: ReadonlyMap<string, WeeklyPoolAttribution>;
+  weeklyHintByPool?: ReadonlyMap<string, number>;
 }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 9 : 11 }}>
@@ -219,7 +227,7 @@ export function QuotaGroupsGrid({
               compact={compact}
               poolKey={group.key}
               locale={locale}
-              weeklyAttributionByPool={weeklyAttributionByPool}
+              weeklyHintByPool={weeklyHintByPool}
             />
           ))}
         </div>
@@ -246,7 +254,7 @@ export function QuotaGroupsGrid({
                   compact={compact}
                   poolKey={group.key}
                   locale={locale}
-                  weeklyAttributionByPool={weeklyAttributionByPool}
+                  weeklyHintByPool={weeklyHintByPool}
                 />
               )),
             )}

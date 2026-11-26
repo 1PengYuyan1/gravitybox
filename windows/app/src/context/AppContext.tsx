@@ -43,6 +43,7 @@ import type {
   AutoSwitchPreview,
   DashboardSummaryReply,
   EnvironmentNode,
+  FixedUsagePeriodKey,
   LanguageSetting,
   LiveStatus,
   MaintenanceScanReply,
@@ -116,7 +117,7 @@ interface AppContextValue {
   hasPendingSwitch: boolean;
   autoSwitchConfig: AutoSwitchConfig;
   autoSwitchPreview: AutoSwitchPreview | null;
-  usageByPeriod: Partial<Record<UsagePeriodKey, UsageSummaryReply>>;
+  usageByPeriod: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
   usageLoading: Partial<Record<UsagePeriodKey, boolean>>;
   usageErrors: Partial<Record<UsagePeriodKey, string>>;
   weeklyAttributionList: AccountWeeklyAttribution[];
@@ -138,8 +139,15 @@ interface AppContextValue {
   fetchDashboard: (force?: boolean, environmentId?: string) => Promise<void>;
   fetchAccounts: () => Promise<void>;
   fetchAutoSwitch: () => Promise<void>;
-  fetchUsage: (period: UsagePeriodKey, force?: boolean, environmentId?: string, accountId?: string) => Promise<UsageSummaryReply | null>;
-  fetchWeeklyAttribution: (accountId?: string) => Promise<AccountWeeklyAttribution[]>;
+  fetchUsage: (
+    period: UsagePeriodKey,
+    force?: boolean,
+    environmentId?: string,
+    accountId?: string,
+    startDate?: string,
+    endDate?: string,
+  ) => Promise<UsageSummaryReply | null>;
+  fetchWeeklyAttribution: (accountId?: string, includeHistory?: boolean) => Promise<AccountWeeklyAttribution[]>;
   fetchMaintenanceScan: (retentionDays?: number, force?: boolean) => Promise<MaintenanceScanReply | null>;
   fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
   applyProxy: (mode: ProxyMode, manualUrl?: string) => Promise<ProxyInfo>;
@@ -192,7 +200,7 @@ export function AppProvider({
     candidate_min_percentage: 30,
   });
   const [autoSwitchPreview, setAutoSwitchPreview] = useState<AutoSwitchPreview | null>(null);
-  const [usageByPeriod, setUsageByPeriod] = useState<Partial<Record<UsagePeriodKey, UsageSummaryReply>>>({});
+  const [usageByPeriod, setUsageByPeriod] = useState<Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>>({});
   const [usageLoading, setUsageLoading] = useState<Partial<Record<UsagePeriodKey, boolean>>>({});
   const [usageErrors, setUsageErrors] = useState<Partial<Record<UsagePeriodKey, string>>>({});
   const [weeklyAttributionList, setWeeklyAttributionList] = useState<AccountWeeklyAttribution[]>([]);
@@ -402,21 +410,27 @@ export function AppProvider({
       force = false,
       environmentId?: string,
       accountId?: string,
+      startDate?: string,
+      endDate?: string,
     ): Promise<UsageSummaryReply | null> => {
       setUsageLoading((prev) => ({ ...prev, [period]: true }));
       try {
         const isAllEnv = !environmentId || environmentId === 'all';
         const isAllAcc = !accountId || accountId === 'all';
+        const cleanStart = (startDate ?? '').trim();
+        const cleanEnd = (endDate ?? '').trim();
         const res = await backendRequest<UsageSummaryReply>({
           command: 'usage_summary',
           period,
+          ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
+          ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
           ...(force ? { force: true } : {}),
           ...(!isAllEnv ? { environmentId } : {}),
           ...(!isAllAcc ? { accountId } : {}),
         });
         setReachable(true);
         setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
-        if (isAllEnv && isAllAcc) {
+        if (period !== 'custom' && isAllEnv && isAllAcc) {
           if (res?.periods) {
             setUsageByPeriod((prev) => ({ ...prev, ...res.periods, [period]: res }));
           } else if (res) {
@@ -436,13 +450,14 @@ export function AppProvider({
   );
 
   const fetchWeeklyAttribution = useCallback(
-    async (accountId?: string): Promise<AccountWeeklyAttribution[]> => {
+    async (accountId?: string, includeHistory = false): Promise<AccountWeeklyAttribution[]> => {
       const seq = ++weeklyAttrFetchSeqRef.current;
       const scopedId = accountId && accountId !== 'all' ? accountId : undefined;
       setWeeklyAttributionLoading(true);
       try {
         const res = await backendRequest<WeeklyQuotaUsageReply>({
           command: 'weekly_quota_usage',
+          includeHistory,
           ...(scopedId ? { accountId: scopedId } : {}),
         });
         const list = Array.isArray(res?.accounts) ? res.accounts : [];

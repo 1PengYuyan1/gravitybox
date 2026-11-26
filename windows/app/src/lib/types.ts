@@ -1,5 +1,6 @@
 export type PageKey = 'overview' | 'accounts' | 'usage' | 'settings' | 'about';
-export type UsagePeriodKey = 'today' | '7d' | '30d' | 'all';
+export type FixedUsagePeriodKey = 'today' | '7d' | '30d' | 'all';
+export type UsagePeriodKey = FixedUsagePeriodKey | 'custom';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type LanguageSetting = 'system' | 'zh-Hans' | 'en';
 export type ProxyMode = 'off' | 'system' | 'manual';
@@ -192,6 +193,8 @@ export interface ModelUsageRaw {
   model: string;
   modelId?: string;
   model_id?: string;
+  thinkingEffort?: string | null;
+  thinking_effort?: string | null;
   promptTokens?: number;
   input_tokens?: number;
   candidatesTokens?: number;
@@ -213,6 +216,10 @@ export interface ModelUsageRaw {
   pricingKey?: string;
   pricingStatus?: string;
   pricingProvenance?: Record<string, unknown> | null;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  speedSampleCount?: number;
+  speed_sample_count?: number;
 }
 
 export interface UsagePeriodSummaryData {
@@ -224,6 +231,12 @@ export interface UsagePeriodSummaryData {
   requestCount?: number;
   estimatedUsd?: number;
   cacheHitRate?: number;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  speedSampleCount?: number;
+  speed_sample_count?: number;
+  hasThinkingEffortVariants?: boolean;
+  has_thinking_effort_variants?: boolean;
   databasesScanned?: number;
   databasesDiscovered?: number;
   scanScopeDescription?: string;
@@ -294,19 +307,57 @@ export interface UsageSummaryReply {
   };
   byModel?: ModelUsageRaw[];
   models?: ModelUsageRaw[];
+  byModelEffort?: ModelUsageRaw[];
+  by_model_effort?: ModelUsageRaw[];
+  hasThinkingEffortVariants?: boolean;
+  has_thinking_effort_variants?: boolean;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  speedSampleCount?: number;
+  speed_sample_count?: number;
+  customRange?: {
+    startDate: string;
+    endDate: string;
+    days: number;
+    isSingleDay: boolean;
+  };
+  custom_range?: {
+    startDate?: string;
+    start_date?: string;
+    endDate?: string;
+    end_date?: string;
+    days?: number;
+    isSingleDay?: boolean;
+    is_single_day?: boolean;
+  };
   dailyTrends?: DailyTrendRaw[];
   todayHourly?: HourlyPointRaw[];
-  periods?: Record<UsagePeriodKey, UsageSummaryReply>;
+  periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
 }
 
 export type WeeklyAttributionConfidence = 'high' | 'medium' | 'low' | 'calibrating' | 'none';
 
+export interface WeeklyOtherClientHintPool {
+  poolKey: string;
+  displayName: string;
+  confirmedOtherUsedPct: number;
+  totalUsedPct: number;
+}
+
+export interface WeeklyOtherClientHint {
+  hasConfirmedOther: boolean;
+  confirmedOtherPct: number;
+  pools: WeeklyOtherClientHintPool[];
+  updatedAtSec: number;
+}
+
 export interface WeeklyCycleHistoryEntry {
   cycleStartSec: number;
   resetTimeSec: number;
-  totalUsedPct: number | null;
-  localEstimatedUsedPct: number | null;
-  otherEstimatedUsedPct: number | null;
+  totalUsedPct: number;
+  observedLocalUsedPct: number;
+  confirmedOtherUsedPct: number;
+  unobservedMixedUsedPct: number;
   localTokens: number;
   localRequests: number;
   localUsd: number;
@@ -324,8 +375,9 @@ export interface WeeklyPoolAttribution {
   resetTimeIso: string;
   remainingPct: number;
   totalUsedPct: number;
-  localEstimatedUsedPct: number | null;
-  otherEstimatedUsedPct: number | null;
+  observedLocalUsedPct: number;
+  confirmedOtherUsedPct: number;
+  unobservedMixedUsedPct: number;
   localTokens: number;
   localRequests: number;
   localUsd: number;
@@ -337,8 +389,6 @@ export interface WeeklyPoolAttribution {
   usdPer1Pct: number | null;
   snapshotCount: number;
   firstSnapshotAt: number | null;
-  hasPreSnapshotEstimate: boolean;
-  ambiguousDropPct: number;
   recentCycles: WeeklyCycleHistoryEntry[];
 }
 
@@ -347,7 +397,10 @@ export interface AccountWeeklyAttribution {
   email: string;
   name?: string | null;
   tier?: string;
+  isActive?: boolean;
   generatedAtSec: number;
+  hasConfirmedOther?: boolean;
+  confirmedOtherPct?: number;
   pools: WeeklyPoolAttribution[];
 }
 
@@ -388,7 +441,7 @@ export interface AccountRecord {
   quotaWarningCodes?: string[];
   staleGroups?: Array<Record<string, unknown>>;
   stale_groups?: Array<Record<string, unknown>>;
-  weeklyAttribution?: AccountWeeklyAttribution | null;
+  weeklyOtherClientHint?: WeeklyOtherClientHint | null;
   [key: string]: unknown;
 }
 
@@ -433,7 +486,7 @@ export interface DashboardSummaryReply {
     quotaRefreshError?: string;
     readyCount?: number;
     autoSwitchEnabled?: boolean;
-    weeklyAttribution?: AccountWeeklyAttribution | null;
+    weeklyOtherClientHint?: WeeklyOtherClientHint | null;
   }) | null;
   usage?: {
     todayTokens?: number;
@@ -455,7 +508,7 @@ export interface DashboardSummaryReply {
     unknownTimeRecords?: number;
     todayHourly?: HourlyPointRaw[];
     todayByModel?: ModelUsageRaw[];
-    periods?: Record<UsagePeriodKey, UsageSummaryReply>;
+    periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
     environments?: EnvironmentNode[];
     availableEnvironments?: EnvironmentNode[];
     environmentsRevision?: string | number;
@@ -483,6 +536,8 @@ export interface UsageEventRow {
   timestamp_seconds?: number;
   model?: string;
   modelId?: string;
+  thinkingEffort?: string | null;
+  thinking_effort?: string | null;
   input_tokens?: number;
   inputTokens?: number;
   output_tokens?: number;
@@ -495,6 +550,10 @@ export interface UsageEventRow {
   totalTokens?: number;
   estimated_usd?: number;
   estimatedUsd?: number;
+  outputTps?: number | null;
+  output_tps?: number | null;
+  outputDurationMs?: number | null;
+  output_duration_ms?: number | null;
   priced?: boolean;
   source?: string;
   environment_id?: string;

@@ -6,14 +6,19 @@ import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { WeeklyQuotaUsageCard } from '../components/WeeklyQuotaUsageCard';
 import { useApp } from '../context/AppContext';
 import {
+  defaultCustomDateRange,
   foldThinkingVariants,
   formatAccountOptionLabel,
   formatCompactTokens,
   formatInteger,
+  formatLocalIsoDate,
+  formatOutputTps,
   formatUsd,
   localizedModelLabel,
+  normalizeEffortModelRows,
   parseHourIndex,
   sortModelsByUsage,
+  thinkingEffortDisplayLabel,
   usageScopeText,
 } from '../lib/format';
 import {
@@ -30,7 +35,7 @@ import type {
 import { PricingSyncModal } from '../sheets/PricingSyncModal';
 import { UsageLogModal } from '../sheets/UsageLogModal';
 
-const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all'];
+const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all', 'custom'];
 
 export function UsagePage() {
   const {
@@ -43,6 +48,7 @@ export function UsagePage() {
     accounts,
     activeAccountId,
     weeklyAttributionList,
+    weeklyAttributionLoading,
     usageByPeriod,
     usageLoading,
     usageErrors,
@@ -55,6 +61,12 @@ export function UsagePage() {
   } = useApp();
 
   const [period, setPeriod] = useState<UsagePeriodKey>('today');
+  const [{ startDate: defaultStart, endDate: defaultEnd }] = useState(() => defaultCustomDateRange());
+  const [customStartDate, setCustomStartDate] = useState<string>(defaultStart);
+  const [customEndDate, setCustomEndDate] = useState<string>(defaultEnd);
+  const [effortSplit, setEffortSplit] = useState<boolean>(false);
+  const [weeklyExpanded, setWeeklyExpanded] = useState<boolean>(false);
+  const [weeklyHistoryLoaded, setWeeklyHistoryLoaded] = useState<boolean>(false);
   const [environmentId, setEnvironmentId] = useState<string>('all');
   const [accountId, setAccountId] = useState<string>('all');
   const [scopedReport, setScopedReport] = useState<UsageSummaryReply | null>(null);
@@ -64,6 +76,9 @@ export function UsagePage() {
   const [pricingOpen, setPricingOpen] = useState(false);
   const fetchSeqRef = useRef(0);
 
+  const isCustomInvalid =
+    period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
     const seen = new Map<string, ReturnType<typeof normalizeSshEnvironment>>();
@@ -71,7 +86,7 @@ export function UsagePage() {
       const norm = normalizeSshEnvironment(env, fallback);
       if (norm.id) seen.set(norm.id, norm);
     }
-    const baseReport = usageByPeriod[period];
+    const baseReport = period === 'custom' ? scopedReport : usageByPeriod[period];
     for (const av of baseReport?.availableEnvironments ?? []) {
       const norm = normalizeSshEnvironment(av, fallback);
       if (norm.id && norm.id !== 'local' && norm.id !== 'all' && !seen.has(norm.id)) {
@@ -81,30 +96,38 @@ export function UsagePage() {
     return Array.from(seen.values()).sort(
       (a, b) => sshStateSortOrder(b.state) - sshStateSortOrder(a.state) || a.hostLabel.localeCompare(b.hostLabel),
     );
-  }, [period, sshEnvironments, t, usageByPeriod]);
+  }, [period, scopedReport, sshEnvironments, t, usageByPeriod]);
 
   useEffect(() => {
     if (!reachable) return;
+    if (period === 'custom' && isCustomInvalid) return;
     const seq = ++fetchSeqRef.current;
-    if (environmentId === 'all' && accountId === 'all') {
+    if (period !== 'custom' && environmentId === 'all' && accountId === 'all') {
       setScopedReport(null);
       void fetchUsage(period, false);
     } else {
-      void fetchUsage(period, false, environmentId, accountId).then((res) => {
+      void fetchUsage(
+        period,
+        false,
+        environmentId,
+        accountId,
+        period === 'custom' ? customStartDate : undefined,
+        period === 'custom' ? customEndDate : undefined,
+      ).then((res) => {
         if (fetchSeqRef.current === seq && res) setScopedReport(res);
       });
     }
-  }, [period, environmentId, accountId, reachable, fetchUsage]);
+  }, [period, environmentId, accountId, customStartDate, customEndDate, isCustomInvalid, reachable, fetchUsage]);
 
   useEffect(() => {
-    if (!reachable || accountId === 'unattributed') return;
-    void fetchWeeklyAttribution(accountId);
-  }, [reachable, accountId, fetchWeeklyAttribution]);
+    if (!reachable || !weeklyExpanded || accountId === 'unattributed') return;
+    void fetchWeeklyAttribution(accountId, weeklyHistoryLoaded);
+  }, [reachable, weeklyExpanded, accountId, weeklyHistoryLoaded, fetchWeeklyAttribution]);
 
   const report =
-    environmentId === 'all' && accountId === 'all'
-      ? usageByPeriod[period]
-      : (scopedReport ?? usageByPeriod[period]);
+    period === 'custom' || environmentId !== 'all' || accountId !== 'all'
+      ? (scopedReport ?? (period === 'custom' ? undefined : usageByPeriod[period]))
+      : usageByPeriod[period];
   const selectedSshHost = useMemo(
     () => normalizedSshHosts.find((h) => h.id === environmentId) ?? null,
     [environmentId, normalizedSshHosts],
@@ -115,9 +138,10 @@ export function UsagePage() {
 
   const availableAccountOptions = useMemo<AvailableAccountUsageOption[]>(() => {
     const seen = new Map<string, AvailableAccountUsageOption>();
+    const fixedReport = period === 'custom' ? undefined : usageByPeriod[period];
     const rawLists = [
-      usageByPeriod[period]?.availableAccounts,
-      usageByPeriod[period]?.available_accounts,
+      fixedReport?.availableAccounts,
+      fixedReport?.available_accounts,
       report?.availableAccounts,
       report?.available_accounts,
     ];
@@ -151,12 +175,25 @@ export function UsagePage() {
     return Array.from(seen.values());
   }, [accountId, accounts, period, report, t, usageByPeriod]);
 
-  const weeklyAccounts = useMemo<AccountWeeklyAttribution[]>(() => {
-    if (weeklyAttributionList.length > 0) return weeklyAttributionList;
-    return accounts
-      .map((acc) => acc.weeklyAttribution)
-      .filter((item): item is AccountWeeklyAttribution => Boolean(item && Array.isArray(item.pools)));
-  }, [accounts, weeklyAttributionList]);
+  const externalWeeklyHint = useMemo(() => {
+    if (accountId && accountId !== 'all' && accountId !== 'unattributed') {
+      const matched = accounts.find((acc) => acc.id === accountId);
+      const hint = matched?.weeklyOtherClientHint;
+      return hint?.hasConfirmedOther ? hint : null;
+    }
+    let best: (typeof accounts)[number]['weeklyOtherClientHint'] | null = null;
+    let bestPct = 0;
+    for (const acc of accounts) {
+      const hint = acc.weeklyOtherClientHint;
+      if (hint?.hasConfirmedOther && hint.confirmedOtherPct > bestPct) {
+        bestPct = hint.confirmedOtherPct;
+        best = hint;
+      }
+    }
+    return best;
+  }, [accountId, accounts]);
+
+  const weeklyAccounts = weeklyAttributionList;
 
   const selectedAccountEmail = useMemo(() => {
     if (!accountId || accountId === 'all' || accountId === 'unattributed') return undefined;
@@ -183,10 +220,47 @@ export function UsagePage() {
   const cacheHitRate =
     summary.cacheHitRate ?? (cacheDenom > 0 ? (cachedTokens / cacheDenom) * 100 : 0);
 
-  const modelRows = useMemo(() => {
+  const medianOutputTps =
+    summary.medianOutputTps ??
+    summary.median_output_tps ??
+    report?.medianOutputTps ??
+    report?.median_output_tps ??
+    null;
+  const speedSampleCount =
+    Number(
+      summary.speedSampleCount ??
+        summary.speed_sample_count ??
+        report?.speedSampleCount ??
+        report?.speed_sample_count ??
+        0,
+    ) || 0;
+  const medianOutputTpsText = formatOutputTps(medianOutputTps);
+
+  const foldedModelRows = useMemo(() => {
     const raw = report?.byModel ?? report?.models ?? [];
     return sortModelsByUsage(foldThinkingVariants(raw));
   }, [report]);
+
+  const effortModelRows = useMemo(() => {
+    const rawEffort = report?.byModelEffort ?? report?.by_model_effort ?? [];
+    if (rawEffort.length > 0) {
+      return normalizeEffortModelRows(rawEffort);
+    }
+    return foldedModelRows;
+  }, [foldedModelRows, report]);
+
+  const hasThinkingEffortVariants = useMemo(() => {
+    const flag =
+      report?.hasThinkingEffortVariants ??
+      report?.has_thinking_effort_variants ??
+      summary.hasThinkingEffortVariants ??
+      summary.has_thinking_effort_variants;
+    if (typeof flag === 'boolean') return flag;
+    return effortModelRows.some((r) => Boolean(thinkingEffortDisplayLabel(r.thinkingEffort)));
+  }, [effortModelRows, report, summary]);
+
+  const showEffortSplit = hasThinkingEffortVariants && effortSplit;
+  const modelRows = showEffortSplit ? effortModelRows : foldedModelRows;
 
   const trendPoints = useMemo<TrendBarPoint[]>(() => {
     if (period === 'today') {
@@ -217,6 +291,61 @@ export function UsagePage() {
       });
     }
 
+    if (period === 'custom') {
+      const customRange = report?.customRange ?? report?.custom_range;
+      const resolvedStart = (
+        (customRange as { startDate?: string; start_date?: string } | undefined)?.startDate ??
+        (customRange as { startDate?: string; start_date?: string } | undefined)?.start_date ??
+        customStartDate
+      ).trim();
+      const isSingleDay =
+        (customRange as { isSingleDay?: boolean; is_single_day?: boolean } | undefined)?.isSingleDay ??
+        (customRange as { isSingleDay?: boolean; is_single_day?: boolean } | undefined)?.is_single_day ??
+        (Boolean(customStartDate) && customStartDate === customEndDate);
+      if (isSingleDay) {
+        const hourly = report?.todayHourly ?? [];
+        const map = new Map<number, { tokens: number; requests: number }>();
+        for (const item of hourly) {
+          const h = parseHourIndex(item);
+          if (h !== null) {
+            const prev = map.get(h) ?? { tokens: 0, requests: 0 };
+            map.set(h, {
+              tokens: prev.tokens + (Number(item.totalTokens ?? item.total_tokens ?? 0) || 0),
+              requests: prev.requests + (Number(item.requestCount ?? item.request_count ?? 0) || 0),
+            });
+          }
+        }
+        const nowHour = new Date().getHours();
+        const isToday = resolvedStart === formatLocalIsoDate(new Date());
+        return Array.from({ length: 24 }, (_, hour) => {
+          const hh = String(hour).padStart(2, '0');
+          const row = map.get(hour);
+          const tokensVal = row?.tokens ?? 0;
+          const val = chartMetric === 'requests' ? row?.requests ?? 0 : tokensVal;
+          return {
+            label: locale === 'en' ? `${hh}h` : `${hh}时`,
+            tooltipLabel: `${resolvedStart || ''} ${hh}:00`.trim(),
+            value: val,
+            isFuture: isToday && val === 0 && hour > nowHour,
+          };
+        });
+      }
+      const daily = report?.dailyTrends ?? [];
+      return daily.map((d) => {
+        const shortDate = d.date.length >= 10 ? d.date.slice(5) : d.date;
+        const tokensVal = Number(d.totalTokens ?? d.total_tokens ?? 0) || 0;
+        const val =
+          chartMetric === 'requests'
+            ? Number(d.requestCount ?? d.request_count ?? 0) || 0
+            : tokensVal;
+        return {
+          label: shortDate,
+          tooltipLabel: d.date,
+          value: val,
+        };
+      });
+    }
+
     const daily = report?.dailyTrends ?? [];
     const limit = period === '7d' ? 7 : period === '30d' ? 30 : Math.max(30, daily.length);
     return daily.slice(-limit).map((d) => {
@@ -232,7 +361,7 @@ export function UsagePage() {
         value: val,
       };
     });
-  }, [period, report, chartMetric, locale, t]);
+  }, [period, report, chartMetric, customStartDate, customEndDate, locale, t]);
 
   // Donut slices (top 4 + Other)
   const { donutSlices, effectiveTotalUsd } = useMemo(() => {
@@ -245,9 +374,12 @@ export function UsagePage() {
     let otherUsd = 0;
     let otherCount = 0;
     priced.forEach((m, idx) => {
+      const baseLabel = localizedModelLabel(m.model, locale);
+      const effortLabel = showEffortSplit ? thinkingEffortDisplayLabel(m.thinkingEffort) : null;
+      const sliceLabel = effortLabel ? `${baseLabel} (${effortLabel})` : baseLabel;
       if (idx < 4 || priced.length <= 5) {
         slices.push({
-          label: localizedModelLabel(m.model, locale),
+          label: sliceLabel,
           usd: m.estimatedUsd,
           color: DONUT_PALETTE[idx % DONUT_PALETTE.length],
         });
@@ -264,7 +396,7 @@ export function UsagePage() {
       });
     }
     return { donutSlices: slices, effectiveTotalUsd: effTotal };
-  }, [modelRows, estimatedUsd, locale, t]);
+  }, [modelRows, estimatedUsd, showEffortSplit, locale, t]);
 
   const unpricedCount = summary.unpricedModels ?? modelRows.filter((m) => !m.priced && !m.partiallyPriced && m.totalTokens > 0).length;
   const failedDbs = summary.failedDatabasesCount ?? 0;
@@ -281,12 +413,16 @@ export function UsagePage() {
     unpricedCount > 0;
 
   const handleExport = async () => {
-    if (!report) return;
+    if (!report || isCustomInvalid) return;
     const defaultName = t('usage.models.export_filename', { period });
     const path = await pickSaveJsonPath(t('usage.title'), defaultName);
     if (!path) return;
     try {
-      await saveJsonFile(path, report);
+      const payload =
+        period === 'custom' && !report.customRange && !report.custom_range
+          ? { ...report, customRange: { startDate: customStartDate, endDate: customEndDate } }
+          : report;
+      await saveJsonFile(path, payload);
       showToast(t('usage_log.export.done'));
     } catch (err) {
       showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
@@ -319,18 +455,26 @@ export function UsagePage() {
           <button
             type="button"
             className="gb-btn gb-btn-sm"
-            disabled={!reachable || loading}
+            disabled={!reachable || loading || isCustomInvalid}
             onClick={() => {
+              if (isCustomInvalid) return;
               const seq = ++fetchSeqRef.current;
-              if (environmentId === 'all' && accountId === 'all') {
+              if (period !== 'custom' && environmentId === 'all' && accountId === 'all') {
                 void fetchUsage(period, true);
               } else {
-                void fetchUsage(period, true, environmentId, accountId).then((res) => {
+                void fetchUsage(
+                  period,
+                  true,
+                  environmentId,
+                  accountId,
+                  period === 'custom' ? customStartDate : undefined,
+                  period === 'custom' ? customEndDate : undefined,
+                ).then((res) => {
                   if (fetchSeqRef.current === seq && res) setScopedReport(res);
                 });
               }
-              if (accountId !== 'unattributed') {
-                void fetchWeeklyAttribution(accountId);
+              if (weeklyExpanded && accountId !== 'unattributed') {
+                void fetchWeeklyAttribution(accountId, weeklyHistoryLoaded);
               }
             }}
           >
@@ -340,7 +484,7 @@ export function UsagePage() {
           <button
             type="button"
             className="gb-btn gb-btn-sm"
-            disabled={!report || loading}
+            disabled={!report || loading || isCustomInvalid}
             onClick={handleExport}
           >
             <Download size={12} />
@@ -459,6 +603,45 @@ export function UsagePage() {
         </div>
       )}
 
+      {period === 'custom' && (
+        <div
+          className="gb-subcard"
+          style={{
+            padding: '8px 13px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+          }}
+        >
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+            <span>{t('usage.custom.start_date')}</span>
+            <input
+              type="date"
+              className="gb-input tabular"
+              style={{ height: 26, fontSize: 11.5, padding: '0 8px' }}
+              value={customStartDate}
+              onChange={(e) => setCustomStartDate(e.target.value)}
+            />
+          </label>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+            <span>{t('usage.custom.end_date')}</span>
+            <input
+              type="date"
+              className="gb-input tabular"
+              style={{ height: 26, fontSize: 11.5, padding: '0 8px' }}
+              value={customEndDate}
+              onChange={(e) => setCustomEndDate(e.target.value)}
+            />
+          </label>
+          {isCustomInvalid && (
+            <span style={{ fontSize: 11.5, color: 'var(--warning)', fontWeight: 500 }}>
+              {t('usage.custom.invalid_range')}
+            </span>
+          )}
+        </div>
+      )}
+
       {selectedSshHost && (selectedSshHost.state === 'offline_recent' || selectedSshHost.state === 'historical_only') && (
         <div className="gb-subcard" style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-secondary)' }}>
           {selectedSshHost.state === 'offline_recent'
@@ -466,18 +649,6 @@ export function UsagePage() {
             : t('usage.env.historical_notice', { host: selectedSshHost.hostLabel })}
         </div>
       )}
-
-      {/* Passive Client Weekly Quota Attribution */}
-      <WeeklyQuotaUsageCard
-        accounts={weeklyAccounts}
-        selectedAccountId={accountId}
-        selectedAccountEmail={selectedAccountEmail}
-        activeAccountId={activeAccountId}
-        activeEmail={activeAccountEmail}
-        locale={locale}
-        isDark={isDark}
-        t={t}
-      />
 
       {/* Full-width Token Usage & Trend Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -702,14 +873,54 @@ export function UsagePage() {
                 </div>
               </div>
             </div>
+
+            <div className="gb-divider" />
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.output_speed')}</div>
+                <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  {medianOutputTpsText
+                    ? speedSampleCount > 0
+                      ? t('usage.speed.median_desc', { count: formatInteger(speedSampleCount, locale) })
+                      : ''
+                    : t('usage.speed.no_samples')}
+                </div>
+              </div>
+              <div className="tabular" style={{ fontSize: 21, fontWeight: 700, flexShrink: 0 }}>
+                {medianOutputTpsText ?? '--'}
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
       {/* Model Breakdown List */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.model_breakdown')}</span>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.model_breakdown')}</span>
+            {hasThinkingEffortVariants && (
+              <div className="gb-segmented" role="tablist" aria-label={t('usage.model_view.a11y')}>
+                <button
+                  type="button"
+                  className={`gb-segmented-btn ${!effortSplit ? 'active' : ''}`}
+                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                  onClick={() => setEffortSplit(false)}
+                >
+                  {t('usage.model_view.folded')}
+                </button>
+                <button
+                  type="button"
+                  className={`gb-segmented-btn ${effortSplit ? 'active' : ''}`}
+                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                  onClick={() => setEffortSplit(true)}
+                >
+                  {t('usage.model_view.by_effort')}
+                </button>
+              </div>
+            )}
+          </div>
           <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
             {modelRows.length > 0 ? t('usage.models.count', { count: modelRows.length }) : ''}
           </span>
@@ -733,6 +944,8 @@ export function UsagePage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             {modelRows.map((item, idx) => {
               const name = localizedModelLabel(item.model, locale);
+              const effortLabel = showEffortSplit ? thinkingEffortDisplayLabel(item.thinkingEffort) : null;
+              const speedLabel = formatOutputTps(item.medianOutputTps);
               const sharePct =
                 totalTokens > 0 ? Math.min(100, Math.max(0, Math.round((item.totalTokens / totalTokens) * 100))) : 0;
               const shareText = item.totalTokens > 0 && sharePct === 0 ? '<1%' : `${sharePct}%`;
@@ -744,7 +957,7 @@ export function UsagePage() {
                   : '$0.00';
 
               return (
-                <div key={item.model}>
+                <div key={`${item.model}::${item.thinkingEffort ?? ''}::${idx}`}>
                   {idx > 0 && <div className="gb-divider" style={{ marginBottom: 12 }} />}
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -763,16 +976,26 @@ export function UsagePage() {
                         <BrandIcons fallbackName={name} size={16} isDark={isDark} />
                       </div>
                       <div style={{ minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontSize: 13.5,
-                            fontWeight: 600,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {name}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          <span
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: 600,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {name}
+                          </span>
+                          {effortLabel && (
+                            <span
+                              className="gb-pill gb-pill-blue"
+                              style={{ height: 17, fontSize: 10, padding: '0 6px', flexShrink: 0 }}
+                            >
+                              {effortLabel}
+                            </span>
+                          )}
                         </div>
                         <div
                           className="tabular"
@@ -786,6 +1009,7 @@ export function UsagePage() {
                           <span>
                             {t('usage.model_row.requests', { count: formatInteger(item.requestCount, locale) })}
                           </span>
+                          {speedLabel && <span>{speedLabel}</span>}
                         </div>
                       </div>
                     </div>
@@ -806,6 +1030,29 @@ export function UsagePage() {
         )}
       </div>
 
+      {/* Passive Client Weekly Quota Reconciliation (default collapsed, lazy IPC, below Model Breakdown) */}
+      <WeeklyQuotaUsageCard
+        accounts={weeklyAccounts}
+        externalHint={externalWeeklyHint}
+        selectedAccountId={accountId}
+        selectedAccountEmail={selectedAccountEmail}
+        activeAccountId={activeAccountId}
+        activeEmail={activeAccountEmail}
+        privacyMasked={Boolean(config.privacyMaskAccounts)}
+        expanded={weeklyExpanded}
+        onExpandedChange={setWeeklyExpanded}
+        loading={weeklyAttributionLoading}
+        historyLoaded={weeklyHistoryLoaded}
+        onRequestLoad={(includeHistory) => {
+          void fetchWeeklyAttribution(accountId, includeHistory).then(() => {
+            if (includeHistory) setWeeklyHistoryLoaded(true);
+          });
+        }}
+        locale={locale}
+        isDark={isDark}
+        t={t}
+      />
+
       {/* Warning / Scope Footer */}
       {hasFooterNotice && (
         <div
@@ -817,7 +1064,7 @@ export function UsagePage() {
           }}
         >
           {readError
-            ? t('usage.error.read_keep_cached', { period, error: readError })
+            ? t('usage.error.read_keep_cached', { period: t(`usage.period.${period}`), error: readError })
             : [
                 summary.availability === 'cached' ? t('usage.status.cached_record') : '',
                 usageScopeText(scannedDbs, discoveredDbs, failedDbs, skippedRecs, unknownRecs, locale),
@@ -831,6 +1078,8 @@ export function UsagePage() {
       <UsageLogModal
         open={logOpen}
         initialPeriod={period}
+        initialCustomStartDate={period === 'custom' ? customStartDate : undefined}
+        initialCustomEndDate={period === 'custom' ? customEndDate : undefined}
         initialEnvironmentId={environmentId}
         initialAccountId={accountId}
         availableAccounts={availableAccountOptions}

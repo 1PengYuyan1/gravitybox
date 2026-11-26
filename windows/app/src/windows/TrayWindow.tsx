@@ -46,9 +46,9 @@ import {
 import { formatBarTitle, parseQuotaContract } from '../lib/quota';
 import { normalizeSshEnvironment, sshStateSortOrder } from '../lib/ssh';
 import { hideTrayWindow, quitApp, setTrayAutohideSuppressed, showMainWindow } from '../lib/tauri';
-import type { LanguageSetting, UsagePeriodKey, UsageSummaryReply } from '../lib/types';
+import type { FixedUsagePeriodKey, LanguageSetting, UsageSummaryReply } from '../lib/types';
 
-const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all'];
+const PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
 
 export function TrayWindow() {
   const {
