@@ -315,7 +315,7 @@ test('IT-02: generate-icons.mjs 无 execSync、支持空格/特殊字符路径�
   assert.throws(() => resolveChromeBin({}, () => false), /CHROME_BIN/);
 });
 
-test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称、11 个 .win 词条完整、47 死 Key 已清、中文术语统一', async () => {
+test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称、11 个 .win 词条完整、37 死 Key 已清（10 个 Windows 1.3.0 复用 Key 保留）、中文术语统一', async () => {
   const [en, zh] = await Promise.all([
     readFile(join(repoRoot, 'assets/i18n/en.json'), 'utf8').then(JSON.parse),
     readFile(join(repoRoot, 'assets/i18n/zh-Hans.json'), 'utf8').then(JSON.parse),
@@ -376,13 +376,8 @@ test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称�
   assert.match(en.backend['maintenance.clear.success.win'], /Recycle Bin/);
   assert.match(zh.backend['maintenance.clear.success.win'], /回收站/);
 
-  // 3) IT-12: 47 个已核验 0 引用死 Key 全部移除
+  // 3) IT-12: 37 个已核验 0 引用死 Key 全部移除（集成收口：10 个被 windows/app 1.3.0 对齐复用的 Key 已恢复，由 integration-convergence 引用完整性门禁守护）
   const removedAppKeys = [
-    'weekly_attribution.tooltip.cycle',
-    'weekly_attribution.tooltip.local_usage',
-    'weekly_attribution.tooltip.ssh_part',
-    'weekly_attribution.tooltip.confidence',
-    'weekly_attribution.tooltip.passive_note',
     'menu_panel.usage.partial_prefix',
     'component.chart.recent_distribution',
     'quota.standalone.no_permission',
@@ -396,10 +391,7 @@ test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称�
     'ssh.context.env_share_note',
     'usage.account.unattributed_hint',
     'usage.account.switch_unattributed_btn',
-    'usage.env.offline_badge',
-    'usage.env.offline_tooltip',
     'usage_log.env.scope_prefix',
-    'usage_event.env.local',
     'usage_event.env.ssh',
     'ssh.presence.local_active',
     'ssh.presence.host_online',
@@ -410,14 +402,12 @@ test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称�
     'ssh.presence.following_focus',
     'accounts.ssh.used_on_hosts',
     'overview.ssh.companion_with_hosts',
-    'overview.ssh.remote_summary',
     'overview.ssh.back_to_overview',
     'menu_panel.ssh.following_focus_pill',
     'menu_panel.ssh.pinned_pill',
     'menu_panel.ssh.follow_focus_tooltip',
     'menu_panel.ssh.unfollow_reset_hint',
     'menu_panel.ssh.scope_all',
-    'menu_panel.ssh.scope_picker_a11y',
     'usage.env.historical_hint',
     'usage.env.offline_recent_hint',
     'usage.env.offline_hosts_note',

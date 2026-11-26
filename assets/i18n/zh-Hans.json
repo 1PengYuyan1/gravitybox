@@ -979,7 +979,17 @@
     "weekly_attribution.history.others_used": "其他端 {pct}%",
     "weekly_attribution.history.mixed_used": "混合 {pct}%",
     "weekly_attribution.history.metrics": "{tokens} Token · {requests} 次",
-    "weekly_attribution.card.footer_note": "零新增网络请求：仅基于本地账本与既有配额快照交叉核对「本机 + 同账号 SSH」，首次快照前与长混合区间如实归为未观测/混合，不做强行反推。"
+    "weekly_attribution.card.footer_note": "零新增网络请求：仅基于本地账本与既有配额快照交叉核对「本机 + 同账号 SSH」，首次快照前与长混合区间如实归为未观测/混合，不做强行反推。",
+    "usage.env.offline_badge": "离线 SSH · {count}",
+    "usage.env.offline_tooltip": "以下 SSH 主机当前离线，仍展示已同步的历史记录：{hosts}",
+    "usage_event.env.local": "本机",
+    "overview.ssh.remote_summary": "只读查看 SSH 主机 {host} 的实时配额与用量",
+    "menu_panel.ssh.scope_picker_a11y": "切换环境视角",
+    "weekly_attribution.tooltip.cycle": "当前周周期：{start} 至 {end}",
+    "weekly_attribution.tooltip.local_usage": "本周期本端：{tokens} Token · {requests} 次请求{sshPart}",
+    "weekly_attribution.tooltip.ssh_part": "（含 SSH {requests} 次 / {tokens} Token）",
+    "weekly_attribution.tooltip.confidence": "核对状态：{confidence}（有效校准样本 {samples} 个，快照 {snapshots} 个）",
+    "weekly_attribution.tooltip.passive_note": "仅基于本地账本与既有配额快照被动交叉核对，零新增网络请求。"
   },
   "backend": {
     "status.starting": "正在连接本机服务…",

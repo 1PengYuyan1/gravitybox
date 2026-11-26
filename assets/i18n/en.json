@@ -979,7 +979,17 @@
     "weekly_attribution.history.others_used": "Other {pct}%",
     "weekly_attribution.history.mixed_used": "Mixed {pct}%",
     "weekly_attribution.history.metrics": "{tokens} tokens · {requests} req",
-    "weekly_attribution.card.footer_note": "Zero extra network requests: three-tier passive reconciliation from the local ledger and cached quota snapshots; mixed and pre-snapshot gaps remain unattributed rather than guessed."
+    "weekly_attribution.card.footer_note": "Zero extra network requests: three-tier passive reconciliation from the local ledger and cached quota snapshots; mixed and pre-snapshot gaps remain unattributed rather than guessed.",
+    "usage.env.offline_badge": "Offline SSH · {count}",
+    "usage.env.offline_tooltip": "Disconnected SSH host(s) still showing previously synced history: {hosts}",
+    "usage_event.env.local": "Local",
+    "overview.ssh.remote_summary": "Read-only view of SSH host {host} quota & usage",
+    "menu_panel.ssh.scope_picker_a11y": "Switch Environment Scope",
+    "weekly_attribution.tooltip.cycle": "Weekly cycle: {start} to {end}",
+    "weekly_attribution.tooltip.local_usage": "This client this cycle: {tokens} tokens · {requests} req(s){sshPart}",
+    "weekly_attribution.tooltip.ssh_part": " (incl. SSH {requests} req / {tokens} tokens)",
+    "weekly_attribution.tooltip.confidence": "Attribution status: {confidence} ({samples} calibration sample(s), {snapshots} snapshot(s))",
+    "weekly_attribution.tooltip.passive_note": "Passively cross-checked from local ledger and cached quota snapshots with zero extra network requests."
   },
   "backend": {
     "status.starting": "Connecting to local service…",
