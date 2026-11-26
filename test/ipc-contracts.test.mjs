@@ -160,6 +160,109 @@ test('C01/C02: auto_switch_best 默认只读、execute 需确认，IPC 响应不
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {});
   }
 });
+
+test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档、weeklyOtherClientHint 与 account_delete 清理不复活', async () => {
+  const { dir, mgr } = await makeManager();
+  const nowMs = Date.now();
+  const s1Acc = 'SECRET_V130_ACCESS_AAA';
+  const s1Ref = 'SECRET_V130_REFRESH_BBB';
+  const s2Acc = 'SECRET_V130_ACCESS_CCC';
+  const s2Ref = 'SECRET_V130_REFRESH_DDD';
+  try {
+    const acc1 = await mgr.upsertAccount({
+      email: 'primary-contract@example.test',
+      name: 'Primary',
+      refreshToken: s1Ref,
+      accessToken: s1Acc,
+      idToken: 'SECRET_V130_ID_1',
+      expiresIn: 3600,
+    });
+    acc1.quota = seededQuota(nowMs, { percentage: 75, gemini: true, claude: true });
+    await mgr.saveAccount(acc1);
+    const acc2 = await mgr.upsertAccount({
+      email: 'standby-contract@example.test',
+      name: 'Standby',
+      refreshToken: s2Ref,
+      accessToken: s2Acc,
+      idToken: 'SECRET_V130_ID_2',
+      expiresIn: 3600,
+    });
+    acc2.quota = seededQuota(nowMs, { percentage: 60, gemini: true, claude: false });
+    await mgr.saveAccount(acc2);
+    await mgr.setCurrentAccount(acc1.id, 'app');
+
+    const backend = await startBackend(dir);
+    try {
+      const customValidRaw = (await exchange(dir, {
+        command: 'usage_summary',
+        period: 'custom',
+        startDate: '2026-11-20',
+        endDate: '2026-11-26',
+      })).split('\n')[0];
+      const customValid = JSON.parse(customValidRaw);
+      assert.equal(customValid.ok, true);
+      assert.equal(customValid.period, 'custom');
+      assert.equal(customValid.customRange?.startDate, '2026-11-20');
+      assert.equal(customValid.customRange?.endDate, '2026-11-26');
+      assert.equal(Array.isArray(customValid.byModelEffort), true);
+      assert.equal(typeof customValid.hasThinkingEffortVariants, 'boolean');
+      assert.equal('medianOutputTps' in customValid.summary, true);
+      assert.equal('speedSampleCount' in customValid.summary, true);
+
+      const customInvalidRaw = (await exchange(dir, {
+        command: 'usage_summary',
+        period: 'custom',
+        startDate: '2026-11-26',
+        endDate: '2026-11-20',
+      })).split('\n')[0];
+      const customInvalid = JSON.parse(customInvalidRaw);
+      assert.equal(customInvalid.ok, false);
+      assert.ok(typeof customInvalid.error === 'string' && customInvalid.error.length > 0);
+
+      const dashRaw = (await exchange(dir, { command: 'dashboard_summary' })).split('\n')[0];
+      for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(dashRaw.includes(secret), false, `dashboard_summary 不得泄露 ${secret}`);
+      }
+      const dashRes = JSON.parse(dashRaw);
+      assert.equal(dashRes.ok, true);
+      assert.equal('weeklyOtherClientHint' in dashRes.accounts, true);
+
+      const listRaw = (await exchange(dir, { command: 'account_list' })).split('\n')[0];
+      for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(listRaw.includes(secret), false, `account_list 不得泄露 ${secret}`);
+      }
+      const listRes = JSON.parse(listRaw);
+      assert.equal(listRes.ok, true);
+      assert.equal(Array.isArray(listRes.accounts), true);
+      assert.ok(listRes.accounts.every(item => 'weeklyOtherClientHint' in item));
+
+      const weeklyNoHistRaw = (await exchange(dir, { command: 'weekly_quota_usage', includeHistory: false })).split('\n')[0];
+      const weeklyWithHistRaw = (await exchange(dir, { command: 'weekly_quota_usage', includeHistory: true })).split('\n')[0];
+      for (const raw of [weeklyNoHistRaw, weeklyWithHistRaw]) {
+        for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
+          assert.equal(raw.includes(secret), false, `weekly_quota_usage 不得泄露 ${secret}`);
+        }
+        const parsed = JSON.parse(raw);
+        assert.equal(parsed.ok, true);
+        assert.equal(Array.isArray(parsed.accounts), true);
+      }
+
+      const delRes = JSON.parse((await exchange(dir, { command: 'account_delete', id: acc2.id })).split('\n')[0]);
+      assert.equal(delRes.ok, true);
+      const afterDelWeekly = JSON.parse((await exchange(dir, { command: 'weekly_quota_usage', includeHistory: true })).split('\n')[0]);
+      assert.equal(afterDelWeekly.ok, true);
+      assert.equal(
+        afterDelWeekly.accounts.some(a => a.email === 'standby-contract@example.test'),
+        false,
+        '删除 acc2 后 weekly_quota_usage 不得幽灵复活已删邮箱',
+      );
+    } finally {
+      await stopBackendChild(backend.child);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {});
+  }
+});
 });
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
