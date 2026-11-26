@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   buildAccountQuotaOverview,
@@ -14,22 +13,38 @@ import {
   extractGroupMemberLabels,
   extractStandaloneGeminiCodename,
   findGroupForModelByDescription,
+  isOrchestratorMetaModel,
   normalizeBaseModelKey,
   normalizeGroupMemberKey,
   normalizeResetTime,
   normalizeStoredGroups,
   type NormalizedGroup,
 } from './quota.js';
-import { isUnknownModelName, resolveDatabaseModelFullName, type GenerationEvent } from './usage-types.js';
+import { isUnknownModelName, resolveDatabaseModelFullName } from './usage-types.js';
 
 export type WeeklyAttributionConfidence = 'high' | 'medium' | 'low' | 'calibrating' | 'none';
+
+export interface WeeklyOtherClientHintPool {
+  poolKey: string;
+  displayName: string;
+  confirmedOtherUsedPct: number;
+  totalUsedPct: number;
+}
+
+export interface WeeklyOtherClientHint {
+  hasConfirmedOther: boolean;
+  confirmedOtherPct: number;
+  pools: WeeklyOtherClientHintPool[];
+  updatedAtSec: number;
+}
 
 export interface WeeklyCycleHistoryEntry {
   cycleStartSec: number;
   resetTimeSec: number;
-  totalUsedPct: number | null;
-  localEstimatedUsedPct: number | null;
-  otherEstimatedUsedPct: number | null;
+  totalUsedPct: number;
+  observedLocalUsedPct: number;
+  confirmedOtherUsedPct: number;
+  unobservedMixedUsedPct: number;
   localTokens: number;
   localRequests: number;
   localUsd: number;
@@ -47,8 +62,9 @@ export interface WeeklyPoolAttribution {
   resetTimeIso: string;
   remainingPct: number;
   totalUsedPct: number;
-  localEstimatedUsedPct: number | null;
-  otherEstimatedUsedPct: number | null;
+  observedLocalUsedPct: number;
+  confirmedOtherUsedPct: number;
+  unobservedMixedUsedPct: number;
   localTokens: number;
   localRequests: number;
   localUsd: number;
@@ -60,8 +76,6 @@ export interface WeeklyPoolAttribution {
   usdPer1Pct: number | null;
   snapshotCount: number;
   firstSnapshotAt: number | null;
-  hasPreSnapshotEstimate: boolean;
-  ambiguousDropPct: number;
   recentCycles: WeeklyCycleHistoryEntry[];
 }
 
@@ -71,6 +85,8 @@ export interface AccountWeeklyAttribution {
   name?: string | null;
   tier?: string;
   generatedAtSec: number;
+  hasConfirmedOther: boolean;
+  confirmedOtherPct: number;
   pools: WeeklyPoolAttribution[];
 }
 
@@ -107,15 +123,26 @@ interface PersistedWeeklySnapshotFile {
   accounts: Record<string, WeeklyAccountSnapshotRecord>;
 }
 
-export type WeeklyAttributionEvent = GenerationEvent & {
-  db_file?: string;
+export interface WeeklyAttributionEvent {
+  event_key?: string;
+  timestamp_seconds: number;
+  model: string;
+  model_display_name?: string | null;
+  account_id?: string | null;
+  account_email?: string | null;
+  environment_kind?: 'local' | 'ssh' | string | null;
+  total_tokens?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
   estimated_usd?: number | null;
   priced?: boolean;
-};
+  db_file?: string;
+}
 
 const WEEK_SEC = 7 * 86400;
 const MAX_CYCLES_PER_POOL = 8;
-const MAX_POINTS_PER_CYCLE = 500;
+const MAX_POINTS_PER_CYCLE = 200;
 const MAX_RECENT_CYCLES = 4;
 const SAME_CYCLE_RESET_TOLERANCE_SEC = 3600;
 const SAME_CYCLE_REMAINING_TOLERANCE = 0.02;
@@ -125,13 +152,13 @@ const SAVE_DEBOUNCE_MS = 5_000;
 const IDLE_SAVE_THROTTLE_MS = 300_000;
 const MIN_DROP_THRESHOLD = 0.00005;
 const LAG_BUFFER_SEC = 90;
-const CARRY_LOOKBACK_SEC = 6 * 3600;
 const SHORT_GAP_SEC = 15 * 60;
-const SILENT_THRESHOLD_SEC = 180;
 const MIN_CALIBRATION_USD = 0.01;
 const MIN_CALIBRATION_DROP = 0.002;
-const MIN_CALIBRATION_TOKENS = 100;
+const MIN_CLEAN_SAMPLES_FOR_SPIKE_CLIP = 3;
 const SPIKE_CLIP_MULTIPLIER = 1.8;
+const MEANINGFUL_HINT_DROP = 0.01;
+const CONFIRMED_OTHER_HINT_THRESHOLD_PCT = 1.0;
 const MAX_QUERY_LOOKBACK_SEC = 60 * 86400;
 
 function hasMeaningfulRemainingChange(nextRemaining: number, prevRemaining: number): boolean {
@@ -148,13 +175,18 @@ function round4(value: number): number {
   return Object.is(r, -0) ? 0 : r;
 }
 
-function round6(value: number): number {
-  const r = Math.round(value * 1_000_000) / 1_000_000;
-  return Object.is(r, -0) ? 0 : r;
-}
-
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function eventTotalTokens(ev: WeeklyAttributionEvent): number {
+  if (typeof ev.total_tokens === 'number' && Number.isFinite(ev.total_tokens) && ev.total_tokens >= 0) {
+    return ev.total_tokens;
+  }
+  const input = typeof ev.input_tokens === 'number' && Number.isFinite(ev.input_tokens) ? ev.input_tokens : 0;
+  const output = typeof ev.output_tokens === 'number' && Number.isFinite(ev.output_tokens) ? ev.output_tokens : 0;
+  const cached = typeof ev.cached_tokens === 'number' && Number.isFinite(ev.cached_tokens) ? ev.cached_tokens : 0;
+  return Math.max(0, input + output + cached);
 }
 
 function canonicalTierForMatching(rawTier: unknown): string {
@@ -163,12 +195,7 @@ function canonicalTierForMatching(rawTier: unknown): string {
   if (!trimmed) return '';
   const normalized = normalizeSubscriptionTier(trimmed);
   const pendingLabel = bt('quota.tier.pending');
-  if (
-    !normalized ||
-    normalized === pendingLabel ||
-    normalized === '待确认' ||
-    normalized === 'Pending'
-  ) {
+  if (!normalized || normalized === pendingLabel || normalized === '待确认' || normalized === 'Pending') {
     return '';
   }
   return normalized;
@@ -194,12 +221,7 @@ function sanitizePoint(raw: unknown): WeeklySnapshotPoint | null {
     : null;
   if (at === null || rawLastSeen === null || remaining === null) return null;
   const source = typeof obj.source === 'string' && obj.source.trim() ? obj.source.trim() : 'cloud';
-  return {
-    at,
-    lastSeenAt: Math.max(at, rawLastSeen),
-    remaining,
-    source,
-  };
+  return { at, lastSeenAt: Math.max(at, rawLastSeen), remaining, source };
 }
 
 function capCyclePoints(points: WeeklySnapshotPoint[]): WeeklySnapshotPoint[] {
@@ -207,6 +229,21 @@ function capCyclePoints(points: WeeklySnapshotPoint[]): WeeklySnapshotPoint[] {
   const first = points[0];
   const tail = points.slice(-(MAX_POINTS_PER_CYCLE - 1));
   return first ? [first, ...tail] : points.slice(-MAX_POINTS_PER_CYCLE);
+}
+
+function mergeSnapshotPoints(a: WeeklySnapshotPoint[], b: WeeklySnapshotPoint[]): WeeklySnapshotPoint[] {
+  const byAt = new Map<number, WeeklySnapshotPoint>();
+  for (const pt of [...a, ...b]) {
+    const existing = byAt.get(pt.at);
+    if (!existing) {
+      byAt.set(pt.at, { ...pt });
+      continue;
+    }
+    existing.lastSeenAt = Math.max(existing.lastSeenAt, pt.lastSeenAt);
+    existing.remaining = Math.min(existing.remaining, pt.remaining);
+    if (pt.source) existing.source = pt.source;
+  }
+  return capCyclePoints([...byAt.values()].sort((l, r) => l.at - r.at));
 }
 
 function sanitizeCycle(raw: unknown): WeeklySnapshotCycle | null {
@@ -220,8 +257,7 @@ function sanitizeCycle(raw: unknown): WeeklySnapshotCycle | null {
     ? Math.floor(obj.cycleStartSec)
     : resetTimeSec - WEEK_SEC;
   const resetTimeIso = normalizeResetTime(obj.resetTimeIso) ?? new Date(resetTimeSec * 1000).toISOString();
-  const rawPoints = Array.isArray(obj.points) ? obj.points : [];
-  const points = rawPoints
+  const points = (Array.isArray(obj.points) ? obj.points : [])
     .map(sanitizePoint)
     .filter((p): p is WeeklySnapshotPoint => p !== null)
     .sort((a, b) => a.at - b.at);
@@ -266,28 +302,60 @@ function sanitizeSnapshotData(raw: unknown): PersistedWeeklySnapshotFile {
         ? poolObj.displayName.trim()
         : poolKey;
       const poolTier = canonicalTierForMatching(poolObj.tier) || accTier;
-      const rawCycles = Array.isArray(poolObj.cycles) ? poolObj.cycles : [];
-      const cycles = rawCycles
+      const cycles = (Array.isArray(poolObj.cycles) ? poolObj.cycles : [])
         .map(sanitizeCycle)
         .filter((c): c is WeeklySnapshotCycle => c !== null)
         .sort((a, b) => a.resetTimeSec - b.resetTimeSec)
         .slice(-MAX_CYCLES_PER_POOL);
       if (cycles.length === 0) continue;
-      pools[poolKey] = {
-        poolKey,
-        displayName,
-        ...(poolTier ? { tier: poolTier } : {}),
-        cycles,
-      };
+      pools[poolKey] = { poolKey, displayName, ...(poolTier ? { tier: poolTier } : {}), cycles };
     }
     if (Object.keys(pools).length === 0) continue;
-    accounts[emailLower] = {
-      email: emailStr,
-      ...(accTier ? { tier: accTier } : {}),
-      pools,
-    };
+    accounts[emailLower] = { email: emailStr, ...(accTier ? { tier: accTier } : {}), pools };
   }
   return { version: 1, accounts };
+}
+
+function mergeAccountRecords(base: WeeklyAccountSnapshotRecord, overlay: WeeklyAccountSnapshotRecord): WeeklyAccountSnapshotRecord {
+  const mergedPools: Record<string, WeeklyPoolSnapshotRecord> = {};
+  for (const [poolKey, basePool] of Object.entries(base.pools)) {
+    mergedPools[poolKey] = {
+      ...basePool,
+      cycles: basePool.cycles.map(c => ({ ...c, points: c.points.map(p => ({ ...p })) })),
+    };
+  }
+  for (const [poolKey, overlayPool] of Object.entries(overlay.pools)) {
+    const targetPool = mergedPools[poolKey];
+    if (!targetPool) {
+      mergedPools[poolKey] = {
+        ...overlayPool,
+        cycles: overlayPool.cycles.map(c => ({ ...c, points: c.points.map(p => ({ ...p })) })),
+      };
+      continue;
+    }
+    if (overlayPool.displayName) targetPool.displayName = overlayPool.displayName;
+    if (overlayPool.tier) targetPool.tier = overlayPool.tier;
+    for (const oc of overlayPool.cycles) {
+      const existing = targetPool.cycles.find(c => Math.abs(c.resetTimeSec - oc.resetTimeSec) <= SAME_CYCLE_RESET_TOLERANCE_SEC);
+      if (!existing) {
+        targetPool.cycles.push({ ...oc, points: oc.points.map(p => ({ ...p })) });
+      } else {
+        existing.resetTimeSec = oc.resetTimeSec;
+        existing.resetTimeIso = oc.resetTimeIso;
+        existing.cycleStartSec = oc.cycleStartSec;
+        if (oc.tier) existing.tier = oc.tier;
+        existing.points = mergeSnapshotPoints(existing.points, oc.points);
+      }
+    }
+    targetPool.cycles = targetPool.cycles
+      .sort((a, b) => a.resetTimeSec - b.resetTimeSec)
+      .slice(-MAX_CYCLES_PER_POOL);
+  }
+  return {
+    email: overlay.email || base.email,
+    ...(overlay.tier || base.tier ? { tier: overlay.tier || base.tier } : {}),
+    pools: mergedPools,
+  };
 }
 
 interface ExtractedWeeklyBucket {
@@ -341,7 +409,6 @@ function extractWeeklyBucketsFromQuota(
   }
 
   const byPool = new Map<string, ExtractedWeeklyBucket>();
-
   for (const group of overview.projectedQuotaGroups ?? []) {
     const poolKey = group.key.trim().toLowerCase();
     if (!poolKey) continue;
@@ -361,10 +428,8 @@ function extractWeeklyBucketsFromQuota(
       ? Math.floor(weeklyWin.observedAt)
       : (typeof quota.last_updated === 'number' && quota.last_updated > 0 ? Math.floor(quota.last_updated) : referenceNowSec);
 
-    // Cross-check normalizedStoredGroups to ensure full raw remaining_fraction precision is preserved.
     for (const ng of groups) {
-      const ngKey = deriveGroupStandaloneKey(ng);
-      if (ngKey !== poolKey) continue;
+      if (deriveGroupStandaloneKey(ng) !== poolKey) continue;
       const matchingBuckets = ng.buckets.filter(b =>
         b.disabled !== true &&
         b.window === 'weekly' &&
@@ -381,9 +446,7 @@ function extractWeeklyBucketsFromQuota(
           Math.abs(Date.parse(chosen.reset_time) - resetMs) <= 60_000
         ) {
           remaining = chosen.remaining_fraction;
-          if (chosen.observed_at && chosen.observed_at > 0) {
-            bucketObs = Math.floor(chosen.observed_at);
-          }
+          if (chosen.observed_at && chosen.observed_at > 0) bucketObs = Math.floor(chosen.observed_at);
         }
       }
     }
@@ -399,10 +462,34 @@ function extractWeeklyBucketsFromQuota(
       source: weeklyWin.source ?? sourceDefault,
     });
   }
-
   return [...byPool.values()];
 }
 
+export function buildHintFromAttribution(attr: AccountWeeklyAttribution | null | undefined, nowSec = Math.floor(Date.now() / 1000)): WeeklyOtherClientHint | null {
+  if (!attr || attr.pools.length === 0) return null;
+  const affectedPools: WeeklyOtherClientHintPool[] = attr.pools
+    .filter(p => p.confirmedOtherUsedPct >= CONFIRMED_OTHER_HINT_THRESHOLD_PCT)
+    .map(p => ({
+      poolKey: p.poolKey,
+      displayName: p.displayName,
+      confirmedOtherUsedPct: p.confirmedOtherUsedPct,
+      totalUsedPct: p.totalUsedPct,
+    }));
+  const confirmedOtherPct = round1(
+    affectedPools.reduce((max, p) => Math.max(max, p.confirmedOtherUsedPct), 0),
+  );
+  return {
+    hasConfirmedOther: confirmedOtherPct >= CONFIRMED_OTHER_HINT_THRESHOLD_PCT,
+    confirmedOtherPct,
+    pools: affectedPools,
+    updatedAtSec: attr.generatedAtSec || nowSec,
+  };
+}
+
+/**
+ * 被动式周配额快照持久化与 O(1) 内存提示仓库。
+ * 纯异步读盘（零同步阻塞），支持账号删号精确清除。
+ */
 export class WeeklyQuotaSnapshotStore {
   readonly filePath: string;
   private data: PersistedWeeklySnapshotFile = { version: 1, accounts: {} };
@@ -413,9 +500,43 @@ export class WeeklyQuotaSnapshotStore {
   private nextSaveAtMs = 0;
   private lastWriteAtMs = 0;
   private writeChain: Promise<void> = Promise.resolve();
+  private revision = 0;
+  private preLoadMutatedEmails = new Set<string>();
+  private purgedBeforeLoadEmails = new Set<string>();
+  private memoryHints = new Map<string, WeeklyOtherClientHint>();
+  private onHintDirty?: (email: string) => void;
 
   constructor(readonly stateDir: string) {
     this.filePath = join(stateDir, 'weekly-quota-snapshots.json');
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  setOnHintDirty(cb?: (email: string) => void): void {
+    this.onHintDirty = cb;
+  }
+
+  getMemoryHint(email: string | null | undefined): WeeklyOtherClientHint | null {
+    const emailLower = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!emailLower) return null;
+    return this.memoryHints.get(emailLower) ?? null;
+  }
+
+  setMemoryHint(email: string | null | undefined, attr: AccountWeeklyAttribution | null): void {
+    const emailLower = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!emailLower) return;
+    if (!attr || !attr.hasConfirmedOther) {
+      this.memoryHints.delete(emailLower);
+      return;
+    }
+    const hint = buildHintFromAttribution(attr);
+    if (!hint || !hint.hasConfirmedOther) {
+      this.memoryHints.delete(emailLower);
+      return;
+    }
+    this.memoryHints.set(emailLower, hint);
   }
 
   async load(): Promise<void> {
@@ -424,15 +545,30 @@ export class WeeklyQuotaSnapshotStore {
     this.loadPromise = (async () => {
       try {
         const raw = await readOptionalJson<unknown>(this.filePath, 'weekly-quota-snapshots.json');
-        if (!this.loaded && raw !== null) {
-          this.data = sanitizeSnapshotData(raw);
+        if (raw !== null) {
+          const diskData = sanitizeSnapshotData(raw);
+          const mergedAccounts: Record<string, WeeklyAccountSnapshotRecord> = {};
+          for (const [emailLower, diskAcc] of Object.entries(diskData.accounts)) {
+            if (this.purgedBeforeLoadEmails.has(emailLower)) continue;
+            const memAcc = this.preLoadMutatedEmails.has(emailLower) ? this.data.accounts[emailLower] : undefined;
+            mergedAccounts[emailLower] = memAcc ? mergeAccountRecords(diskAcc, memAcc) : diskAcc;
+          }
+          for (const emailLower of this.preLoadMutatedEmails) {
+            if (!mergedAccounts[emailLower] && this.data.accounts[emailLower]) {
+              mergedAccounts[emailLower] = this.data.accounts[emailLower]!;
+            }
+          }
+          this.data = { version: 1, accounts: mergedAccounts };
           this.lastWriteAtMs = Date.now();
+          if (Object.keys(mergedAccounts).length > 0) this.revision += 1;
         }
       } catch {
-        if (!this.loaded) {
+        if (this.preLoadMutatedEmails.size === 0) {
           this.data = { version: 1, accounts: {} };
         }
       } finally {
+        this.preLoadMutatedEmails.clear();
+        this.purgedBeforeLoadEmails.clear();
         this.loaded = true;
         this.loadPromise = null;
       }
@@ -440,24 +576,10 @@ export class WeeklyQuotaSnapshotStore {
     return this.loadPromise;
   }
 
-  private ensureLoadedSync(): void {
-    if (this.loaded) return;
-    try {
-      const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as unknown;
-      this.data = sanitizeSnapshotData(raw);
-      this.lastWriteAtMs = Date.now();
-    } catch {
-      // Missing or corrupt file starts with empty in-memory state.
-    }
-    this.loaded = true;
-  }
-
   private scheduleSave(delayMs: number): void {
     const clampedDelay = Math.max(0, Math.floor(delayMs));
     const targetAtMs = Date.now() + clampedDelay;
-    if (this.saveTimer && this.nextSaveAtMs > 0 && this.nextSaveAtMs <= targetAtMs) {
-      return;
-    }
+    if (this.saveTimer && this.nextSaveAtMs > 0 && this.nextSaveAtMs <= targetAtMs) return;
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
@@ -477,9 +599,7 @@ export class WeeklyQuotaSnapshotStore {
       this.saveTimer = null;
       this.nextSaveAtMs = 0;
     }
-    if (this.loadPromise) {
-      await this.loadPromise.catch(() => {});
-    }
+    if (this.loadPromise) await this.loadPromise.catch(() => {});
     if (!this.dirty) {
       await this.writeChain.catch(() => {});
       return;
@@ -500,6 +620,24 @@ export class WeeklyQuotaSnapshotStore {
     await run;
   }
 
+  async purgeAccount(email: string | null | undefined): Promise<boolean> {
+    const emailLower = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    if (!emailLower) return false;
+    this.memoryHints.delete(emailLower);
+    this.preLoadMutatedEmails.delete(emailLower);
+    if (!this.loaded) {
+      this.purgedBeforeLoadEmails.add(emailLower);
+      await this.load();
+    }
+    const existed = Object.hasOwn(this.data.accounts, emailLower);
+    if (!existed) return false;
+    delete this.data.accounts[emailLower];
+    this.dirty = true;
+    this.revision += 1;
+    await this.flush();
+    return true;
+  }
+
   recordQuotaSnapshot(input: {
     email: string;
     quota: QuotaData | null | undefined;
@@ -512,14 +650,11 @@ export class WeeklyQuotaSnapshotStore {
     const emailLower = emailTrimmed.toLowerCase();
     if (!emailLower) return false;
 
-    this.ensureLoadedSync();
-
-    const obsSec =
-      typeof input.observedAtSec === 'number' && Number.isFinite(input.observedAtSec) && input.observedAtSec > 0
-        ? Math.floor(input.observedAtSec)
-        : (typeof input.quota.last_updated === 'number' && input.quota.last_updated > 0
-            ? Math.floor(input.quota.last_updated)
-            : Math.floor(Date.now() / 1000));
+    const obsSec = typeof input.observedAtSec === 'number' && Number.isFinite(input.observedAtSec) && input.observedAtSec > 0
+      ? Math.floor(input.observedAtSec)
+      : (typeof input.quota.last_updated === 'number' && input.quota.last_updated > 0
+          ? Math.floor(input.quota.last_updated)
+          : Math.floor(Date.now() / 1000));
 
     const overview = buildAccountQuotaOverview({ quota: input.quota }, { nowMs: obsSec * 1000 });
     const sourceDefault = input.quota.source === 'live' ? 'live' : 'cloud';
@@ -549,11 +684,7 @@ export class WeeklyQuotaSnapshotStore {
 
     let accRec = this.data.accounts[emailLower];
     if (!accRec) {
-      accRec = {
-        email: emailTrimmed,
-        ...(resolvedTier ? { tier: resolvedTier } : {}),
-        pools: {},
-      };
+      accRec = { email: emailTrimmed, ...(resolvedTier ? { tier: resolvedTier } : {}), pools: {} };
       this.data.accounts[emailLower] = accRec;
     } else {
       accRec.email = emailTrimmed;
@@ -563,6 +694,7 @@ export class WeeklyQuotaSnapshotStore {
     let changed = false;
     let addedPoint = false;
     let updatedIdleOnly = false;
+    let meaningfulDrop = false;
 
     for (const bucket of buckets) {
       let poolRec = accRec.pools[bucket.poolKey];
@@ -599,12 +731,10 @@ export class WeeklyQuotaSnapshotStore {
           changed = true;
         }
         if (!lastPoint || hasMeaningfulRemainingChange(bucket.remaining, lastPoint.remaining)) {
-          latest.points.push({
-            at: obsSec,
-            lastSeenAt: obsSec,
-            remaining: bucket.remaining,
-            source: src,
-          });
+          if (lastPoint && lastPoint.remaining - bucket.remaining >= MEANINGFUL_HINT_DROP) {
+            meaningfulDrop = true;
+          }
+          latest.points.push({ at: obsSec, lastSeenAt: obsSec, remaining: bucket.remaining, source: src });
           latest.points = capCyclePoints(latest.points);
           changed = true;
           addedPoint = true;
@@ -614,21 +744,18 @@ export class WeeklyQuotaSnapshotStore {
           updatedIdleOnly = true;
         }
       } else {
-        // Ignore out-of-order stale cycles older than latest cycle.
         if (latest && bucket.resetTimeSec < latest.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC) {
           continue;
+        }
+        if (bucket.remaining <= 1 - MEANINGFUL_HINT_DROP) {
+          meaningfulDrop = true;
         }
         poolRec.cycles.push({
           cycleStartSec: bucket.resetTimeSec - WEEK_SEC,
           resetTimeSec: bucket.resetTimeSec,
           resetTimeIso: bucket.resetTimeIso,
           ...(resolvedTier ? { tier: resolvedTier } : {}),
-          points: [{
-            at: obsSec,
-            lastSeenAt: obsSec,
-            remaining: bucket.remaining,
-            source: src,
-          }],
+          points: [{ at: obsSec, lastSeenAt: obsSec, remaining: bucket.remaining, source: src }],
         });
         if (poolRec.cycles.length > MAX_CYCLES_PER_POOL) {
           poolRec.cycles = poolRec.cycles.slice(-MAX_CYCLES_PER_POOL);
@@ -639,12 +766,22 @@ export class WeeklyQuotaSnapshotStore {
     }
 
     if (changed) {
+      if (!this.loaded) {
+        this.preLoadMutatedEmails.add(emailLower);
+        this.purgedBeforeLoadEmails.delete(emailLower);
+      }
       this.dirty = true;
+      this.revision += 1;
       if (addedPoint) {
         this.scheduleSave(SAVE_DEBOUNCE_MS);
       } else if (updatedIdleOnly) {
         const elapsed = Date.now() - this.lastWriteAtMs;
         this.scheduleSave(Math.max(0, IDLE_SAVE_THROTTLE_MS - elapsed));
+      }
+      if (addedPoint && meaningfulDrop && this.onHintDirty) {
+        try {
+          this.onHintDirty(emailLower);
+        } catch {}
       }
     }
     return changed;
@@ -653,17 +790,10 @@ export class WeeklyQuotaSnapshotStore {
   getAccountRecord(email: string): WeeklyAccountSnapshotRecord | null {
     const emailLower = typeof email === 'string' ? email.trim().toLowerCase() : '';
     if (!emailLower) return null;
-    this.ensureLoadedSync();
     return this.data.accounts[emailLower] ?? null;
   }
 
-  listEmails(): string[] {
-    this.ensureLoadedSync();
-    return Object.values(this.data.accounts).map(a => a.email);
-  }
-
-  getEarliestCycleStartSec(email?: string, maxCyclesPerPool = MAX_RECENT_CYCLES + 1): number | null {
-    this.ensureLoadedSync();
+  getEarliestCycleStartSec(email?: string, maxCyclesPerPool = 1): number | null {
     let earliest: number | null = null;
     const considerAcc = (acc: WeeklyAccountSnapshotRecord | undefined) => {
       if (!acc) return;
@@ -679,9 +809,7 @@ export class WeeklyQuotaSnapshotStore {
     if (email) {
       considerAcc(this.data.accounts[email.trim().toLowerCase()]);
     } else {
-      for (const acc of Object.values(this.data.accounts)) {
-        considerAcc(acc);
-      }
+      for (const acc of Object.values(this.data.accounts)) considerAcc(acc);
     }
     return earliest;
   }
@@ -689,13 +817,21 @@ export class WeeklyQuotaSnapshotStore {
 
 export function mapModelToWeeklyPool(input: {
   model: string;
+  modelDisplayName?: string | null;
   standaloneWeeklyPoolKeys?: ReadonlySet<string>;
   quotaOverview?: QuotaOverview | null;
   normalizedGroups?: NormalizedGroup[];
   preferredCorePoolKeys?: ReadonlySet<string>;
-}): string {
+}): string | null {
   const rawModel = String(input.model ?? '').trim();
+  if (isOrchestratorMetaModel(rawModel, input.modelDisplayName)) {
+    return null;
+  }
   const resolvedModel = resolveDatabaseModelFullName(rawModel, null) || rawModel;
+  if (isOrchestratorMetaModel(resolvedModel, input.modelDisplayName ?? rawModel)) {
+    return null;
+  }
+
   const standaloneKeys = input.standaloneWeeklyPoolKeys ?? new Set<string>();
   const groups = input.normalizedGroups ?? [];
   const overview = input.quotaOverview ?? null;
@@ -714,6 +850,10 @@ export function mapModelToWeeklyPool(input: {
     return Boolean(baseKey && normalizeBaseModelKey(m.model_id ?? m.name) === baseKey);
   });
 
+  if (matchedOverviewModel && isOrchestratorMetaModel(matchedOverviewModel.model_id ?? matchedOverviewModel.name, matchedOverviewModel.display_name)) {
+    return null;
+  }
+
   if (matchedOverviewModel?.quota_bucket_name) {
     const bucketNorm = matchedOverviewModel.quota_bucket_name
       .trim()
@@ -721,28 +861,18 @@ export function mapModelToWeeklyPool(input: {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '');
-    if (bucketNorm && standaloneKeys.has(bucketNorm)) {
-      return bucketNorm;
-    }
+    if (bucketNorm && standaloneKeys.has(bucketNorm)) return bucketNorm;
   }
 
   if (groups.length > 0) {
     const descGroup = findGroupForModelByDescription(
-      {
-        model_id: resolvedModel,
-        name: rawModel,
-        display_name: matchedOverviewModel?.display_name ?? resolvedModel,
-      },
+      { model_id: resolvedModel, name: rawModel, display_name: matchedOverviewModel?.display_name ?? resolvedModel },
       groups,
     );
     if (descGroup) {
+      if (descGroup.family === 'gemini' || descGroup.family === 'claude') return descGroup.family;
       const gKey = deriveGroupStandaloneKey(descGroup);
-      if (descGroup.family === 'gemini' || descGroup.family === 'claude') {
-        return descGroup.family;
-      }
-      if (gKey && standaloneKeys.has(gKey)) {
-        return gKey;
-      }
+      if (gKey && standaloneKeys.has(gKey)) return gKey;
     }
   }
 
@@ -756,15 +886,12 @@ export function mapModelToWeeklyPool(input: {
     }
     for (const pg of overview.projectedQuotaGroups as ProjectedQuotaGroup[]) {
       const pgKey = pg.key.trim().toLowerCase();
-      if (!pg.isStandalone || !standaloneKeys.has(pgKey)) continue;
-      if (pg.description) {
-        const labels = extractGroupMemberLabels(pg.description);
-        if (labels.some(lbl => {
-          const nk = normalizeGroupMemberKey(lbl);
-          return nk && candKeys.has(nk);
-        })) {
-          return pgKey;
-        }
+      if (!pg.isStandalone || !standaloneKeys.has(pgKey) || !pg.description) continue;
+      if (extractGroupMemberLabels(pg.description).some(lbl => {
+        const nk = normalizeGroupMemberKey(lbl);
+        return nk && candKeys.has(nk);
+      })) {
+        return pgKey;
       }
     }
   }
@@ -775,24 +902,17 @@ export function mapModelToWeeklyPool(input: {
     modelProvider: matchedOverviewModel?.model_provider,
     modelOrAlias: matchedOverviewModel?.model_or_alias,
   });
-
-  if ((classified === 'argon' || classified === 'carbon') && standaloneKeys.has(classified)) {
-    return classified;
-  }
+  if ((classified === 'argon' || classified === 'carbon') && standaloneKeys.has(classified)) return classified;
 
   const codename = extractStandaloneGeminiCodename(resolvedModel) ?? extractStandaloneGeminiCodename(rawModel);
   if (codename) {
     if (standaloneKeys.has(codename)) return codename;
     for (const sk of standaloneKeys) {
-      if (sk === `gemini-4-${codename}` || sk.endsWith(`-${codename}`)) {
-        return sk;
-      }
+      if (sk === `gemini-4-${codename}` || sk.endsWith(`-${codename}`)) return sk;
     }
   }
 
-  if (baseKey && standaloneKeys.has(baseKey)) {
-    return baseKey;
-  }
+  if (baseKey && standaloneKeys.has(baseKey)) return baseKey;
   for (const sk of standaloneKeys) {
     if (sk === 'argon' || sk === 'carbon') continue;
     if (sk.length >= 3 && (baseKey === sk || baseKey.endsWith(`-${sk}`) || baseKey.includes(`-${sk}-`))) {
@@ -802,13 +922,8 @@ export function mapModelToWeeklyPool(input: {
 
   if (classified === 'claude') return 'claude';
   if (classified === 'gemini') return 'gemini';
-  if (classified === 'argon') {
-    return overview?.argonStatus?.pooledInFamily ?? 'gemini';
-  }
-  if (classified === 'carbon') {
-    return overview?.carbonStatus?.pooledInFamily ?? 'gemini';
-  }
-
+  if (classified === 'argon') return overview?.argonStatus?.pooledInFamily ?? 'gemini';
+  if (classified === 'carbon') return overview?.carbonStatus?.pooledInFamily ?? 'gemini';
   if (matchedOverviewModel?.family === 'claude' || matchedOverviewModel?.family === 'gemini') {
     return matchedOverviewModel.family;
   }
@@ -819,46 +934,39 @@ export function mapModelToWeeklyPool(input: {
     return 'gemini';
   }
   if (isUnknownModelName(resolvedModel) && input.preferredCorePoolKeys) {
-    if (!input.preferredCorePoolKeys.has('gemini') && input.preferredCorePoolKeys.has('claude')) {
-      return 'claude';
-    }
+    if (!input.preferredCorePoolKeys.has('gemini') && input.preferredCorePoolKeys.has('claude')) return 'claude';
   }
   return 'gemini';
 }
 
 interface CalibrationSample {
-  value: number;
+  usdPer1Pct: number;
   weight: number;
 }
 
-interface EventStats {
-  tokens: number;
-  requests: number;
-  pricedUsd: number;
-  unpricedCount: number;
-  unpricedTokens: number;
-  sshTokens: number;
-  sshRequests: number;
+function computeWeightedP70(samples: CalibrationSample[]): number | null {
+  if (samples.length < MIN_CLEAN_SAMPLES_FOR_SPIKE_CLIP) return null;
+  const sorted = [...samples].sort((a, b) => a.usdPer1Pct - b.usdPer1Pct);
+  const totalWeight = sorted.reduce((acc, s) => acc + s.weight, 0);
+  if (totalWeight <= 0) return null;
+  const targetWeight = totalWeight * 0.7;
+  let cumulative = 0;
+  for (const sample of sorted) {
+    cumulative += sample.weight;
+    if (cumulative + 1e-12 >= targetWeight) return round4(sample.usdPer1Pct);
+  }
+  return round4(sorted[sorted.length - 1]!.usdPer1Pct);
 }
 
-interface DropIntervalPartition {
-  kind: 'drop';
-  drop: number;
-  gapSec: number;
-  currAt: number;
-  recentEvents: WeeklyAttributionEvent[];
-  carryEvents: WeeklyAttributionEvent[];
-  silentSec: number;
-}
-
-interface CycleAttributionComputed {
+interface AnalyzedCycle {
   cycleStartSec: number;
   resetTimeSec: number;
   resetTimeIso: string;
   remainingPct: number;
   totalUsedPct: number;
-  localEstimatedUsedPct: number | null;
-  otherEstimatedUsedPct: number | null;
+  observedLocalUsedPct: number;
+  confirmedOtherUsedPct: number;
+  unobservedMixedUsedPct: number;
   localTokens: number;
   localRequests: number;
   localUsd: number;
@@ -866,545 +974,235 @@ interface CycleAttributionComputed {
   sshTokens: number;
   sshRequests: number;
   confidence: WeeklyAttributionConfidence;
-  calibrationSamples: number;
-  usdPer1Pct: number | null;
   snapshotCount: number;
   firstSnapshotAt: number | null;
-  hasPreSnapshotEstimate: boolean;
-  ambiguousDropPct: number;
 }
 
-function summarizeEvents(events: ReadonlyArray<WeeklyAttributionEvent>): EventStats {
-  let tokens = 0;
-  let requests = 0;
-  let pricedUsd = 0;
-  let unpricedCount = 0;
-  let unpricedTokens = 0;
+function collectCleanShortSamples(
+  cycles: WeeklySnapshotCycle[],
+  poolEvents: WeeklyAttributionEvent[],
+  currentTier: string,
+): CalibrationSample[] {
+  const samples: CalibrationSample[] = [];
+  for (const cycle of cycles) {
+    if (!tiersCompatible(cycle.tier, currentTier)) continue;
+    const pts = cycle.points;
+    if (pts.length < 2) continue;
+    let prevAttributedUntil = cycle.cycleStartSec - LAG_BUFFER_SEC;
+    for (let i = 1; i < pts.length; i += 1) {
+      const prev = pts[i - 1]!;
+      const curr = pts[i]!;
+      const dropFrac = prev.remaining - curr.remaining;
+      const gapSec = Math.max(0, curr.at - prev.lastSeenAt);
+      const winStart = Math.max(prevAttributedUntil, prev.lastSeenAt - LAG_BUFFER_SEC);
+      if (dropFrac <= MIN_DROP_THRESHOLD || gapSec > SHORT_GAP_SEC) continue;
+
+      let count = 0;
+      let usd = 0;
+      let hasUnpriced = false;
+      for (const ev of poolEvents) {
+        if (ev.timestamp_seconds > curr.at) break;
+        if (ev.timestamp_seconds < winStart) continue;
+        count += 1;
+        if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
+          usd += ev.estimated_usd;
+        } else {
+          hasUnpriced = true;
+        }
+      }
+      if (count > 0) prevAttributedUntil = curr.at + 1;
+      if (count > 0 && !hasUnpriced && usd >= MIN_CALIBRATION_USD && dropFrac >= MIN_CALIBRATION_DROP) {
+        samples.push({ usdPer1Pct: usd / (dropFrac * 100), weight: dropFrac });
+      }
+    }
+  }
+  return samples;
+}
+
+function analyzeSingleCycle(
+  cycle: WeeklySnapshotCycle,
+  poolEvents: WeeklyAttributionEvent[],
+  usdPer1Pct: number | null,
+): AnalyzedCycle {
+  const pts = cycle.points;
+  const firstPoint = pts[0] ?? null;
+  const lastPoint = pts[pts.length - 1] ?? null;
+  const remainingFrac = lastPoint ? lastPoint.remaining : 1;
+  const remainingPct = round1(remainingFrac * 100);
+  const totalUsedPct = round1(clamp((1 - remainingFrac) * 100, 0, 100));
+
+  let localTokens = 0;
+  let localRequests = 0;
+  let localUsdRaw = 0;
+  let unpricedRequests = 0;
   let sshTokens = 0;
   let sshRequests = 0;
-  for (const ev of events) {
-    const tok = Number.isFinite(ev.total_tokens) && ev.total_tokens > 0 ? ev.total_tokens : 0;
-    tokens += tok;
-    requests += 1;
+
+  const cycleEnd = lastPoint ? Math.max(cycle.resetTimeSec, lastPoint.lastSeenAt) : cycle.resetTimeSec;
+  const cycleEvents: WeeklyAttributionEvent[] = [];
+  for (const ev of poolEvents) {
+    if (ev.timestamp_seconds < cycle.cycleStartSec) continue;
+    if (ev.timestamp_seconds > cycleEnd) break;
+    cycleEvents.push(ev);
+    const tokens = eventTotalTokens(ev);
+    localRequests += 1;
+    localTokens += tokens;
     if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
-      pricedUsd += ev.estimated_usd;
+      localUsdRaw += ev.estimated_usd;
     } else {
-      unpricedCount += 1;
-      unpricedTokens += tok;
+      unpricedRequests += 1;
     }
     if (ev.environment_kind === 'ssh') {
-      sshTokens += tok;
       sshRequests += 1;
+      sshTokens += tokens;
     }
   }
-  return { tokens, requests, pricedUsd, unpricedCount, unpricedTokens, sshTokens, sshRequests };
-}
+  const localUsd = Math.round(localUsdRaw * 1000) / 1000;
 
-function partitionCycleIntervals(
-  points: ReadonlyArray<WeeklySnapshotPoint>,
-  cycleEvents: ReadonlyArray<WeeklyAttributionEvent>,
-  cycleStartSec: number,
-): {
-  firstSnap: WeeklySnapshotPoint | null;
-  lastSnap: WeeklySnapshotPoint | null;
-  preDrop: number;
-  preEvents: WeeklyAttributionEvent[];
-  drops: DropIntervalPartition[];
-  cleanSamples: CalibrationSample[];
-  cleanTokenSamples: CalibrationSample[];
-} {
-  if (points.length === 0) {
-    return {
-      firstSnap: null,
-      lastSnap: null,
-      preDrop: 0,
-      preEvents: [],
-      drops: [],
-      cleanSamples: [],
-      cleanTokenSamples: [],
-    };
-  }
-  const sortedPoints = [...points].sort((a, b) => a.at - b.at);
-  const firstSnap = sortedPoints[0]!;
-  const lastSnap = sortedPoints[sortedPoints.length - 1]!;
-  const preDrop = Math.max(0, 1 - firstSnap.remaining);
-  const consumed = new Set<number>();
-
-  const preEvents: WeeklyAttributionEvent[] = [];
-  let lastDropEnd = cycleStartSec;
-  if (preDrop > MIN_DROP_THRESHOLD) {
-    for (let i = 0; i < cycleEvents.length; i += 1) {
-      const ev = cycleEvents[i]!;
-      if (ev.timestamp_seconds >= cycleStartSec && ev.timestamp_seconds <= firstSnap.at) {
-        preEvents.push(ev);
-        consumed.add(i);
-      }
-    }
-    lastDropEnd = firstSnap.at;
-  }
-
-  const drops: DropIntervalPartition[] = [];
-  const cleanSamples: CalibrationSample[] = [];
-  const cleanTokenSamples: CalibrationSample[] = [];
-
-  for (let pIdx = 1; pIdx < sortedPoints.length; pIdx += 1) {
-    const prev = sortedPoints[pIdx - 1]!;
-    const curr = sortedPoints[pIdx]!;
-    const drop = prev.remaining - curr.remaining;
-    if (drop <= MIN_DROP_THRESHOLD) {
-      continue;
-    }
-
-    const gapSec = Math.max(0, curr.at - prev.lastSeenAt);
-    const recentStart = prev.lastSeenAt - LAG_BUFFER_SEC;
-    const recentEnd = curr.at;
-    const carryStart = Math.max(lastDropEnd, recentStart - CARRY_LOOKBACK_SEC);
-
-    const recentEvents: WeeklyAttributionEvent[] = [];
-    const carryEvents: WeeklyAttributionEvent[] = [];
-    const recentIndices: number[] = [];
-    const carryIndices: number[] = [];
-
-    for (let i = 0; i < cycleEvents.length; i += 1) {
-      if (consumed.has(i)) continue;
-      const ev = cycleEvents[i]!;
-      const ts = ev.timestamp_seconds;
-      if (ts > recentEnd) break;
-      if (ts >= recentStart && ts <= recentEnd) {
-        recentEvents.push(ev);
-        recentIndices.push(i);
-      } else if (ts >= carryStart && ts < recentStart) {
-        carryEvents.push(ev);
-        carryIndices.push(i);
-      }
-    }
-
-    const latestCarryTs = carryEvents.length > 0 ? carryEvents[carryEvents.length - 1]!.timestamp_seconds : 0;
-    const silentSec = recentEvents.length > 0
-      ? Math.max(0, curr.at - recentEvents[recentEvents.length - 1]!.timestamp_seconds)
-      : (carryEvents.length > 0 ? Math.max(0, curr.at - latestCarryTs) : Number.POSITIVE_INFINITY);
-
-    for (const idx of recentIndices) consumed.add(idx);
-    for (const idx of carryIndices) consumed.add(idx);
-    lastDropEnd = Math.max(lastDropEnd, curr.at);
-
-    drops.push({
-      kind: 'drop',
-      drop,
-      gapSec,
-      currAt: curr.at,
-      recentEvents,
-      carryEvents,
-      silentSec,
-    });
-
-    // Clean calibration sample: short active interval with recent local events, meaningful USD/tokens & drop.
-    if (gapSec <= SHORT_GAP_SEC && recentEvents.length > 0) {
-      const intervalEvents = carryEvents.length > 0 ? [...carryEvents, ...recentEvents] : recentEvents;
-      const stats = summarizeEvents(intervalEvents);
-      if (
-        stats.requests > 0 &&
-        stats.unpricedCount === 0 &&
-        stats.pricedUsd >= MIN_CALIBRATION_USD &&
-        drop >= MIN_CALIBRATION_DROP
-      ) {
-        cleanSamples.push({
-          value: stats.pricedUsd / (drop * 100),
-          weight: drop,
-        });
-      }
-      if (
-        stats.requests > 0 &&
-        stats.tokens >= MIN_CALIBRATION_TOKENS &&
-        drop >= MIN_CALIBRATION_DROP
-      ) {
-        cleanTokenSamples.push({
-          value: stats.tokens / (drop * 100),
-          weight: drop,
-        });
-      }
-    }
-  }
-
-  return {
-    firstSnap,
-    lastSnap,
-    preDrop,
-    preEvents,
-    drops,
-    cleanSamples,
-    cleanTokenSamples,
-  };
-}
-
-function calibrateRate(samples: ReadonlyArray<CalibrationSample>): {
-  rate: number | null;
-  samples: number;
-} {
-  const valid = samples.filter(
-    s => Number.isFinite(s.value) && s.value > 0 && Number.isFinite(s.weight) && s.weight > 0
-  );
-  const count = valid.length;
-  if (count === 0) return { rate: null, samples: 0 };
-  const sorted = [...valid].sort((a, b) => a.value - b.value);
-  if (count === 1) {
-    return { rate: sorted[0]!.value, samples: 1 };
-  }
-  if (count <= 3) {
-    const mid = Math.floor(count / 2);
-    const median = count % 2 === 1
-      ? sorted[mid]!.value
-      : (sorted[mid - 1]!.value + sorted[mid]!.value) / 2;
-    return { rate: median, samples: count };
-  }
-  const totalWeight = sorted.reduce((acc, s) => acc + s.weight, 0);
-  if (totalWeight <= 0) {
-    return { rate: sorted[Math.floor(count * 0.7)]!.value, samples: count };
-  }
-  const targetWeight = 0.70 * totalWeight;
-  let cumWeight = 0;
-  for (const sample of sorted) {
-    cumWeight += sample.weight;
-    if (cumWeight >= targetWeight) {
-      return { rate: sample.value, samples: count };
-    }
-  }
-  return { rate: sorted[sorted.length - 1]!.value, samples: count };
-}
-
-function estimateExpectedDrop(
-  stats: EventStats,
-  usdPer1Pct: number | null,
-  tokensPer1Pct: number | null,
-): number | null {
-  if (stats.unpricedCount === 0 && stats.pricedUsd > 0 && usdPer1Pct !== null && usdPer1Pct > 0) {
-    return stats.pricedUsd / usdPer1Pct / 100;
-  }
-  if (stats.pricedUsd > 0 && usdPer1Pct !== null && usdPer1Pct > 0) {
-    const pricedDrop = stats.pricedUsd / usdPer1Pct / 100;
-    if (tokensPer1Pct !== null && tokensPer1Pct > 0) {
-      return pricedDrop + stats.unpricedTokens / tokensPer1Pct / 100;
-    }
-    if (stats.tokens > 0 && stats.unpricedTokens / stats.tokens <= 0.1) {
-      return pricedDrop;
-    }
-    return null;
-  }
-  if (stats.tokens > 0 && tokensPer1Pct !== null && tokensPer1Pct > 0) {
-    return stats.tokens / tokensPer1Pct / 100;
-  }
-  return null;
-}
-
-function computeCycleAttribution(params: {
-  cycle: WeeklySnapshotCycle;
-  priorCycles: ReadonlyArray<WeeklySnapshotCycle>;
-  currentTier: string;
-  poolEventsAll: ReadonlyArray<WeeklyAttributionEvent>;
-  nowSec: number;
-}): CycleAttributionComputed {
-  const { cycle, priorCycles, currentTier, poolEventsAll, nowSec } = params;
-  const cycleStartSec = cycle.cycleStartSec;
-  const lastPointAt = cycle.points[cycle.points.length - 1]?.lastSeenAt ?? 0;
-  const cycleEndSec = Math.min(cycle.resetTimeSec, Math.max(nowSec, lastPointAt));
-
-  const cycleEvents = poolEventsAll.filter(
-    ev => ev.timestamp_seconds >= cycleStartSec && ev.timestamp_seconds <= cycleEndSec
-  );
-  const cycleTotals = summarizeEvents(cycleEvents);
-
-  const partitioned = partitionCycleIntervals(cycle.points, cycleEvents, cycleStartSec);
-  const currentSamples = partitioned.cleanSamples;
-  const currentTokenSamples = partitioned.cleanTokenSamples;
-
-  const historyUsdSamples: CalibrationSample[] = [];
-  const historyTokenSamples: CalibrationSample[] = [];
-  if (currentSamples.length < 3 || currentTokenSamples.length < 3) {
-    const matchingPrior = priorCycles
-      .filter(hc => hc.resetTimeSec < cycle.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC && tiersCompatible(hc.tier, currentTier))
-      .slice(-MAX_RECENT_CYCLES);
-    for (const hc of matchingPrior) {
-      const hcEvents = poolEventsAll.filter(
-        ev => ev.timestamp_seconds >= hc.cycleStartSec && ev.timestamp_seconds <= hc.resetTimeSec
-      );
-      const hcPart = partitionCycleIntervals(hc.points, hcEvents, hc.cycleStartSec);
-      if (currentSamples.length < 3) {
-        historyUsdSamples.push(...hcPart.cleanSamples);
-      }
-      if (currentTokenSamples.length < 3) {
-        historyTokenSamples.push(...hcPart.cleanTokenSamples);
-      }
-    }
-  }
-
-  const effectiveUsdSamples = currentSamples.length >= 3
-    ? currentSamples
-    : [...currentSamples, ...historyUsdSamples];
-  const effectiveTokenSamples = currentTokenSamples.length >= 3
-    ? currentTokenSamples
-    : [...currentTokenSamples, ...historyTokenSamples];
-  const { rate: usdPer1Pct, samples: usdCalibrationSamples } = calibrateRate(effectiveUsdSamples);
-  const { rate: tokensPer1Pct, samples: tokenCalibrationSamples } = calibrateRate(effectiveTokenSamples);
-
-  const isUsdCalibrated = usdCalibrationSamples >= 1 && usdPer1Pct !== null && usdPer1Pct > 0;
-  const isTokenCalibrated = tokenCalibrationSamples >= 1 && tokensPer1Pct !== null && tokensPer1Pct > 0;
-  const isCalibrated = isUsdCalibrated || isTokenCalibrated;
-  const canSpikeClip = usdCalibrationSamples >= 2 || tokenCalibrationSamples >= 2;
-  const calibrationSamples = usdCalibrationSamples > 0 ? usdCalibrationSamples : tokenCalibrationSamples;
-
-  let attributedLocalDrop = 0;
-  let attributedOtherDrop = 0;
-  let ambiguousDrop = 0;
-  let hasPreSnapshotEstimate = false;
-
-  // Cold-start pre-snapshot interval [cycleStartSec, firstSnap.at]
-  if (partitioned.preDrop > MIN_DROP_THRESHOLD) {
-    if (partitioned.preEvents.length === 0) {
-      attributedOtherDrop += partitioned.preDrop;
-    } else {
-      const preStats = summarizeEvents(partitioned.preEvents);
-      const expectedPreDrop = isCalibrated
-        ? estimateExpectedDrop(preStats, usdPer1Pct, tokensPer1Pct)
-        : null;
-      if (expectedPreDrop !== null && Number.isFinite(expectedPreDrop) && expectedPreDrop > 0) {
-        const estPreLocal = Math.min(partitioned.preDrop, expectedPreDrop);
-        attributedLocalDrop += estPreLocal;
-        attributedOtherDrop += Math.max(0, partitioned.preDrop - estPreLocal);
-        hasPreSnapshotEstimate = true;
-      } else {
-        ambiguousDrop += partitioned.preDrop;
-      }
-    }
-  }
-
-  // Adjacent drop intervals
-  for (const item of partitioned.drops) {
-    const hasAnyIntervalEvents = item.recentEvents.length > 0 || item.carryEvents.length > 0;
-    const isSituation1 = !hasAnyIntervalEvents || (item.recentEvents.length === 0 && item.silentSec > SILENT_THRESHOLD_SEC);
-
-    if (isSituation1) {
-      if (item.carryEvents.length > 0 && isCalibrated) {
-        const carryStats = summarizeEvents(item.carryEvents);
-        const expectedCarryDrop = estimateExpectedDrop(carryStats, usdPer1Pct, tokensPer1Pct);
-        if (expectedCarryDrop !== null && Number.isFinite(expectedCarryDrop) && expectedCarryDrop > 0) {
-          const carryLocal = Math.min(item.drop, expectedCarryDrop);
-          attributedLocalDrop += carryLocal;
-          attributedOtherDrop += Math.max(0, item.drop - carryLocal);
-        } else {
-          attributedOtherDrop += item.drop;
-        }
-      } else {
-        attributedOtherDrop += item.drop;
-      }
-      continue;
-    }
-
-    const intervalEvents = item.carryEvents.length > 0
-      ? [...item.carryEvents, ...item.recentEvents]
-      : item.recentEvents;
-    const stats = summarizeEvents(intervalEvents);
-
-    if (item.gapSec <= SHORT_GAP_SEC) {
-      // Situation 2: short active interval
-      const expectedDrop = isCalibrated && canSpikeClip
-        ? estimateExpectedDrop(stats, usdPer1Pct, tokensPer1Pct)
-        : null;
-      if (expectedDrop !== null && Number.isFinite(expectedDrop) && expectedDrop > 0) {
-        if (item.drop > expectedDrop * SPIKE_CLIP_MULTIPLIER) {
-          const clippedLocal = Math.min(item.drop, expectedDrop);
-          attributedLocalDrop += clippedLocal;
-          attributedOtherDrop += Math.max(0, item.drop - clippedLocal);
-        } else {
-          attributedLocalDrop += item.drop;
-        }
-      } else {
-        attributedLocalDrop += item.drop;
-      }
-    } else {
-      // Situation 3: long mixed gap (> 15 min) with local events
-      const expectedDrop = isCalibrated
-        ? estimateExpectedDrop(stats, usdPer1Pct, tokensPer1Pct)
-        : null;
-      if (expectedDrop !== null && Number.isFinite(expectedDrop) && expectedDrop > 0) {
-        const estLocal = Math.min(item.drop, expectedDrop);
-        attributedLocalDrop += estLocal;
-        attributedOtherDrop += Math.max(0, item.drop - estLocal);
-      } else {
-        ambiguousDrop += item.drop;
-      }
-    }
-  }
-
-  const remainingFraction = partitioned.lastSnap ? clamp(partitioned.lastSnap.remaining, 0, 1) : 1;
-  const remainingPct = round1(remainingFraction * 100);
-  const totalUsedPct = round1(Math.max(0, 100 - remainingPct));
-  const ambiguousDropPct = round1(clamp(ambiguousDrop * 100, 0, 100));
-
-  let localEstimatedUsedPct: number | null;
-  let otherEstimatedUsedPct: number | null;
-  let confidence: WeeklyAttributionConfidence;
-
-  if (cycle.points.length === 0) {
-    localEstimatedUsedPct = null;
-    otherEstimatedUsedPct = null;
-    confidence = 'none';
-  } else if (cycleTotals.requests === 0) {
-    localEstimatedUsedPct = 0;
-    otherEstimatedUsedPct = totalUsedPct;
-    confidence = totalUsedPct > 0 ? 'high' : 'none';
-  } else if (totalUsedPct <= 0 || (ambiguousDrop > MIN_DROP_THRESHOLD && (attributedLocalDrop <= 0 || !isCalibrated))) {
-    localEstimatedUsedPct = null;
-    otherEstimatedUsedPct = null;
-    confidence = 'calibrating';
-  } else {
-    localEstimatedUsedPct = round1(clamp(attributedLocalDrop * 100, 0, totalUsedPct));
-    const maxOtherPct = round1(Math.max(0, totalUsedPct - localEstimatedUsedPct));
-    otherEstimatedUsedPct = ambiguousDrop > MIN_DROP_THRESHOLD
-      ? round1(clamp(attributedOtherDrop * 100, 0, maxOtherPct))
-      : maxOtherPct;
-
-    const ambiguousShare = totalUsedPct > 0 ? ambiguousDropPct / totalUsedPct : 0;
-    const preDropShare = totalUsedPct > 0 ? (partitioned.preDrop * 100) / totalUsedPct : 0;
-    if (
-      usdCalibrationSamples >= 4 &&
-      ambiguousDropPct <= 0.1 &&
-      cycleTotals.unpricedCount === 0 &&
-      (!hasPreSnapshotEstimate || preDropShare <= 0.25)
-    ) {
-      confidence = 'high';
-    } else if (
-      (calibrationSamples >= 2 && ambiguousShare <= 0.35 && cycleTotals.unpricedCount === 0) ||
-      (ambiguousDropPct <= 0.1 && cycleTotals.unpricedCount === 0 && currentSamples.length >= 2)
-    ) {
-      confidence = 'medium';
-    } else {
-      confidence = 'low';
-    }
-  }
-
-  return {
-    cycleStartSec,
+  const finish = (
+    observedLocalUsedPct: number,
+    confirmedOtherUsedPct: number,
+    unobservedMixedUsedPct: number,
+    confidence: WeeklyAttributionConfidence,
+  ): AnalyzedCycle => ({
+    cycleStartSec: cycle.cycleStartSec,
     resetTimeSec: cycle.resetTimeSec,
     resetTimeIso: cycle.resetTimeIso,
     remainingPct,
     totalUsedPct,
-    localEstimatedUsedPct,
-    otherEstimatedUsedPct,
-    localTokens: cycleTotals.tokens,
-    localRequests: cycleTotals.requests,
-    localUsd: round6(cycleTotals.pricedUsd),
-    unpricedRequests: cycleTotals.unpricedCount,
-    sshTokens: cycleTotals.sshTokens,
-    sshRequests: cycleTotals.sshRequests,
+    observedLocalUsedPct,
+    confirmedOtherUsedPct,
+    unobservedMixedUsedPct,
+    localTokens,
+    localRequests,
+    localUsd,
+    unpricedRequests,
+    sshTokens,
+    sshRequests,
     confidence,
-    calibrationSamples,
-    usdPer1Pct: usdPer1Pct !== null ? round4(usdPer1Pct) : null,
-    snapshotCount: cycle.points.length,
-    firstSnapshotAt: partitioned.firstSnap?.at ?? null,
-    hasPreSnapshotEstimate,
-    ambiguousDropPct: cycleTotals.requests === 0 ? 0 : ambiguousDropPct,
-  };
-}
+    snapshotCount: pts.length,
+    firstSnapshotAt: firstPoint ? firstPoint.at : null,
+  });
 
-function mergeCycleWithLiveBucket(
-  storedCycle: WeeklySnapshotCycle | undefined,
-  bucket: ExtractedWeeklyBucket,
-): WeeklySnapshotCycle {
-  if (!storedCycle) {
-    return {
-      cycleStartSec: bucket.resetTimeSec - WEEK_SEC,
-      resetTimeSec: bucket.resetTimeSec,
-      resetTimeIso: bucket.resetTimeIso,
-      points: [{
-        at: bucket.observedAtSec,
-        lastSeenAt: bucket.observedAtSec,
-        remaining: bucket.remaining,
-        source: bucket.source,
-      }],
-    };
-  }
-  const clonedPoints = storedCycle.points.map(p => ({ ...p }));
-  const last = clonedPoints[clonedPoints.length - 1];
-  if (!last) {
-    clonedPoints.push({
-      at: bucket.observedAtSec,
-      lastSeenAt: bucket.observedAtSec,
-      remaining: bucket.remaining,
-      source: bucket.source,
-    });
-  } else if (hasMeaningfulRemainingChange(bucket.remaining, last.remaining) && bucket.observedAtSec >= last.at) {
-    clonedPoints.push({
-      at: bucket.observedAtSec,
-      lastSeenAt: bucket.observedAtSec,
-      remaining: bucket.remaining,
-      source: bucket.source,
-    });
-  } else if (bucket.observedAtSec > last.lastSeenAt && !bucket.stale) {
-    last.lastSeenAt = bucket.observedAtSec;
-  }
-  return {
-    ...storedCycle,
-    resetTimeSec: bucket.resetTimeSec,
-    resetTimeIso: bucket.resetTimeIso,
-    cycleStartSec: bucket.resetTimeSec - WEEK_SEC,
-    points: capCyclePoints(clonedPoints),
-  };
-}
+  if (totalUsedPct <= 0) return finish(0, 0, 0, 'none');
+  if (localRequests === 0) return finish(0, totalUsedPct, 0, 'high');
 
-function poolSortRank(poolKey: string): number {
-  if (poolKey === 'gemini') return 0;
-  if (poolKey === 'claude') return 1;
-  if (poolKey === 'argon') return 2;
-  if (poolKey === 'carbon') return 3;
-  return 4;
+  let observedLocalRaw = 0;
+  let confirmedOtherRaw = 0;
+  let unobservedMixedRaw = 0;
+
+  // 1. Pre-snapshot drop before first observation
+  if (firstPoint) {
+    const preDropPct = Math.max(0, (1 - firstPoint.remaining) * 100);
+    if (preDropPct > MIN_DROP_THRESHOLD * 100) {
+      const hasPreLocal = cycleEvents.some(ev => ev.timestamp_seconds <= firstPoint.at);
+      if (hasPreLocal) {
+        unobservedMixedRaw += preDropPct;
+      } else {
+        confirmedOtherRaw += preDropPct;
+      }
+    }
+  }
+
+  // 2. Inter-snapshot drops
+  let prevAttributedUntil = cycle.cycleStartSec - LAG_BUFFER_SEC;
+  for (let i = 1; i < pts.length; i += 1) {
+    const prev = pts[i - 1]!;
+    const curr = pts[i]!;
+    const dropFrac = prev.remaining - curr.remaining;
+    if (dropFrac <= MIN_DROP_THRESHOLD) continue;
+
+    const dropPct = dropFrac * 100;
+    const gapSec = Math.max(0, curr.at - prev.lastSeenAt);
+    const winStart = Math.max(prevAttributedUntil, prev.lastSeenAt - LAG_BUFFER_SEC);
+
+    let count = 0;
+    let usd = 0;
+    let hasUnpriced = false;
+    for (const ev of cycleEvents) {
+      if (ev.timestamp_seconds > curr.at) break;
+      if (ev.timestamp_seconds < winStart) continue;
+      count += 1;
+      if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
+        usd += ev.estimated_usd;
+      } else {
+        hasUnpriced = true;
+      }
+    }
+    if (count > 0) prevAttributedUntil = curr.at + 1;
+
+    if (count === 0) {
+      confirmedOtherRaw += dropPct;
+    } else if (gapSec > SHORT_GAP_SEC) {
+      unobservedMixedRaw += dropPct;
+    } else if (usdPer1Pct !== null && usdPer1Pct > 0 && !hasUnpriced && usd > 0) {
+      const expectedLocalPct = usd / usdPer1Pct;
+      if (dropPct > expectedLocalPct * SPIKE_CLIP_MULTIPLIER) {
+        const localPart = Math.min(dropPct, expectedLocalPct);
+        observedLocalRaw += localPart;
+        unobservedMixedRaw += Math.max(0, dropPct - localPart);
+      } else {
+        observedLocalRaw += dropPct;
+      }
+    } else {
+      observedLocalRaw += dropPct;
+    }
+  }
+
+  // 3. Strict sum conservation to 0.1%
+  const confirmedOtherUsedPct = round1(clamp(confirmedOtherRaw, 0, totalUsedPct));
+  const observedLocalUsedPct = round1(clamp(observedLocalRaw, 0, Math.max(0, totalUsedPct - confirmedOtherUsedPct)));
+  const unobservedMixedUsedPct = round1(Math.max(0, totalUsedPct - confirmedOtherUsedPct - observedLocalUsedPct));
+
+  let confidence: WeeklyAttributionConfidence;
+  if (unobservedMixedUsedPct === 0) {
+    confidence = 'high';
+  } else if (unobservedMixedUsedPct / totalUsedPct <= 0.25) {
+    confidence = 'medium';
+  } else if (observedLocalUsedPct === 0 && confirmedOtherUsedPct === 0) {
+    confidence = 'calibrating';
+  } else {
+    confidence = 'low';
+  }
+
+  return finish(observedLocalUsedPct, confirmedOtherUsedPct, unobservedMixedUsedPct, confidence);
 }
 
 export function computeAccountWeeklyAttribution(input: {
-  accountId: string | null;
+  accountId?: string | null;
   email: string;
   name?: string | null;
   tier?: string | null;
   quota?: QuotaData | null;
   snapshotStore?: WeeklyQuotaSnapshotStore | null;
   storedAccount?: WeeklyAccountSnapshotRecord | null;
-  events: ReadonlyArray<WeeklyAttributionEvent>;
+  events: WeeklyAttributionEvent[];
   nowSec?: number;
+  includeHistory?: boolean;
 }): AccountWeeklyAttribution {
-  const nowSec =
-    typeof input.nowSec === 'number' && Number.isFinite(input.nowSec) && input.nowSec > 0
-      ? Math.floor(input.nowSec)
-      : Math.floor(Date.now() / 1000);
-  const emailTrimmed = String(input.email ?? '').trim();
-  const emailLower = emailTrimmed.toLowerCase();
-  const storedAccount = input.storedAccount ?? (emailLower ? input.snapshotStore?.getAccountRecord(emailLower) : null) ?? null;
+  const nowSec = typeof input.nowSec === 'number' && Number.isFinite(input.nowSec) && input.nowSec > 0
+    ? Math.floor(input.nowSec)
+    : Math.floor(Date.now() / 1000);
+  const includeHistory = input.includeHistory === true;
+  const emailLower = input.email.trim().toLowerCase();
+  const accountIdTrimmed = typeof input.accountId === 'string' && input.accountId.trim() ? input.accountId.trim() : null;
 
-  const overview = input.quota
-    ? buildAccountQuotaOverview({ quota: input.quota }, { nowMs: nowSec * 1000 })
-    : null;
+  const stored = input.storedAccount ?? input.snapshotStore?.getAccountRecord(input.email) ?? null;
+  const overview = input.quota ? buildAccountQuotaOverview({ quota: input.quota }, { nowMs: nowSec * 1000 }) : null;
+  const sourceDefault = input.quota?.source === 'live' ? 'live' : 'cloud';
   let normalizedGroups: NormalizedGroup[] = [];
   if (input.quota && Array.isArray(input.quota.quota_groups)) {
     try {
-      const src = input.quota.source === 'live' ? 'live' : 'cloud';
-      normalizedGroups = normalizeStoredGroups(input.quota.quota_groups, input.quota.last_updated ?? nowSec, src);
+      normalizedGroups = normalizeStoredGroups(input.quota.quota_groups, input.quota.last_updated ?? nowSec, sourceDefault);
     } catch {
       normalizedGroups = [];
     }
   }
-
-  const resolvedTier = canonicalTierForMatching(
-    input.tier ?? input.quota?.subscription_tier ?? overview?.subscriptionTier ?? storedAccount?.tier
+  const effectiveTier = canonicalTierForMatching(
+    input.tier ?? input.quota?.subscription_tier ?? overview?.subscriptionTier ?? stored?.tier
   );
 
-  // Extract weekly buckets from quota (allow stale for standby display, prefer future resetTime)
-  const futureLiveBuckets = input.quota
-    ? extractWeeklyBucketsFromQuota(input.quota, nowSec, {
-        allowStale: true,
-        requireFutureReset: true,
-        overview: overview ?? undefined,
-        normalizedGroups,
-      })
-    : [];
-  const allLiveBuckets = input.quota
+  const liveBuckets = input.quota
     ? extractWeeklyBucketsFromQuota(input.quota, nowSec, {
         allowStale: true,
         requireFutureReset: false,
@@ -1412,195 +1210,202 @@ export function computeAccountWeeklyAttribution(input: {
         normalizedGroups,
       })
     : [];
-  const liveBucketByPool = new Map<string, ExtractedWeeklyBucket>();
-  for (const b of allLiveBuckets) liveBucketByPool.set(b.poolKey, b);
-  for (const b of futureLiveBuckets) liveBucketByPool.set(b.poolKey, b);
+  const liveByPool = new Map<string, ExtractedWeeklyBucket>(liveBuckets.map(b => [b.poolKey, b]));
 
-  // Collect all pool keys present in current quota OR snapshotStore
-  const poolKeys = new Set<string>();
-  for (const b of liveBucketByPool.keys()) poolKeys.add(b);
-  if (storedAccount) {
-    for (const pk of Object.keys(storedAccount.pools)) {
-      poolKeys.add(pk.toLowerCase());
-    }
-  }
-
+  const poolKeys = new Set<string>([
+    ...Object.keys(stored?.pools ?? {}),
+    ...liveByPool.keys(),
+  ]);
   const standaloneWeeklyPoolKeys = new Set<string>();
   const preferredCorePoolKeys = new Set<string>();
   for (const pk of poolKeys) {
-    if (pk === 'gemini' || pk === 'claude') {
-      preferredCorePoolKeys.add(pk);
-    } else {
-      standaloneWeeklyPoolKeys.add(pk);
-    }
+    if (pk === 'gemini' || pk === 'claude') preferredCorePoolKeys.add(pk);
+    else standaloneWeeklyPoolKeys.add(pk);
   }
 
-  // Filter events matching this account and bin by poolKey
+  // Filter events belonging exclusively to this account and exclude synthetic DBs & Orchestrator
   const eventsByPool = new Map<string, WeeklyAttributionEvent[]>();
-  for (const ev of input.events) {
-    if (!ev || ev.timestamp_seconds <= 0) continue;
+  const sortedEvents = [...input.events].sort((a, b) => a.timestamp_seconds - b.timestamp_seconds);
+  for (const ev of sortedEvents) {
     if (ev.db_file === 'recovered_session.db' || ev.db_file === 'recovered_enterprise_session.db') continue;
-    const matchesId = Boolean(input.accountId && ev.account_id && ev.account_id === input.accountId);
-    const matchesEmail = Boolean(emailLower && ev.account_email && ev.account_email.trim().toLowerCase() === emailLower);
-    if (!matchesId && !matchesEmail) continue;
+    const evEmailLower = typeof ev.account_email === 'string' ? ev.account_email.trim().toLowerCase() : '';
+    const evAccId = typeof ev.account_id === 'string' ? ev.account_id.trim() : '';
+    if (!evEmailLower && !evAccId) continue;
 
-    const targetPool = mapModelToWeeklyPool({
+    const emailMatches = evEmailLower ? evEmailLower === emailLower : false;
+    const idMatches = Boolean(accountIdTrimmed && evAccId === accountIdTrimmed && (!evEmailLower || evEmailLower === emailLower));
+    if (!emailMatches && !idMatches) continue;
+
+    const poolKey = mapModelToWeeklyPool({
       model: ev.model,
+      modelDisplayName: ev.model_display_name,
       standaloneWeeklyPoolKeys,
       quotaOverview: overview,
       normalizedGroups,
       preferredCorePoolKeys,
     });
-    let bucket = eventsByPool.get(targetPool);
-    if (!bucket) {
-      bucket = [];
-      eventsByPool.set(targetPool, bucket);
-    }
-    bucket.push(ev);
-  }
-  for (const list of eventsByPool.values()) {
-    list.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || (a.event_key ?? '').localeCompare(b.event_key ?? ''));
+    if (!poolKey) continue;
+
+    const bucket = eventsByPool.get(poolKey);
+    if (bucket) bucket.push(ev);
+    else eventsByPool.set(poolKey, [ev]);
   }
 
-  const sortedPoolKeys = [...poolKeys].sort((a, b) => poolSortRank(a) - poolSortRank(b) || a.localeCompare(b));
+  const maxCyclesToInspect = includeHistory ? MAX_RECENT_CYCLES + 1 : 1;
   const pools: WeeklyPoolAttribution[] = [];
 
-  for (const poolKey of sortedPoolKeys) {
-    const storedPool = storedAccount?.pools[poolKey];
-    const storedCycles = storedPool?.cycles ? [...storedPool.cycles].sort((a, b) => a.resetTimeSec - b.resetTimeSec) : [];
-    const liveBucket = liveBucketByPool.get(poolKey);
-    const poolEvents = eventsByPool.get(poolKey) ?? [];
+  for (const poolKey of poolKeys) {
+    const storedPool = stored?.pools[poolKey];
+    const liveBucket = liveByPool.get(poolKey);
+    const displayName = liveBucket?.displayName || storedPool?.displayName || defaultPoolDisplayName(poolKey);
 
-    let currentCycle: WeeklySnapshotCycle | undefined;
-    let priorCycles: WeeklySnapshotCycle[] = [];
+    const rawCycles = (storedPool?.cycles ?? [])
+      .slice(-maxCyclesToInspect)
+      .map(c => ({
+        ...c,
+        points: c.points.map(p => ({ ...p })),
+      }));
 
-    if (liveBucket && liveBucket.resetTimeSec > nowSec) {
-      const matchedStored = [...storedCycles]
-        .reverse()
-        .find(c => Math.abs(c.resetTimeSec - liveBucket.resetTimeSec) <= SAME_CYCLE_RESET_TOLERANCE_SEC);
-      currentCycle = mergeCycleWithLiveBucket(matchedStored, liveBucket);
-      priorCycles = storedCycles.filter(c => c !== matchedStored && c.resetTimeSec < currentCycle!.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC);
-    } else if (storedCycles.length > 0) {
-      const latestStored = storedCycles[storedCycles.length - 1]!;
-      if (liveBucket && Math.abs(latestStored.resetTimeSec - liveBucket.resetTimeSec) <= SAME_CYCLE_RESET_TOLERANCE_SEC) {
-        currentCycle = mergeCycleWithLiveBucket(latestStored, liveBucket);
-        priorCycles = storedCycles.slice(0, -1);
-      } else if (latestStored.resetTimeSec > nowSec || !liveBucket) {
-        currentCycle = latestStored;
-        priorCycles = storedCycles.slice(0, -1);
-      } else {
-        currentCycle = mergeCycleWithLiveBucket(undefined, liveBucket);
-        priorCycles = storedCycles.filter(c => c.resetTimeSec < currentCycle!.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC);
+    if (liveBucket) {
+      const latest = rawCycles[rawCycles.length - 1];
+      const lastPt = latest?.points[latest.points.length - 1];
+      const sameCycle = Boolean(
+        latest &&
+        Math.abs(liveBucket.resetTimeSec - latest.resetTimeSec) <= SAME_CYCLE_RESET_TOLERANCE_SEC &&
+        (!lastPt || liveBucket.remaining <= lastPt.remaining + SAME_CYCLE_REMAINING_TOLERANCE)
+      );
+      const bucketObs = liveBucket.observedAtSec > 0 ? liveBucket.observedAtSec : nowSec;
+      if (sameCycle && latest) {
+        if (!lastPt || hasMeaningfulRemainingChange(liveBucket.remaining, lastPt.remaining)) {
+          latest.points.push({ at: bucketObs, lastSeenAt: bucketObs, remaining: liveBucket.remaining, source: liveBucket.source });
+          latest.points.sort((a, b) => a.at - b.at);
+        } else if (bucketObs > lastPt.lastSeenAt) {
+          lastPt.lastSeenAt = bucketObs;
+        }
+      } else if (!latest || liveBucket.resetTimeSec > latest.resetTimeSec + SAME_CYCLE_RESET_TOLERANCE_SEC) {
+        rawCycles.push({
+          cycleStartSec: liveBucket.resetTimeSec - WEEK_SEC,
+          resetTimeSec: liveBucket.resetTimeSec,
+          resetTimeIso: liveBucket.resetTimeIso,
+          ...(effectiveTier ? { tier: effectiveTier } : {}),
+          points: [{ at: bucketObs, lastSeenAt: bucketObs, remaining: liveBucket.remaining, source: liveBucket.source }],
+        });
       }
-    } else if (liveBucket) {
-      currentCycle = mergeCycleWithLiveBucket(undefined, liveBucket);
-      priorCycles = [];
     }
 
-    if (!currentCycle) continue;
+    if (rawCycles.length === 0) continue;
+    const poolEvents = eventsByPool.get(poolKey) ?? [];
+    const samples = collectCleanShortSamples(rawCycles, poolEvents, effectiveTier);
+    const usdPer1Pct = computeWeightedP70(samples);
 
-    const poolTier = canonicalTierForMatching(currentCycle.tier ?? storedPool?.tier ?? resolvedTier);
-    const currentAttr = computeCycleAttribution({
-      cycle: currentCycle,
-      priorCycles,
-      currentTier: poolTier,
-      poolEventsAll: poolEvents,
-      nowSec,
-    });
+    const cyclesToAnalyze = includeHistory ? rawCycles : rawCycles.slice(-1);
+    const analyzed = cyclesToAnalyze.map(c => analyzeSingleCycle(c, poolEvents, usdPer1Pct));
+    const current = analyzed[analyzed.length - 1];
+    if (!current) continue;
 
-    const recentCyclesRaw = priorCycles.slice(-MAX_RECENT_CYCLES);
-    const recentCycles: WeeklyCycleHistoryEntry[] = [];
-    for (let idx = recentCyclesRaw.length - 1; idx >= 0; idx -= 1) {
-      const histCycle = recentCyclesRaw[idx]!;
-      const earlierForHist = priorCycles.filter(c => c.resetTimeSec < histCycle.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC);
-      const histTier = canonicalTierForMatching(histCycle.tier ?? storedPool?.tier ?? resolvedTier);
-      const histAttr = computeCycleAttribution({
-        cycle: histCycle,
-        priorCycles: earlierForHist,
-        currentTier: histTier,
-        poolEventsAll: poolEvents,
-        nowSec: histCycle.resetTimeSec,
-      });
-      recentCycles.push({
-        cycleStartSec: histAttr.cycleStartSec,
-        resetTimeSec: histAttr.resetTimeSec,
-        totalUsedPct: histCycle.points.length > 0 ? histAttr.totalUsedPct : null,
-        localEstimatedUsedPct: histAttr.localEstimatedUsedPct,
-        otherEstimatedUsedPct: histAttr.otherEstimatedUsedPct,
-        localTokens: histAttr.localTokens,
-        localRequests: histAttr.localRequests,
-        localUsd: histAttr.localUsd,
-        sshTokens: histAttr.sshTokens,
-        sshRequests: histAttr.sshRequests,
-        confidence: histAttr.confidence,
-        snapshotCount: histAttr.snapshotCount,
-      });
-    }
-
-    const displayName =
-      liveBucket?.displayName ||
-      storedPool?.displayName ||
-      defaultPoolDisplayName(poolKey);
+    const recentCycles: WeeklyCycleHistoryEntry[] = includeHistory
+      ? analyzed.slice(0, -1).slice(-MAX_RECENT_CYCLES).reverse().map(c => ({
+          cycleStartSec: c.cycleStartSec,
+          resetTimeSec: c.resetTimeSec,
+          totalUsedPct: c.totalUsedPct,
+          observedLocalUsedPct: c.observedLocalUsedPct,
+          confirmedOtherUsedPct: c.confirmedOtherUsedPct,
+          unobservedMixedUsedPct: c.unobservedMixedUsedPct,
+          localTokens: c.localTokens,
+          localRequests: c.localRequests,
+          localUsd: c.localUsd,
+          sshTokens: c.sshTokens,
+          sshRequests: c.sshRequests,
+          confidence: c.confidence,
+          snapshotCount: c.snapshotCount,
+        }))
+      : [];
 
     pools.push({
       poolKey,
       displayName,
-      ...currentAttr,
+      cycleStartSec: current.cycleStartSec,
+      resetTimeSec: current.resetTimeSec,
+      resetTimeIso: current.resetTimeIso,
+      remainingPct: current.remainingPct,
+      totalUsedPct: current.totalUsedPct,
+      observedLocalUsedPct: current.observedLocalUsedPct,
+      confirmedOtherUsedPct: current.confirmedOtherUsedPct,
+      unobservedMixedUsedPct: current.unobservedMixedUsedPct,
+      localTokens: current.localTokens,
+      localRequests: current.localRequests,
+      localUsd: current.localUsd,
+      unpricedRequests: current.unpricedRequests,
+      sshTokens: current.sshTokens,
+      sshRequests: current.sshRequests,
+      confidence: current.confidence,
+      calibrationSamples: samples.length,
+      usdPer1Pct,
+      snapshotCount: current.snapshotCount,
+      firstSnapshotAt: current.firstSnapshotAt,
       recentCycles,
     });
   }
 
+  const orderRank = (k: string) => (k === 'gemini' ? 0 : k === 'claude' ? 1 : k === 'argon' ? 2 : k === 'carbon' ? 3 : 4);
+  pools.sort((a, b) => orderRank(a.poolKey) - orderRank(b.poolKey) || a.poolKey.localeCompare(b.poolKey));
+
+  const confirmedOtherPct = round1(pools.reduce((max, p) => Math.max(max, p.confirmedOtherUsedPct), 0));
   return {
-    accountId: input.accountId ?? null,
-    email: emailTrimmed,
+    accountId: accountIdTrimmed,
+    email: input.email,
     ...(input.name !== undefined ? { name: input.name } : {}),
-    ...(resolvedTier ? { tier: resolvedTier } : {}),
+    ...(effectiveTier ? { tier: effectiveTier } : {}),
     generatedAtSec: nowSec,
+    hasConfirmedOther: confirmedOtherPct >= CONFIRMED_OTHER_HINT_THRESHOLD_PCT,
+    confirmedOtherPct,
     pools,
   };
 }
 
 export function computeWeeklyEventQueryRange(params: {
-  accounts: ReadonlyArray<{ email: string; quota?: QuotaData | null }>;
+  accounts: Array<{ email: string; quota?: QuotaData | null }>;
   snapshotStore?: WeeklyQuotaSnapshotStore | null;
   nowSec?: number;
+  includeHistory?: boolean;
 }): { startSec: number; endSec: number } | null {
-  const nowSec =
-    typeof params.nowSec === 'number' && Number.isFinite(params.nowSec) && params.nowSec > 0
-      ? Math.floor(params.nowSec)
-      : Math.floor(Date.now() / 1000);
-  let minStart: number | null = null;
-  let maxEnd = nowSec;
+  const nowSec = typeof params.nowSec === 'number' && Number.isFinite(params.nowSec) && params.nowSec > 0
+    ? Math.floor(params.nowSec)
+    : Math.floor(Date.now() / 1000);
+  const includeHistory = params.includeHistory === true;
+  const maxCycles = includeHistory ? MAX_RECENT_CYCLES + 1 : 1;
+
+  let earliest: number | null = null;
+  let latestEnd = nowSec;
 
   for (const acc of params.accounts) {
-    const emailLower = (acc.email || '').trim().toLowerCase();
-    if (emailLower && params.snapshotStore) {
-      const storedEarliest = params.snapshotStore.getEarliestCycleStartSec(emailLower, MAX_RECENT_CYCLES + 1);
-      if (storedEarliest !== null && (minStart === null || storedEarliest < minStart)) {
-        minStart = storedEarliest;
+    if (params.snapshotStore) {
+      const storeEarliest = params.snapshotStore.getEarliestCycleStartSec(acc.email, maxCycles);
+      if (storeEarliest !== null && (earliest === null || storeEarliest < earliest)) {
+        earliest = storeEarliest;
+      }
+      const rec = params.snapshotStore.getAccountRecord(acc.email);
+      if (rec) {
+        for (const pool of Object.values(rec.pools)) {
+          const lastCycle = pool.cycles[pool.cycles.length - 1];
+          if (lastCycle && lastCycle.resetTimeSec > latestEnd) latestEnd = lastCycle.resetTimeSec;
+        }
       }
     }
     if (acc.quota) {
-      const buckets = extractWeeklyBucketsFromQuota(acc.quota, nowSec, {
-        allowStale: true,
-        requireFutureReset: false,
-      });
+      const buckets = extractWeeklyBucketsFromQuota(acc.quota, nowSec, { allowStale: true, requireFutureReset: false });
       for (const b of buckets) {
-        const cycleStart = b.resetTimeSec - WEEK_SEC;
-        if (minStart === null || cycleStart < minStart) {
-          minStart = cycleStart;
-        }
-        if (b.observedAtSec > maxEnd) {
-          maxEnd = b.observedAtSec;
-        }
+        const start = b.resetTimeSec - WEEK_SEC;
+        if (earliest === null || start < earliest) earliest = start;
+        if (b.resetTimeSec > latestEnd) latestEnd = b.resetTimeSec;
       }
     }
   }
 
-  if (minStart === null) return null;
-  const lowerBound = Math.max(0, nowSec - MAX_QUERY_LOOKBACK_SEC);
+  if (earliest === null) return null;
+  const minFloor = nowSec - MAX_QUERY_LOOKBACK_SEC;
   return {
-    startSec: Math.max(lowerBound, minStart),
-    endSec: maxEnd,
+    startSec: Math.max(minFloor, earliest - LAG_BUFFER_SEC),
+    endSec: Math.min(latestEnd + LAG_BUFFER_SEC, nowSec + WEEK_SEC + LAG_BUFFER_SEC),
   };
 }

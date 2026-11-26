@@ -3,7 +3,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync, lstatSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, dirname } from 'node:path';
-import type { LedgerEvent, LedgerRangeEntry } from './usage-ledger.js';
+import type { LedgerEvent, LedgerRangeEntry, LedgerRangeEvent } from './usage-ledger.js';
 import { isOwnedByCurrentUser } from './platform/index.js';
 import {
     aggregateLedger,
@@ -28,9 +28,13 @@ import {
     type ApiPricing,
     type ApiPricingEntry,
 } from './pricing.js';
+import { normalizeThinkingEffort } from './model-identity.js';
 import { resolveDatabaseModelFullName, type SyncReceipt } from './usage-types.js';
 import { compareFeedFreshness } from './usage-pricing.js';
 import { bt, setActiveLocale } from './i18n.js';
+function isValidOptionalDuration(value: unknown): boolean {
+    return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 86400);
+}
 export function validLedgerEvent(event: unknown): event is LedgerEvent {
     if (!event || typeof event !== 'object')
         return false;
@@ -40,6 +44,9 @@ export function validLedgerEvent(event: unknown): event is LedgerEvent {
             const value = row[key as keyof LedgerEvent];
             return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
         }) && (row.cache_write_tokens === undefined || Number.isSafeInteger(row.cache_write_tokens) && row.cache_write_tokens >= 0)
+        && (row.thinking_effort === undefined || normalizeThinkingEffort(row.thinking_effort) !== undefined)
+        && isValidOptionalDuration(row.streaming_duration_seconds)
+        && isValidOptionalDuration(row.ttft_seconds)
         && row.total_tokens === row.input_tokens + row.output_tokens + row.cached_tokens + (row.cache_write_tokens ?? 0);
 }
 export function validSyncReceipt(item: unknown): item is SyncReceipt {
@@ -386,6 +393,17 @@ function mergeLegacyMetadataIntoEvent(
     if (!target.timestamp_seconds && old.timestamp_seconds > 0) {
         target.timestamp_seconds = old.timestamp_seconds;
     }
+    if (!target.thinking_effort && old.thinking_effort) {
+        target.thinking_effort = old.thinking_effort;
+    } else if (target.thinking_effort === 'thinking' && old.thinking_effort && old.thinking_effort !== 'thinking') {
+        target.thinking_effort = old.thinking_effort;
+    }
+    if (target.streaming_duration_seconds === undefined && old.streaming_duration_seconds !== undefined) {
+        target.streaming_duration_seconds = old.streaming_duration_seconds;
+    }
+    if (target.ttft_seconds === undefined && old.ttft_seconds !== undefined) {
+        target.ttft_seconds = old.ttft_seconds;
+    }
     if (options?.preserveTargetEnvironment) {
         if (!target.environment_kind && old.environment_kind) target.environment_kind = old.environment_kind;
         if (!target.environment_id && old.environment_id) target.environment_id = old.environment_id;
@@ -624,6 +642,24 @@ function runRequest(payload: {
         throw Error(bt('ledger.err.snapshot_unavailable'));
     if (!existsSync(path) && operation === 'load')
         return [...result.values()];
+    const projectRangeEvent = (ev: LedgerEvent): LedgerRangeEvent => ({
+        ...(ev.event_key !== undefined ? { event_key: ev.event_key } : {}),
+        ...(ev.legacy_event_key !== undefined ? { legacy_event_key: ev.legacy_event_key } : {}),
+        ...(ev.db_file !== undefined ? { db_file: ev.db_file } : {}),
+        ...(ev.source_id !== undefined ? { source_id: ev.source_id } : {}),
+        ...(ev.source_observed_at !== undefined ? { source_observed_at: ev.source_observed_at } : {}),
+        model: ev.model,
+        input_tokens: ev.input_tokens,
+        output_tokens: ev.output_tokens,
+        cached_tokens: ev.cached_tokens,
+        ...(ev.cache_write_tokens !== undefined ? { cache_write_tokens: ev.cache_write_tokens } : {}),
+        total_tokens: ev.total_tokens,
+        timestamp_seconds: ev.timestamp_seconds,
+        ...(ev.account_id !== undefined ? { account_id: ev.account_id } : {}),
+        ...(ev.account_email !== undefined ? { account_email: ev.account_email } : {}),
+        ...(ev.account_confidence !== undefined ? { account_confidence: ev.account_confidence } : {}),
+        ...(ev.environment_kind !== undefined ? { environment_kind: ev.environment_kind } : {}),
+    });
     if (!existsSync(path) && operation === 'range') {
         const startSec = Number.isFinite(options?.startSec) ? Number(options.startSec) : 0;
         const endSec = Number.isFinite(options?.endSec) ? Number(options.endSec) : Number.MAX_SAFE_INTEGER;
@@ -636,12 +672,12 @@ function runRequest(payload: {
             if (event.event_key && seen.has(event.event_key)) continue;
             if (event.event_key) seen.add(event.event_key);
             entries.push({
-                event: {
+                event: projectRangeEvent({
                     ...event,
                     account_id: undefined,
                     account_email: undefined,
                     account_confidence: 'legacy',
-                },
+                }),
                 usd: null,
                 unitPrice: null,
             });
@@ -674,12 +710,12 @@ function runRequest(payload: {
                     const key = event.event_key!;
                     if (!map.has(key)) {
                         map.set(key, {
-                            event: {
+                            event: projectRangeEvent({
                                 ...event,
                                 account_id: undefined,
                                 account_email: undefined,
                                 account_confidence: 'legacy',
-                            },
+                            }),
                             usd: null,
                             unitPrice: null,
                         });
@@ -791,7 +827,7 @@ function runRequest(payload: {
                     }
                     seenDbLegacy.set(legSig, event.event_key!);
                 }
-                byKey.set(event.event_key!, { event, usd: lockedUsd, unitPrice: lockedPrice });
+                byKey.set(event.event_key!, { event: projectRangeEvent(event), usd: lockedUsd, unitPrice: lockedPrice });
             }
             return [...byKey.values()].sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
         }

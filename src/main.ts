@@ -4,11 +4,13 @@ import { GoogleAccountLogin } from './account-oauth.js';
 import { AccountSwitchService } from './account-switch.js';
 import { AccountsManager, accountCredentialReadiness, accountErrorCode, cleanAndLocalizeRefreshError, computeStandbyRefreshStatus, getGoogleClientId, getGoogleClientSecret, hasExpiredQuotaWindow, type Account, type QuotaData } from './accounts.js';
 import { UsageStatsManager } from './usage.js';
+import { parseLocalDateRange } from './usage-speed.js';
 import {
   WeeklyQuotaSnapshotStore,
   computeAccountWeeklyAttribution,
   computeWeeklyEventQueryRange,
   type AccountWeeklyAttribution,
+  type WeeklyOtherClientHint,
 } from './weekly-quota-attribution.js';
 import {
   buildPricingCatalogPayloadSnapshot,
@@ -526,6 +528,19 @@ async function run() {
   const cacheMaintenance = new CacheMaintenance(profile, isWindows() ? undefined : join(homedir(), '.Trash'), undefined, { stateDir: channelStateDir, geminiDir, appPath });
   const accountsManager = new AccountsManager(stateDir, { target });
   const weeklySnapshotStore = new WeeklyQuotaSnapshotStore(stateDir);
+  const WEEKLY_USAGE_CACHE_LIMIT = 8;
+  const weeklyUsageCache = new Map<string, { generatedAtSec: number; accounts: AccountWeeklyAttribution[] }>();
+  const weeklyHintDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const weeklyHintLastComputedAt = new Map<string, number>();
+  const setWeeklyUsageCache = (key: string, value: { generatedAtSec: number; accounts: AccountWeeklyAttribution[] }) => {
+    if (weeklyUsageCache.has(key)) weeklyUsageCache.delete(key);
+    weeklyUsageCache.set(key, value);
+    while (weeklyUsageCache.size > WEEKLY_USAGE_CACHE_LIMIT) {
+      const oldestKey = weeklyUsageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      weeklyUsageCache.delete(oldestKey);
+    }
+  };
   const recordWeeklySnapshotSafe = (params: {
     email?: string | null;
     quota?: QuotaData | null;
@@ -967,6 +982,70 @@ async function run() {
         observedAtMs: s.observedAt,
       };
     });
+  const scheduleWeeklyHintRefresh = (rawEmail: string) => {
+    const emailLower = rawEmail.trim().toLowerCase();
+    if (!emailLower || stopping) return;
+    if (weeklyHintDebounceTimers.has(emailLower)) return;
+    const nowMs = Date.now();
+    const lastMs = weeklyHintLastComputedAt.get(emailLower) ?? 0;
+    const delayMs = nowMs - lastMs < 60_000 ? Math.max(2_000, 60_000 - (nowMs - lastMs)) : 2_000;
+    const timer = setTimeout(() => {
+      weeklyHintDebounceTimers.delete(emailLower);
+      if (stopping) return;
+      weeklyHintLastComputedAt.set(emailLower, Date.now());
+      void (async () => {
+        try {
+          await weeklySnapshotStore.load().catch(() => {});
+          const checkNowMs = Date.now();
+          const checkNowSec = Math.floor(checkNowMs / 1000);
+          const [index, live] = await Promise.all([
+            accountsManager.loadIndex().catch(() => null),
+            probeLiveCached().catch(() => null),
+          ]);
+          const matchedSummary = (index?.accounts ?? []).find(a => a.email.trim().toLowerCase() === emailLower);
+          const saved = matchedSummary ? await accountsManager.getAccount(matchedSummary.id).catch(() => null) : null;
+          const liveMatched = live?.email && live.email.trim().toLowerCase() === emailLower ? live : null;
+          const remoteCandidates = toRemoteQuotaCandidates(controller.getRemoteSessionsSnapshot(checkNowMs));
+          const hasRemote = remoteCandidates.some(r => r.email && r.email.trim().toLowerCase() === emailLower);
+          if (!saved && !liveMatched && !hasRemote) {
+            weeklySnapshotStore.setMemoryHint(emailLower, null);
+            return;
+          }
+          const emailDisplay = saved?.email ?? liveMatched?.email ?? rawEmail;
+          const fused = fuseAccountQuotaAcrossEnvironments({
+            email: emailDisplay,
+            savedQuota: saved?.quota ?? null,
+            liveLocalQuota: liveMatched?.quota ?? null,
+            remoteSessions: remoteCandidates,
+            nowMs: checkNowMs,
+          });
+          const qRange = computeWeeklyEventQueryRange({
+            accounts: [{ email: emailDisplay, quota: fused.quota }],
+            snapshotStore: weeklySnapshotStore,
+            nowSec: checkNowSec,
+            includeHistory: false,
+          });
+          const evs = qRange
+            ? await usageManager.getEventsWithCostsInRange(qRange.startSec, qRange.endSec).catch(() => [])
+            : [];
+          const attr = computeAccountWeeklyAttribution({
+            accountId: saved?.id ?? null,
+            email: emailDisplay,
+            name: saved?.name ?? liveMatched?.name ?? null,
+            quota: fused.quota,
+            snapshotStore: weeklySnapshotStore,
+            events: evs,
+            nowSec: checkNowSec,
+            includeHistory: false,
+          });
+          weeklySnapshotStore.setMemoryHint(emailDisplay, attr);
+        } catch {}
+      })();
+    }, delayMs);
+    timer.unref?.();
+    weeklyHintDebounceTimers.set(emailLower, timer);
+  };
+  weeklySnapshotStore.setOnHintDirty(scheduleWeeklyHintRefresh);
   buildUnifiedEnvironmentSnapshot = (options) => {
     const nowMs = options?.nowMs ?? Date.now();
     const sessions = options?.remoteSessionsOverride ?? controller.getRemoteSessionsSnapshot(nowMs);
@@ -1537,49 +1616,10 @@ async function run() {
           ? aggregate.usage.availableEnvironments as AvailableEnvironmentUsageOption[]
           : undefined;
         if (aggregate.accounts && typeof aggregate.accounts === 'object' && aggregate.accounts.activeEmail) {
-          try {
-            const dashNowMs = Date.now();
-            const dashNowSec = Math.floor(dashNowMs / 1000);
-            const activeEmail = String(aggregate.accounts.activeEmail);
-            const activeId = typeof aggregate.accounts.currentAccountId === 'string' && aggregate.accounts.currentAccountId
-              ? aggregate.accounts.currentAccountId
-              : null;
-            const [savedAcc, liveForWeekly] = await Promise.all([
-              activeId ? accountsManager.getAccount(activeId).catch(() => null) : Promise.resolve(null),
-              livePromise,
-            ]);
-            const liveMatched = liveForWeekly?.email && liveForWeekly.email.trim().toLowerCase() === activeEmail.trim().toLowerCase()
-              ? liveForWeekly
-              : null;
-            const fusedForWeekly = fuseAccountQuotaAcrossEnvironments({
-              email: activeEmail,
-              savedQuota: savedAcc?.quota ?? null,
-              liveLocalQuota: liveMatched?.quota ?? null,
-              remoteSessions: toRemoteQuotaCandidates(controller.getRemoteSessionsSnapshot(dashNowMs)),
-              nowMs: dashNowMs,
-            });
-            const queryRange = computeWeeklyEventQueryRange({
-              accounts: [{ email: activeEmail, quota: fusedForWeekly.quota }],
-              snapshotStore: weeklySnapshotStore,
-              nowSec: dashNowSec,
-            });
-            const rangeEvents = queryRange
-              ? await usageManager.getEventsWithCostsInRange(queryRange.startSec, queryRange.endSec).catch(() => [])
-              : [];
-            const attr = computeAccountWeeklyAttribution({
-              accountId: activeId,
-              email: activeEmail,
-              name: aggregate.accounts.activeName ?? savedAcc?.name ?? null,
-              tier: aggregate.accounts.activeTier ?? undefined,
-              quota: fusedForWeekly.quota,
-              snapshotStore: weeklySnapshotStore,
-              events: rangeEvents,
-              nowSec: dashNowSec,
-            });
-            aggregate.accounts.weeklyAttribution = attr.pools.length > 0 ? attr : null;
-          } catch {
-            aggregate.accounts.weeklyAttribution = null;
-          }
+          const hint: WeeklyOtherClientHint | null = weeklySnapshotStore.getMemoryHint(String(aggregate.accounts.activeEmail));
+          aggregate.accounts.weeklyOtherClientHint = hint?.hasConfirmedOther ? hint : null;
+        } else if (aggregate.accounts && typeof aggregate.accounts === 'object') {
+          aggregate.accounts.weeklyOtherClientHint = null;
         }
         const envSnapshot = buildUnifiedEnvironmentSnapshot({ availableEnvironments: dashAvailEnvs });
         const snap = controller.snapshot();
@@ -1644,16 +1684,17 @@ async function run() {
               const matched = index.accounts.find(a => a.email.toLowerCase() === detectedEmail.toLowerCase());
               effectiveActiveId = matched?.id ?? null;
             }
-            const weeklyMetaById = new Map<string, { accountId: string; email: string; name?: string | null; quota: QuotaData | null }>();
             const accountsWithQuota = await Promise.all(index.accounts.map(async (summary): Promise<Record<string, unknown> & { id: string }> => {
               let saved;
               try { saved = await accountsManager.getAccount(summary.id); }
               catch { return { id: summary.id, email: summary.email, name: summary.name, disabled: true,
                 validation_blocked: true, quota: null, quota_refresh_error: bt('main.account_unreadable'),
-                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') } }; }
+                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') },
+                weeklyOtherClientHint: null }; }
               if (!saved) return { id: summary.id, email: summary.email, name: summary.name, disabled: true,
                 quota: null, quota_refresh_error: bt('main.account_missing'),
-                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') } };
+                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') },
+                weeklyOtherClientHint: null };
               const isLiveMatched = live?.email?.toLowerCase() === summary.email.toLowerCase() && live.quota;
               if (isLiveMatched) {
                 scheduleExpiredQuotaCorrection(summary.id, live.quota, listNowMs);
@@ -1664,12 +1705,6 @@ async function run() {
                 liveLocalQuota: isLiveMatched ? live.quota : null,
                 remoteSessions: remoteCandidates,
                 nowMs: listNowMs,
-              });
-              weeklyMetaById.set(saved.id, {
-                accountId: saved.id,
-                email: saved.email,
-                name: saved.name ?? null,
-                quota: fused.quota,
               });
               const acc: Account = {
                 ...saved,
@@ -1686,49 +1721,18 @@ async function run() {
                 quotaSourceEnvironmentId: fused.quotaSourceEnvironmentId,
                 activeRemoteEnvIds: fused.activeRemoteEnvIds,
               });
-              return { id: acc.id, ...(projected ?? {}) };
+              const hint = weeklySnapshotStore.getMemoryHint(acc.email);
+              return {
+                id: acc.id,
+                ...(projected ?? {}),
+                weeklyOtherClientHint: hint?.hasConfirmedOther ? hint : null,
+              };
             }));
             accountsWithQuota.sort((a, b) => {
               const aActive = a.id === effectiveActiveId ? 1 : 0;
               const bActive = b.id === effectiveActiveId ? 1 : 0;
               return bActive - aActive;
             });
-            try {
-              const listNowSec = Math.floor(listNowMs / 1000);
-              const queryRange = computeWeeklyEventQueryRange({
-                accounts: [...weeklyMetaById.values()],
-                snapshotStore: weeklySnapshotStore,
-                nowSec: listNowSec,
-              });
-              const sharedEvents = queryRange
-                ? await usageManager.getEventsWithCostsInRange(queryRange.startSec, queryRange.endSec).catch(() => [])
-                : [];
-              for (const item of accountsWithQuota) {
-                const meta = weeklyMetaById.get(item.id);
-                if (!meta) {
-                  item.weeklyAttribution = null;
-                  continue;
-                }
-                try {
-                  const attr = computeAccountWeeklyAttribution({
-                    accountId: meta.accountId,
-                    email: meta.email,
-                    name: meta.name ?? null,
-                    quota: meta.quota,
-                    snapshotStore: weeklySnapshotStore,
-                    events: sharedEvents,
-                    nowSec: listNowSec,
-                  });
-                  item.weeklyAttribution = attr.pools.length > 0 ? attr : null;
-                } catch {
-                  item.weeklyAttribution = null;
-                }
-              }
-            } catch {
-              for (const item of accountsWithQuota) {
-                item.weeklyAttribution = null;
-              }
-            }
             const recovery = await switchService.recoveryInfo().catch(() => ({ available: true, pending: true, status: 'unreadable' }));
             const pendingSwitch = 'pending' in recovery && recovery.pending === true;
             reply({
@@ -2026,7 +2030,10 @@ async function run() {
           }
           if (command === 'usage_snapshot_release') { usageManager.releaseSnapshot(String(parsed.snapshotId ?? '')); reply({ ok: true }); return; }
           if (command === 'usage_events') {
-            const period = ['today', '7d', '30d', 'all'].includes(String(parsed.period)) ? String(parsed.period) : 'today';
+            const period = ['today', '7d', '30d', 'all', 'custom'].includes(String(parsed.period)) ? String(parsed.period) : 'today';
+            const customRange = period === 'custom'
+              ? parseLocalDateRange(parsed.startDate, parsed.endDate)
+              : undefined;
             const force = Boolean(parsed.force);
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;
@@ -2047,13 +2054,18 @@ async function run() {
                 parsed.pinSnapshot === true,
                 force,
                 targetAccountId,
-                targetEnvironmentId
+                targetEnvironmentId,
+                customRange
               ),
             });
             return;
           }
           if (command === 'usage_summary') {
             const force = Boolean(parsed.force);
+            const rawPeriod = parsed.period;
+            const customRange = rawPeriod === 'custom'
+              ? parseLocalDateRange(parsed.startDate, parsed.endDate)
+              : undefined;
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;
             await syncActiveAccountToUsageManager().catch(() => {});
@@ -2062,7 +2074,7 @@ async function run() {
             } else {
               syncRemoteTargetStateAndMaybeTriggerSync();
             }
-            const usage = await usageManager.getUsageSummary(force, targetAccountId, targetEnvironmentId);
+            const usage = await usageManager.getUsageSummary(force, targetAccountId, targetEnvironmentId, customRange);
             if (usage.generated_at && usage.generated_at > 0) {
               cachedLocalUsageSyncedAtSec = usage.generated_at;
             }
@@ -2070,7 +2082,7 @@ async function run() {
               availableEnvironments: usage.available_environments,
             });
             reply(
-              projectUsagePeriodSummary(usage, parsed.period, {
+              projectUsagePeriodSummary(usage, rawPeriod, {
                 includeAllPeriods:
                   (!targetAccountId || targetAccountId === 'all') &&
                   (!targetEnvironmentId || targetEnvironmentId === 'all'),
@@ -2092,8 +2104,10 @@ async function run() {
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId.trim()
               ? parsed.accountId.trim()
               : undefined;
+            const includeHistory = parsed.includeHistory === true;
+            await weeklySnapshotStore.load().catch(() => {});
             await syncActiveAccountToUsageManager().catch(() => {});
-            await usageManager.getUsageSummary(false).catch(() => {});
+            const usageSnap = await usageManager.getUsageSummary(false).catch(() => null);
             const nowMs = Date.now();
             const nowSec = Math.floor(nowMs / 1000);
             const [index, live] = await Promise.all([
@@ -2165,33 +2179,32 @@ async function run() {
               }
             }
 
-            for (const snapEmail of weeklySnapshotStore.listEmails()) {
-              const snapLower = snapEmail.trim().toLowerCase();
-              if (!snapLower || coveredEmails.has(snapLower)) continue;
-              if (!isAll && snapLower !== targetLower) continue;
-              const fused = fuseAccountQuotaAcrossEnvironments({
-                email: snapEmail,
-                savedQuota: null,
-                liveLocalQuota: null,
-                remoteSessions: remoteCandidates,
-                nowMs,
-              });
-              coveredEmails.add(snapLower);
-              candidates.push({
-                accountId: null,
-                email: snapEmail,
-                name: null,
-                quota: fused.quota,
-                isActive: Boolean(detectedEmailLower && snapLower === detectedEmailLower),
-              });
-            }
-
             candidates.sort((a, b) => (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0));
+
+            const ledgerRev = usageSnap?.snapshot_id ?? String(usageSnap?.generated_at ?? 0);
+            const quotaSig = candidates
+              .map(c => `${c.accountId ?? ''}:${c.email.toLowerCase()}:${c.quota?.last_updated ?? 0}:${c.isActive ? 1 : 0}`)
+              .join(',');
+            const cacheKey = `${ledgerRev}|${weeklySnapshotStore.getRevision()}|${targetAccountId || 'all'}|${includeHistory ? '1' : '0'}|${quotaSig}`;
+            const cachedWeekly = weeklyUsageCache.get(cacheKey);
+            if (cachedWeekly) {
+              setWeeklyUsageCache(cacheKey, cachedWeekly);
+              for (const attr of cachedWeekly.accounts) {
+                weeklySnapshotStore.setMemoryHint(attr.email, attr);
+              }
+              reply({
+                ok: true,
+                generatedAtSec: cachedWeekly.generatedAtSec,
+                accounts: cachedWeekly.accounts,
+              });
+              return;
+            }
 
             const queryRange = computeWeeklyEventQueryRange({
               accounts: candidates,
               snapshotStore: weeklySnapshotStore,
               nowSec,
+              includeHistory,
             });
             const rangeEvents = queryRange
               ? await usageManager.getEventsWithCostsInRange(queryRange.startSec, queryRange.endSec).catch(() => [])
@@ -2207,12 +2220,15 @@ async function run() {
                 snapshotStore: weeklySnapshotStore,
                 events: rangeEvents,
                 nowSec,
+                includeHistory,
               });
+              weeklySnapshotStore.setMemoryHint(cand.email, attr);
               if (attr.pools.length > 0) {
                 accounts.push(attr);
               }
             }
 
+            setWeeklyUsageCache(cacheKey, { generatedAtSec: nowSec, accounts });
             reply({
               ok: true,
               generatedAtSec: nowSec,
@@ -2328,6 +2344,10 @@ async function run() {
             if (deleteId) {
               await switchService.purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail }).catch(() => {});
             }
+            if (deletedEmail) {
+              await weeklySnapshotStore.purgeAccount(deletedEmail).catch(() => {});
+            }
+            weeklyUsageCache.clear();
             reply({ ok: true });
             return;
           }
@@ -2700,6 +2720,9 @@ async function run() {
     clearTimeout(startupQuotaRefreshTimer);
     clearInterval(periodicQuotaRefreshTimer);
     clearInterval(periodicRemoteSyncTimer);
+    for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
+    weeklyHintDebounceTimers.clear();
+    weeklyUsageCache.clear();
     server.close();
     try {
       await commandChain.catch(() => {});

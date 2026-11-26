@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { withProcessLease } from './process-lock.js';
-import type { GenerationEvent, SyncReceipt, TokenUsageSummary } from './usage-types.js';
+import type { CustomDateRange, GenerationEvent, SyncReceipt, TokenUsageSummary } from './usage-types.js';
 import type { ApiPricing, ApiPricingEntry } from './pricing.js';
 import type { AggregateOptions, LedgerSnapshot } from './usage-aggregate.js';
 import { bt, getActiveLocale } from './i18n.js';
@@ -11,8 +11,27 @@ export type LedgerEvent = GenerationEvent & {
     db_file?: string;
     ingested_at?: string;
 };
+export type LedgerRangeEvent = Pick<
+    LedgerEvent,
+    | 'event_key'
+    | 'legacy_event_key'
+    | 'db_file'
+    | 'source_id'
+    | 'source_observed_at'
+    | 'model'
+    | 'input_tokens'
+    | 'output_tokens'
+    | 'cached_tokens'
+    | 'cache_write_tokens'
+    | 'total_tokens'
+    | 'timestamp_seconds'
+    | 'account_id'
+    | 'account_email'
+    | 'account_confidence'
+    | 'environment_kind'
+>;
 export interface LedgerRangeEntry {
-    event: LedgerEvent;
+    event: LedgerRangeEvent;
     usd: number | null;
     unitPrice?: ApiPricing | null;
 }
@@ -185,6 +204,7 @@ export class UsageLedger {
         targetEmail?: string;
         accountId?: string;
         environmentId?: string;
+        customRange?: CustomDateRange;
     }): Promise<{
         rows: any[];
         total: number;
