@@ -50,7 +50,7 @@ export interface SshTunnelProcessInfo {
 export type ExecFileFn = (
   file: string,
   args: string[],
-  options: { timeout: number }
+  options: { timeout: number; maxBuffer?: number }
 ) => Promise<{ stdout: string; stderr?: string }>;
 
 const defaultExecFile: ExecFileFn = (file, args, options) => execFileRaw(file, args, options);
@@ -283,7 +283,10 @@ export async function hasActiveAntigravitySshTunnel(
   }
   const exec = deps?.execFile ?? defaultExecFile;
   try {
-    const { stdout } = await exec('/bin/ps', ['-ax', '-ww', '-o', 'pid=,ppid=,args='], { timeout: 2500 });
+    const { stdout } = await exec('/bin/ps', ['-ax', '-ww', '-o', 'pid=,ppid=,args='], {
+      timeout: 2500,
+      maxBuffer: 16 * 1024 * 1024,
+    });
     const tunnels = parseSshTunnelProcesses(stdout, antigravityPid);
     return { found: tunnels.length > 0, tunnels };
   } catch {

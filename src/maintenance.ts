@@ -1,5 +1,5 @@
 import { lstat, readdir, mkdir, readFile } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ReentrantMutex } from './mutex.js';
 import { executeMoves, reconcileMoves, readMaintenanceManifest, type JournalMove } from './maintenance-journal.js';
@@ -52,16 +52,24 @@ import {
 
 export * from './maintenance-catalog.js';
 
-const FORBIDDEN_MAINTENANCE_SEGMENTS = new Set([
-  'User',
-  'Cookies',
-  'Local Storage',
-  'Session Storage',
-  'WebStorage',
-  'Network Persistent State',
+const FORBIDDEN_MAINTENANCE_SEGMENTS_LOWER = new Set([
+  'user',
+  'cookies',
+  'local storage',
+  'session storage',
+  'webstorage',
+  'network persistent state',
   'conversation_summaries.db',
   'state.vscdb',
 ]);
+
+function hasForbiddenRelativeSegment(ownerRoot: string, candidatePath: string): boolean {
+  const rel = relative(resolve(ownerRoot), resolve(candidatePath));
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('../') || isAbsolute(rel)) {
+    return true;
+  }
+  return rel.split(/[\\/]+/).some(seg => FORBIDDEN_MAINTENANCE_SEGMENTS_LOWER.has(seg.toLowerCase()));
+}
 
 function isTrashPermissionError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -113,7 +121,13 @@ export class CacheMaintenance {
 
   setTarget(profile: string, options: CacheMaintenanceOptions = {}) {
     this.profile = profile;
-    this.options = options;
+    this.options = {
+      archiveDatabases: this.options.archiveDatabases,
+      onMutated: this.options.onMutated,
+      browserRunning: this.options.browserRunning,
+      processProbe: this.options.processProbe,
+      ...options,
+    };
     this.prepared = undefined;
     this.cachedProtectedSummary = undefined;
     this.useDefaultRunningProbe = true;
@@ -218,8 +232,8 @@ export class CacheMaintenance {
     return roots;
   }
 
-  private isAllowedTargetPath(candidatePath: string): boolean {
-    return this.allowedRootDirs().some(root => isStrictSubpath(root, candidatePath));
+  private resolveAllowedOwnerRoot(candidatePath: string): string | undefined {
+    return this.allowedRootDirs().find(root => isStrictSubpath(root, candidatePath));
   }
 
   private async probeHostState(): Promise<ProcessProbeState> {
@@ -823,8 +837,8 @@ export class CacheMaintenance {
     }
 
     const usesMultiSchema = activeRows.some(row => !row.isSingleLegacyRoot);
-    const stamp = Date.now();
-    const snapshotFolderName = `GravityBox-缓存-${stamp}`;
+    let stamp = Date.now();
+    let snapshotFolderName = `GravityBox-缓存-${stamp}`;
     const primaryRoot = this.useSystemTrash ? this.fallbackTrashDir() : resolve(this.trash);
     let vaultRoot = primaryRoot;
     let primaryUsable = true;
@@ -842,10 +856,29 @@ export class CacheMaintenance {
         }
       }
     }
-    let target = join(vaultRoot, snapshotFolderName);
+    const createUniqueSnapshotDir = async (rootDir: string): Promise<{ folderName: string; dirPath: string }> => {
+      for (let attempt = 0; attempt < 1000; attempt += 1) {
+        const candidateName = `GravityBox-缓存-${stamp}`;
+        const candidatePath = join(rootDir, candidateName);
+        try {
+          await mkdir(candidatePath, { mode: 0o700 });
+          return { folderName: candidateName, dirPath: candidatePath };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+            stamp += 1;
+            continue;
+          }
+          throw error;
+        }
+      }
+      throw new Error('Failed to allocate unique maintenance snapshot directory');
+    };
+    let target = '';
     if (primaryUsable) {
       try {
-        await mkdir(target, { recursive: true, mode: 0o700 });
+        const created = await createUniqueSnapshotDir(vaultRoot);
+        snapshotFolderName = created.folderName;
+        target = created.dirPath;
       } catch (error) {
         if (!this.useSystemTrash && isTrashPermissionError(error)) {
           primaryUsable = false;
@@ -856,8 +889,10 @@ export class CacheMaintenance {
     }
     if (!primaryUsable) {
       vaultRoot = this.fallbackTrashDir();
-      target = join(vaultRoot, snapshotFolderName);
-      await mkdir(target, { recursive: true, mode: 0o700 });
+      await mkdir(vaultRoot, { recursive: true, mode: 0o700 });
+      const created = await createUniqueSnapshotDir(vaultRoot);
+      snapshotFolderName = created.folderName;
+      target = created.dirPath;
     }
 
     const moved: Array<{ entryName: string; from: string; to: string }> = [];
@@ -872,9 +907,9 @@ export class CacheMaintenance {
         if (recheck.fingerprint !== row.fingerprint) throw Error(bt('maintenance.err.cache_changing_stop'));
       }
       for (const sub of row.subTargets) {
-        if (!this.isAllowedTargetPath(sub.path)) throw Error(bt('maintenance.err.clear_out_of_bounds'));
-        const resolvedSub = resolve(sub.path);
-        if (resolvedSub.split(sep).some(seg => FORBIDDEN_MAINTENANCE_SEGMENTS.has(seg))) {
+        const ownerRoot = this.resolveAllowedOwnerRoot(sub.path);
+        if (!ownerRoot) throw Error(bt('maintenance.err.clear_out_of_bounds'));
+        if (hasForbiddenRelativeSegment(ownerRoot, sub.path)) {
           throw Error(bt('maintenance.err.protected_path_hit'));
         }
         const to = row.isSingleLegacyRoot
@@ -1213,12 +1248,12 @@ export class CacheMaintenance {
           if (!toPath || !fromPath || !isStrictSubpath(dir, toPath)) {
             throw Error(bt('maintenance.err.snapshot_path_invalid'));
           }
-          const ownerRoot = this.allowedRootDirs().find(r => isStrictSubpath(r, fromPath));
+          const ownerRoot = this.resolveAllowedOwnerRoot(fromPath);
           if (!ownerRoot) {
             throw Error(bt('maintenance.err.snapshot_out_of_bounds'));
           }
           const normFrom = resolve(fromPath);
-          if (normFrom.split(sep).some(seg => FORBIDDEN_MAINTENANCE_SEGMENTS.has(seg))) {
+          if (hasForbiddenRelativeSegment(ownerRoot, normFrom)) {
             throw Error(bt('maintenance.err.protected_path_hit'));
           }
           const normTo = resolve(toPath);

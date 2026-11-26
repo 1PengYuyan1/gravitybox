@@ -406,6 +406,13 @@ function convertRemoteGenMetadata(raw: RemoteGenMetadataRecord): ParsedGenMetada
   if (rawPlannerName) {
     out.plannerModelName = rawPlannerName;
   }
+  const createdAtSec =
+    parseConnectTimestampSeconds(raw.createdAt) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.createdAt) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.startTime) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.startedAt) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.timestamp);
+  if (createdAtSec !== null) out.startedAtSeconds = createdAtSec;
   const ttft = parseConnectDurationSeconds(raw.timeToFirstToken);
   if (ttft !== null) out.timeToFirstTokenSeconds = ttft;
   const stream = parseConnectDurationSeconds(raw.streamingDuration);
@@ -974,11 +981,15 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
   private readonly cdp: Pick<CDP, 'evaluate'>;
   private readonly getContextId: () => number | undefined;
   private readonly timeoutMs: number;
+  private readonly evalBudgetMs: number;
 
-  constructor(options: { cdp: Pick<CDP, 'evaluate'>; getContextId: () => number | undefined; timeoutMs?: number }) {
+  constructor(options: { cdp: Pick<CDP, 'evaluate'>; getContextId: () => number | undefined; timeoutMs?: number; evalBudgetMs?: number }) {
     this.cdp = options.cdp;
     this.getContextId = options.getContextId;
     this.timeoutMs = options.timeoutMs ?? 2500;
+    this.evalBudgetMs = typeof options.evalBudgetMs === 'number' && Number.isFinite(options.evalBudgetMs)
+      ? Math.max(300, Math.min(4500, Math.floor(options.evalBudgetMs)))
+      : 4500;
   }
 
   private buildInPageFetchExpression(callsSpecJs: string): string {
@@ -991,9 +1002,13 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       if (!token) {
         return { ok: false, reason: 'auth_expired', authExpired: true, status: 401, latencyMs: Date.now() - startedAt };
       }
-      const invoke = async (method, payload) => {
+      const perReqTimeoutMs = ${Math.max(200, Math.floor(this.timeoutMs))};
+      const invoke = async (method, payload, budgetOverrideMs) => {
+        const effectiveTimeoutMs = typeof budgetOverrideMs === 'number' && Number.isFinite(budgetOverrideMs)
+          ? Math.max(150, Math.min(perReqTimeoutMs, Math.floor(budgetOverrideMs)))
+          : perReqTimeoutMs;
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, ${Math.max(200, Math.floor(this.timeoutMs))}) : null;
+        const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, effectiveTimeoutMs) : null;
         try {
           const res = await fetch('/exa.language_server_pb.LanguageServerService/' + method, {
             method: 'POST',
@@ -1036,11 +1051,13 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       }
       return result;
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isTimeout = /timeout|超时/i.test(msg);
       return {
         ok: false,
-        reason: 'rpc_error',
+        reason: isTimeout ? 'timeout' : 'rpc_error',
         authExpired: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: msg,
       };
     }
   }
@@ -1333,12 +1350,22 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       let partialReason = undefined;
       let partialStatus = undefined;
       let partialAuthExpired = false;
+      const MAX_EVAL_BUDGET_MS = ${this.evalBudgetMs};
       for (let page = 0; page < MAX_PAGES; page++) {
+        const remainingMs = MAX_EVAL_BUDGET_MS - (Date.now() - startedAt);
+        if (remainingMs < 250) {
+          if (page === 0) {
+            return { ok: false, reason: 'timeout', authExpired: false, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'timeout';
+          break;
+        }
         const res = await invoke('GetCascadeTrajectoryGeneratorMetadata', {
           cascadeId: ${cidJson},
           includeMessages: false,
           generatorMetadataOffset: curOffset,
-        });
+        }, remainingMs);
         if (!res.ok) {
           if (page === 0) {
             return { ok: false, reason: res.reason, authExpired: Boolean(res.authExpired), status: res.status, latencyMs: Date.now() - startedAt };
@@ -1567,12 +1594,22 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       let partialReason = undefined;
       let partialStatus = undefined;
       let partialAuthExpired = false;
+      const MAX_EVAL_BUDGET_MS = ${this.evalBudgetMs};
       for (let page = 0; page < MAX_PAGES; page++) {
+        const remainingMs = MAX_EVAL_BUDGET_MS - (Date.now() - startedAt);
+        if (remainingMs < 250) {
+          if (page === 0) {
+            return { ok: false, reason: 'timeout', authExpired: false, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'timeout';
+          break;
+        }
         const res = await invoke('GetCascadeTrajectorySteps', {
           cascadeId: ${cidJson},
           stepOffset: curOffset,
           disableRehydration: true,
-        });
+        }, remainingMs);
         if (!res.ok) {
           if (page === 0) {
             return { ok: false, reason: res.reason, authExpired: Boolean(res.authExpired), status: res.status, latencyMs: Date.now() - startedAt };

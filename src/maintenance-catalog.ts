@@ -280,7 +280,10 @@ export async function readProcessCommands(): Promise<string[] | null> {
         cachedProcessCommands = { at: Date.now(), commands };
         return commands;
       }
-      const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'command='], { timeout: 3000 });
+      const { stdout } = await execFileAsync('/bin/ps', ['-axo', 'command='], {
+        timeout: 3000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
       const commands = stdout.split('\n').map(line => line.trim()).filter(Boolean);
       cachedProcessCommands = { at: Date.now(), commands };
       return commands;

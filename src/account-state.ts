@@ -23,7 +23,9 @@ function filterTopicEntries(encoded: string, sentinel: string): Buffer[] {
     let content: Buffer | undefined;
     if ((field & 7) === 2) {
       const size = Reader.readVarint(data, pos);
-      if (!size || size[1] + size[0] > data.length) throw new Error(bt('account_state.err.incomplete'));
+      if (!size || !Number.isSafeInteger(size[0]) || size[0] < 0 || size[1] + size[0] > data.length) {
+        throw new Error(bt('account_state.err.incomplete'));
+      }
       offset = size[1] + size[0]; content = data.subarray(size[1], offset);
     } else if ((field & 7) === 0) {
       const v = Reader.readVarint(data, pos); if (!v) throw new Error(bt('account_state.err.incomplete')); offset = v[1];
@@ -70,7 +72,7 @@ export function decodeTopicRow(value: string, sentinel: string): Buffer | null {
     let content: Buffer | undefined;
     if (wireType === 2) {
       const size = Reader.readVarint(data, pos);
-      if (!size || size[1] + size[0] > data.length) break;
+      if (!size || !Number.isSafeInteger(size[0]) || size[0] < 0 || size[1] + size[0] > data.length) break;
       offset = size[1] + size[0];
       content = data.subarray(size[1], offset);
     } else if (wireType === 0) {

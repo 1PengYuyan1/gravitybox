@@ -678,17 +678,25 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
       assert.equal(importIpcRaw.includes(secret), false, `account_import_json 响应不得泄露 ${secret}`);
     }
 
-    const exportTargetPath = join(dir, 'ipc-exported-backup.json');
-    const unconfirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: false });
-    assert.equal(unconfirmedExport.ok, false, '未显式 confirmed: true 的导出请求必须被拒绝');
+    const blockedInStateExport = await rpc(dir, { command: 'account_export_backup', path: join(dir, 'ipc-exported-backup.json'), confirmed: true });
+    assert.equal(blockedInStateExport.ok, false, 'C1-03: 导出到状态目录内必须被拒绝');
 
-    const confirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: true });
-    assert.equal(confirmedExport.ok, true);
-    assert.equal(confirmedExport.path, exportTargetPath);
-    assert.equal(confirmedExport.count, 3);
-    const exportIpcRaw = JSON.stringify(confirmedExport);
-    for (const secret of ['SECRET_IPC_ACCESS_TOKEN', 'SECRET_IPC_REFRESH_TOKEN', 'SECRET_IPC_ID_TOKEN', 'access_token', 'refresh_token', 'id_token']) {
-      assert.equal(exportIpcRaw.includes(secret), false, `account_export_backup 响应不得泄露 ${secret}`);
+    const exportOutDir = await mkdtemp(join(tmpdir(), 'gb-ipc-export-'));
+    try {
+      const exportTargetPath = join(exportOutDir, 'ipc-exported-backup.json');
+      const unconfirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: false });
+      assert.equal(unconfirmedExport.ok, false, '未显式 confirmed: true 的导出请求必须被拒绝');
+
+      const confirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: true });
+      assert.equal(confirmedExport.ok, true);
+      assert.equal(confirmedExport.path, exportTargetPath);
+      assert.equal(confirmedExport.count, 3);
+      const exportIpcRaw = JSON.stringify(confirmedExport);
+      for (const secret of ['SECRET_IPC_ACCESS_TOKEN', 'SECRET_IPC_REFRESH_TOKEN', 'SECRET_IPC_ID_TOKEN', 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(exportIpcRaw.includes(secret), false, `account_export_backup 响应不得泄露 ${secret}`);
+      }
+    } finally {
+      await rm(exportOutDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
 
     const invalidReorderStr = await rpc(dir, { command: 'account_reorder', ids: 'not-an-array' });

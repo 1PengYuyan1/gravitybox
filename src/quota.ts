@@ -694,7 +694,7 @@ export function normalizeStoredGroups(rawGroups: any, observedAt: number, source
  */
 export function mergeGroupSets(groupSets: NormalizedGroup[][]): NormalizedGroup[] {
   interface BucketAcc { bucket: NormalizedBucket; priority: number }
-  const bucketAcc = new Map<string, BucketAcc>();
+  const bucketAccByGroup = new Map<string, Map<string, BucketAcc>>();
   const groupMeta = new Map<string, { groupId?: string; family: Family; name: string; description?: string; priority: number; observedAt: number | null }>();
   const groupOrder: string[] = [];
   groupSets.forEach((groups, priority) => {
@@ -710,29 +710,35 @@ export function mergeGroupSets(groupSets: NormalizedGroup[][]): NormalizedGroup[
         if (!current.description && group.description) current.description = group.description;
         if (!current.groupId && group.group_id) current.groupId = group.group_id;
       }
+      let groupBuckets = bucketAccByGroup.get(groupKey);
+      if (!groupBuckets) {
+        groupBuckets = new Map<string, BucketAcc>();
+        bucketAccByGroup.set(groupKey, groupBuckets);
+      }
       for (const bucket of group.buckets) {
-        const bucketSubKey = bucket.bucket_id || bucket.window;
-        const key = `${groupKey}:${bucketSubKey}`;
-        const existing = bucketAcc.get(key);
+        const bucketSubKey = bucket.window !== 'unspecified'
+          ? `win:${bucket.window}`
+          : `id:${bucket.bucket_id || 'unspecified'}`;
+        const existing = groupBuckets.get(bucketSubKey);
         const usable = bucket.disabled !== true && (bucket.remaining_fraction_known || bucket.reset_time !== null);
         if (!existing) {
-          bucketAcc.set(key, { bucket: { ...bucket }, priority });
+          groupBuckets.set(bucketSubKey, { bucket: { ...bucket }, priority });
           continue;
         }
         // 高优先级优先（input index 0 > 1 > 2）；同优先级取更小/更保守的已知值；低优先级绝不覆盖已 known 的高优先级值。
         if (priority < existing.priority) {
-          if (usable) bucketAcc.set(key, { bucket: { ...bucket }, priority });
+          if (usable) groupBuckets.set(bucketSubKey, { bucket: { ...bucket }, priority });
           continue;
         }
         if (priority > existing.priority) {
           if ((existing.bucket.disabled === true || !existing.bucket.remaining_fraction_known) && usable) {
-            bucketAcc.set(key, { bucket: { ...bucket }, priority });
+            groupBuckets.set(bucketSubKey, { bucket: { ...bucket }, priority });
           }
           continue;
         }
         if (existing.bucket.disabled !== true && existing.bucket.remaining_fraction_known && !usable) continue;
         if ((existing.bucket.disabled === true || !existing.bucket.remaining_fraction_known) && usable) {
-          bucketAcc.set(key, { bucket: { ...bucket }, priority: existing.priority });
+          groupBuckets.set(bucketSubKey, { bucket: { ...bucket }, priority: existing.priority });
           continue;
         }
         if (
@@ -744,7 +750,7 @@ export function mergeGroupSets(groupSets: NormalizedGroup[][]): NormalizedGroup[
           existing.bucket.remaining_fraction !== null &&
           bucket.remaining_fraction < existing.bucket.remaining_fraction
         ) {
-          bucketAcc.set(key, { bucket: { ...bucket }, priority: existing.priority });
+          groupBuckets.set(bucketSubKey, { bucket: { ...bucket }, priority: existing.priority });
         }
       }
     }
@@ -752,11 +758,10 @@ export function mergeGroupSets(groupSets: NormalizedGroup[][]): NormalizedGroup[
   const result: NormalizedGroup[] = [];
   for (const groupKey of groupOrder) {
     const meta = groupMeta.get(groupKey);
-    const buckets: NormalizedBucket[] = [];
-    for (const [key, entry] of bucketAcc) {
-      if (!key.startsWith(`${groupKey}:`)) continue;
-      buckets.push(entry.bucket);
-    }
+    const buckets: NormalizedBucket[] = Array.from(
+      bucketAccByGroup.get(groupKey)?.values() ?? [],
+      entry => entry.bucket
+    );
     if (buckets.length === 0 && !meta) continue;
     buckets.sort((a, b) => windowRank(a.window) - windowRank(b.window) || a.bucket_id.localeCompare(b.bucket_id));
     const observedAt = meta?.observedAt ?? buckets[0]?.observed_at ?? null;
@@ -1123,7 +1128,7 @@ export function applyFamilyWindows(models: NormalizedModel[], windows: FamilyWin
       const windowOrder: [WindowStatus | null, string][] = [[family5h, '5h'], [familyDaily, 'daily'], [familyWeekly, 'weekly']];
       for (const [status, name] of windowOrder) {
         if (status?.known && !status.stale && status.remaining !== null && Math.abs(status.remaining - effective) < 1e-9) {
-          limitingReset = status.resetTime ?? limitingReset;
+          limitingReset = limitingReset ?? status.resetTime;
           const familyGroup = `${model.family}-${name}`;
           limitingBucket = limitingBucket ?? familyGroup;
         }
@@ -1371,7 +1376,8 @@ export function matchModelToSharedPool(
     if (hasDedicatedGroup) return null;
   }
 
-  const isUltra = typeof subscriptionTier === 'string' && /\bultra\b/i.test(subscriptionTier);
+  const normalizedTier = typeof subscriptionTier === 'string' ? subscriptionTier.replace(/[_-]+/g, ' ') : '';
+  const isUltra = Boolean(normalizedTier && /\bultra\b/i.test(normalizedTier));
   const candidates = collectCorePoolCandidates(familyWindows, groups);
   const hasGeminiGroup = groups.some(g => g.family === 'gemini') || candidates.some(c => c.family === 'gemini');
 
