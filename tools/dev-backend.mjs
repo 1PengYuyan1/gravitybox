@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { watch } from 'node:fs';
+import { statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cleanDist } from './clean-dist.mjs';
@@ -22,24 +22,57 @@ function runOnce(args) {
 function watchRuntimeSources() {
   const watchers = [];
   let timer = null;
-  const trigger = () => {
+  const metricFormatDist = join(root, 'dist', 'metric-format.js');
+  const readMetricSig = () => {
+    try {
+      const st = statSync(metricFormatDist);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
+  };
+  let lastMetricSig = readMetricSig();
+
+  const trigger = (delayMs = 200) => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(async () => {
       timer = null;
       try {
+        lastMetricSig = readMetricSig();
         await copyRuntime();
-        process.stdout.write('[dev:backend] runtime/i18n 已同步重建 dist/engine.js\n');
+        process.stdout.write('[dev:backend] runtime/i18n/metric-format 已同步重建 dist/engine.js\n');
       } catch (error) {
         process.stderr.write(`[dev:backend] 重建 dist/engine.js 失败: ${error?.message ?? error}\n`);
       }
-    }, 200);
+    }, delayMs);
   };
   for (const dir of [join(root, 'runtime'), join(root, 'assets', 'i18n')]) {
     try {
-      watchers.push(watch(dir, trigger));
+      watchers.push(watch(dir, () => trigger(200)));
     } catch {
       // ignore unavailable watcher
     }
+  }
+  // 监听 src/metric-format.ts 编译产物 dist/metric-format.js，修改格式化逻辑时同步刷新内联的 dist/engine.js（避免因写入 dist/engine.js 触发死循环）
+  try {
+    watchers.push(watch(join(root, 'dist'), (_event, filename) => {
+      if (filename && filename !== 'metric-format.js') return;
+      const nextSig = readMetricSig();
+      if (nextSig && nextSig !== lastMetricSig) {
+        lastMetricSig = nextSig;
+        trigger(150);
+      }
+    }));
+  } catch {
+    // ignore unavailable watcher
+  }
+  try {
+    watchers.push(watch(join(root, 'src'), (_event, filename) => {
+      if (filename && filename !== 'metric-format.ts') return;
+      trigger(400);
+    }));
+  } catch {
+    // ignore unavailable watcher
   }
   return () => {
     if (timer) clearTimeout(timer);
@@ -70,7 +103,7 @@ async function main() {
     },
   );
 
-  process.stdout.write('[dev:backend] 热重载已启动：修改 src/*.ts 自动编译并重启 dist/main.js；修改 runtime/ 自动刷新 dist/engine.js\n');
+  process.stdout.write('[dev:backend] 热重载已启动：修改 src/*.ts 自动编译并重启 dist/main.js；修改 runtime/、assets/i18n/ 或 src/metric-format.ts 自动刷新 dist/engine.js\n');
 
   let shuttingDown = false;
   const shutdown = (exitCode = 0) => {

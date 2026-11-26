@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, watch } from 'node:fs';
+import { existsSync, statSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cleanDist } from './clean-dist.mjs';
@@ -71,21 +71,49 @@ async function main() {
 
   let runtimeTimer = null;
   const runtimeWatchers = [];
-  const triggerRuntime = () => {
+  const metricFormatDist = join(root, 'dist', 'metric-format.js');
+  const readMetricSig = () => {
+    try {
+      const st = statSync(metricFormatDist);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
+  };
+  let lastMetricSig = readMetricSig();
+
+  const triggerRuntime = (delayMs = 200) => {
     if (runtimeTimer) clearTimeout(runtimeTimer);
     runtimeTimer = setTimeout(async () => {
       runtimeTimer = null;
       try {
+        lastMetricSig = readMetricSig();
         await copyRuntime();
         process.stdout.write('[dev:win] 已同步重建 dist/engine.js\n');
       } catch (error) {
         process.stderr.write(`[dev:win] 重建 dist/engine.js 失败: ${error?.message ?? error}\n`);
       }
-    }, 200);
+    }, delayMs);
   };
   for (const dir of [join(root, 'runtime'), join(root, 'assets', 'i18n')]) {
-    try { runtimeWatchers.push(watch(dir, triggerRuntime)); } catch {}
+    try { runtimeWatchers.push(watch(dir, () => triggerRuntime(200))); } catch {}
   }
+  try {
+    runtimeWatchers.push(watch(join(root, 'dist'), (_event, filename) => {
+      if (filename && filename !== 'metric-format.js') return;
+      const nextSig = readMetricSig();
+      if (nextSig && nextSig !== lastMetricSig) {
+        lastMetricSig = nextSig;
+        triggerRuntime(150);
+      }
+    }));
+  } catch {}
+  try {
+    runtimeWatchers.push(watch(join(root, 'src'), (_event, filename) => {
+      if (filename && filename !== 'metric-format.ts') return;
+      triggerRuntime(400);
+    }));
+  } catch {}
 
   const tauriDev = npmCommand(['run', 'tauri:dev']);
   const appProcess = spawn(tauriDev.command, tauriDev.args, {

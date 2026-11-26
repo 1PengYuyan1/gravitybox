@@ -1,6 +1,39 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
+/**
+ * Validates internal metadata integrity of `assets/model-catalog.json`:
+ * every priced model must have a human-readable display name (not degraded to raw slug ID)
+ * and a valid Antigravity host-bounded context capacity (never a blind 1M/2M API window).
+ */
+export function validateCatalogMetadata(catalog) {
+  const prices = catalog?.prices ?? {};
+  const names = catalog?.names ?? {};
+  const capacities = catalog?.capacities ?? {};
+  const errors = [];
+  for (const key of Object.keys(prices)) {
+    const name = names[key];
+    if (typeof name !== 'string' || !name.trim()) {
+      errors.push(`计价模型缺少展示名称 names[${key}]`);
+    } else if (name.trim() === key) {
+      errors.push(`计价模型展示名称退化为原始 ID：names[${key}] === "${key}"`);
+    }
+    const cap = capacities[key];
+    const hostCeiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 256_000;
+    if (!Number.isSafeInteger(cap) || cap < 4_096 || cap > hostCeiling) {
+      errors.push(`计价模型容量缺失或越界 capacities[${key}]=${String(cap)}（允许 4096..${hostCeiling}）`);
+    }
+  }
+  for (const [key, name] of Object.entries(names)) {
+    if (typeof name !== 'string' || !name.trim() || name.trim() === key) {
+      errors.push(`目录名称无效或退化为原始 ID：names[${key}]`);
+    }
+  }
+  if (errors.length > 0) {
+    throw new Error(`模型目录元数据完整性校验失败：\n- ${errors.join('\n- ')}`);
+  }
+}
+
 export function buildPricingFeed(catalog) {
   const prices = {};
   const models = {};
@@ -45,6 +78,7 @@ export function buildPricingFeed(catalog) {
 }
 async function main() {
   const catalog = JSON.parse(await readFile(new URL('../assets/model-catalog.json', import.meta.url), 'utf8'));
+  validateCatalogMetadata(catalog);
   const file = new URL('../assets/pricing-feed.json', import.meta.url);
   const text = JSON.stringify(buildPricingFeed(catalog), null, 2) + '\n';
   if (process.argv.includes('--write')) await writeFile(file, text);

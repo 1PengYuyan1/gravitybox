@@ -474,7 +474,15 @@ export async function runCoverageReport({
 }
 
 export async function runCoverageReportCli(cliArgs = process.argv.slice(2)) {
-  const option = (name, fallback) => { const i = cliArgs.indexOf(name); return i < 0 ? fallback : cliArgs[i + 1]; };
+  const option = (name, fallback) => {
+    const i = cliArgs.indexOf(name);
+    if (i < 0) return fallback;
+    const val = cliArgs[i + 1];
+    if (val === undefined || val === '' || val.startsWith('--')) {
+      throw new Error(`参数 ${name} 缺少有效值`);
+    }
+    return val;
+  };
   const noVendor = cliArgs.includes('--no-vendor') || process.env.GRAVITYBOX_NO_VENDOR === '1';
   const result = await runCoverageReport({
     version: option('--version'),

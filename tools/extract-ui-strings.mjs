@@ -12,10 +12,19 @@ import { extractUiStringsAst as extractUiStrings } from './extract-ui-ast.mjs';
 import { snapshotDigest } from './extraction-snapshot.mjs';
 export { isEnglishSource, isFragmentLiteral, CODE_ONLY_WORDS };
 const root = fileURLToPath(new URL('../', import.meta.url)), args = process.argv.slice(2);
-const option = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? fallback : args[i + 1]; };
-const APP = option('--app', '/Applications/Antigravity.app'), PROFILE = option('--profile', join(homedir(), 'Library/Application Support/Antigravity'));
+const option = (name, fallback) => {
+  const i = args.indexOf(name);
+  if (i < 0) return fallback;
+  const val = args[i + 1];
+  if (val === undefined || val === '' || val.startsWith('--')) {
+    throw new Error(`参数 ${name} 缺少有效值`);
+  }
+  return val;
+};
+const DEFAULT_APP = '/Applications/Antigravity.app';
+const DEFAULT_PROFILE = join(homedir(), 'Library/Application Support/Antigravity');
 const MAX_BUNDLE_BYTES = 20_000_000; // 与 fetchBuffer 的下载上限一致
-export async function appVersion(app = APP) { try { return (await promisify(execFile)('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', join(app, 'Contents/Info.plist')])).stdout.trim(); } catch { return undefined; } }
+export async function appVersion(app = DEFAULT_APP) { try { return (await promisify(execFile)('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', join(app, 'Contents/Info.plist')])).stdout.trim(); } catch { return undefined; } }
 
 /**
  * 把界面包字节解码为 UTF-8 文本；缺失/空/非 UTF-8 都必须明确失败，不能静默替换成 U+FFFD 后继续产出提取结果。
@@ -76,7 +85,7 @@ export async function registerExtractionSnapshot(value, projectRoot = root) {
 /**
  * 从当前运行中的官方 Antigravity 实例自动提取最新版本的界面串并落盘 ui-strings/<version>.json。
  */
-export async function extractFromRunningApp({ app = APP, profile = PROFILE, base, outPath, registerBundle = false, projectRoot = root } = {}) {
+export async function extractFromRunningApp({ app = DEFAULT_APP, profile = DEFAULT_PROFILE, base, outPath, registerBundle = false, projectRoot = root } = {}) {
   const version = await appVersion(app);
   if (!version || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('无法读取本机 Antigravity 版本号');
   const endpoint = await discover(app, profile);
@@ -112,7 +121,9 @@ export async function extractFromRunningApp({ app = APP, profile = PROFILE, base
 }
 
 async function main() {
-  const version = option('--version') ?? await appVersion();
+  const APP = option('--app', DEFAULT_APP);
+  const PROFILE = option('--profile', DEFAULT_PROFILE);
+  const version = option('--version') ?? await appVersion(APP);
   if (!version || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('请明确指定目标应用版本');
   const bundle = option('--bundle');
   let source, sourceName;

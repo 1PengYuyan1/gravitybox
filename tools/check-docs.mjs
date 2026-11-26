@@ -55,7 +55,6 @@ export async function collectDocFacts({
   const pkg = await readJson(join(root, 'package.json'));
   const version = pkg?.version ?? null;
   const verified = sourceOnly ? null : await readJson(join(root, '.cache/verified-release.json'));
-  const buildInfo = sourceOnly ? null : await readJson(join(installedApp, 'Contents/Resources/build-info.json'));
   const digest = await sourceDigest(root).catch(() => null);
   const verifiedDigest = verified?.digest ?? null;
   const reportDir = (!sourceOnly && version) ? join(root, '质检报告', `${version}-改造验收`) : null;
@@ -233,7 +232,10 @@ export async function checkDocs({
     await checkDocFile('README.zh-CN.md', readmeZhPath);
     checkSupportedBundleRange('README.zh-CN.md', await readText(readmeZhPath));
   }
-  if (existsSync(readmeEnPath)) await checkDocFile('README_EN.md', readmeEnPath);
+  if (existsSync(readmeEnPath)) {
+    await checkDocFile('README_EN.md', readmeEnPath);
+    checkSupportedBundleRange('README_EN.md', await readText(readmeEnPath));
+  }
 
   if (existsSync(changelogPath) && facts.version) {
     const changelogText = await readText(changelogPath);
@@ -308,21 +310,36 @@ export function formatIssues(issues) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
-  const option = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
-  const root = resolve(option('--root') ?? repoRoot);
-  const sourceOnly = args.includes('--source-only');
-  const result = await checkDocs({
-    root,
-    sourceOnly,
-    ...(option('--installed') ? { installedApp: resolve(option('--installed')) } : {}),
-    ...(option('--accounts') ? { accountsPath: resolve(option('--accounts')) } : {}),
-  });
-  if (args.includes('--json')) {
-    process.stdout.write(`${JSON.stringify({ ok: result.ok, checked: result.checked, errorCount: result.errorCount, warningCount: result.warningCount, issues: result.issues }, null, 2)}\n`);
-  } else {
-    for (const line of formatIssues(result.issues)) process.stdout.write(`${line}\n`);
-    process.stdout.write(`检查完成：${result.checked} 项，发现 ${result.errorCount} 处不一致${result.warningCount ? `、${result.warningCount} 处提示` : ''}\n`);
+  try {
+    const args = process.argv.slice(2);
+    const option = (name) => {
+      const index = args.indexOf(name);
+      if (index < 0) return undefined;
+      const val = args[index + 1];
+      if (val === undefined || val === '' || val.startsWith('--')) {
+        throw new Error(`参数 ${name} 缺少有效值`);
+      }
+      return val;
+    };
+    const root = resolve(option('--root') ?? repoRoot);
+    const sourceOnly = args.includes('--source-only');
+    const installedOpt = option('--installed');
+    const accountsOpt = option('--accounts');
+    const result = await checkDocs({
+      root,
+      sourceOnly,
+      ...(installedOpt ? { installedApp: resolve(installedOpt) } : {}),
+      ...(accountsOpt ? { accountsPath: resolve(accountsOpt) } : {}),
+    });
+    if (args.includes('--json')) {
+      process.stdout.write(`${JSON.stringify({ ok: result.ok, checked: result.checked, errorCount: result.errorCount, warningCount: result.warningCount, issues: result.issues }, null, 2)}\n`);
+    } else {
+      for (const line of formatIssues(result.issues)) process.stdout.write(`${line}\n`);
+      process.stdout.write(`检查完成：${result.checked} 项，发现 ${result.errorCount} 处不一致${result.warningCount ? `、${result.warningCount} 处提示` : ''}\n`);
+    }
+    process.exitCode = result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`[check-docs] ${error?.message ?? error}\n`);
+    process.exitCode = 1;
   }
-  process.exitCode = result.ok ? 0 : 1;
 }

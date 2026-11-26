@@ -190,6 +190,16 @@ function redactPrivateIp(ip) {
   return `${parts[0]}.${parts[1]}.*.*`;
 }
 
+function isBundledDictionaryPath(rel) {
+  return (
+    rel.startsWith('dict/') ||
+    rel.startsWith('ui-strings/') ||
+    rel.startsWith('Resources/core/dict/') ||
+    rel.startsWith('Contents/Resources/core/dict/') ||
+    rel.startsWith('resources/core/dict/')
+  );
+}
+
 /**
  * 扫描单个文本文件内容是否包含非白名单邮箱或敏感标识指纹。
  */
@@ -359,7 +369,7 @@ export function scanContentForPrivacy(content, filePath, options = {}) {
     }
   }
 
-  if (!rel.startsWith('dict/') && !rel.startsWith('ui-strings/')) {
+  if (!isBundledDictionaryPath(rel)) {
     for (const match of content.matchAll(QUOTED_LITERAL_RE)) {
       const literal = match[2].trim();
       if (literal && quotedAliasHashes.has(sha256Hex(literal))) {

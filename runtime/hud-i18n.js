@@ -22,7 +22,7 @@ export const HUD_I18N = {
     popSessionBadge: '{turns} 轮 {steps} 步',
     lblModelDur: '模型用时',
     lblToolDur: '工具调用用时',
-    lblTtft: '首 token 平均（TTFT）',
+    lblTtft: '首 Token 平均（TTFT）',
     lblTps: '输出速度（TPS）',
     lblTurnDur: '本轮用时',
     lblTtftLatest: '最近一步 TTFT',
