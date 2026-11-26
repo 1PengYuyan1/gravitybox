@@ -2333,6 +2333,151 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
 
     await main.evaluate('document.querySelector("#issue33-code-viewer-test")?.remove()');
   });
+  await check('HR-01 (CE-05): 用户实体名嵌套子节点/characterData 热更新/J01 触发器内显式保护与按钮边界精修', async () => {
+    const tree = await main.send('Page.getFrameTree');
+    const ctx = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
+    await main.evaluate(`(() => {
+      document.querySelector('#hr01-e2e-test')?.remove();
+      document.body.insertAdjacentHTML('beforeend',
+        '<div id="hr01-e2e-test">' +
+          '<ul>' +
+            '<li data-testid="automation-row">' +
+              '<h3 data-testid="automation-title"><span id="hr01-nested-name" class="truncate">General</span><button id="hr01-inline-action">Cancel</button></h3>' +
+              '<button id="hr01-row-btn" data-testid="automation-run-button">Settings</button>' +
+            '</li>' +
+            '<li data-testid="plugin-card">' +
+              '<button id="hr01-name-btn" data-testid="project-name"><span id="hr01-name-btn-span">Settings</span></button>' +
+              '<button id="hr01-install-btn" data-testid="plugin-install-button">Install</button>' +
+            '</li>' +
+          '</ul>' +
+          '<button id="hr01-trigger-wrap" data-testid="workspace-selector-trigger"><span id="hr01-j01-explicit" data-gravitybox-user-name>General</span></button>' +
+        '</div>'
+      );
+      document.querySelector('#hr01-e2e-test')?.scrollIntoView({ block: 'center' });
+    })()`);
+    try {
+      await until(async () =>
+        (await text(main, '#hr01-inline-action')) === '取消' &&
+        (await text(main, '#hr01-row-btn')) === '设置' &&
+        (await text(main, '#hr01-install-btn')) === '安装'
+      , 8000, 'hr01 normal buttons translated');
+      assert.equal(await text(main, '#hr01-nested-name'), 'General', '实体标题内嵌 span 必须保持原文');
+      assert.equal(await text(main, '#hr01-name-btn-span'), 'Settings', 'CE-05: 本身即 name 节点的实体按钮必须受保护');
+      assert.equal(await text(main, '#hr01-j01-explicit'), 'General', 'J01 显式标记在 -trigger 按钮内必须绝对优先保护');
+
+      // characterData 热更新内嵌 span 文本为词典命中词 History
+      await main.evaluate(`(() => {
+        const span = document.querySelector('#hr01-nested-name');
+        span.firstChild.nodeValue = 'History';
+      })()`);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(await text(main, '#hr01-nested-name'), 'History', 'characterData 热更新嵌套实体名绝不可被汉化');
+
+      const collected = await collectUntranslatedFull(main, ctx.executionContextId);
+      assert.equal(collected.some((row) => row.key === 'History' || row.key === 'General'), false, '嵌套实体名绝不可泄露至未译采集集');
+    } finally {
+      await main.evaluate('document.querySelector("#hr01-e2e-test")?.remove();window.scrollTo(0,0)').catch(() => {});
+    }
+  });
+  await check('HR-06: Monaco/contenteditable 内部高频变异不触发全量 reconcile/scanCount 风暴，移除保护根仍可重扫', async () => {
+    const tree = await main.send('Page.getFrameTree');
+    const ctx = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
+    await main.evaluate(`(() => {
+      document.querySelector('#hr06-e2e-test')?.remove();
+      document.body.insertAdjacentHTML('beforeend',
+        '<div id="hr06-e2e-test">' +
+          '<div class="monaco-editor"><div class="view-lines" id="hr06-monaco-lines"></div></div>' +
+          '<div id="hr06-ce" contenteditable="true">hello</div>' +
+          '<div id="hr06-dynamic-root" data-gravitybox-protect><button id="hr06-dynamic-btn">Install</button></div>' +
+        '</div>'
+      );
+      const lines = document.querySelector('#hr06-monaco-lines');
+      for (let i = 0; i < 60; i++) {
+        const d = document.createElement('div');
+        d.className = 'view-line';
+        d.textContent = 'const line' + i + ' = true;';
+        lines.appendChild(d);
+      }
+    })()`);
+    try {
+      await until(async () => (await main.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.state().pending', ctx.executionContextId)) === 0, 5000, 'hr06 settled');
+      await new Promise((r) => setTimeout(r, 120));
+      const before = await main.evaluate('(() => { const s = globalThis.__GRAVITYBOX_ENGINE_V1__.state(); return { scanCount: s.scanCount, reconcilePasses: s.reconcilePasses }; })()', ctx.executionContextId);
+      await main.evaluate(`(() => {
+        const lines = [...document.querySelectorAll('#hr06-monaco-lines .view-line')];
+        for (let r = 0; r < 100; r++) {
+          const el = lines[r % lines.length];
+          el.className = r % 2 === 0 ? 'view-line active-line' : 'view-line';
+        }
+        const ce = document.querySelector('#hr06-ce');
+        for (let k = 0; k < 50; k++) {
+          ce.firstChild.nodeValue = 'typing ' + k;
+        }
+      })()`);
+      await new Promise((r) => setTimeout(r, 150));
+      const after = await main.evaluate('(() => { const s = globalThis.__GRAVITYBOX_ENGINE_V1__.state(); return { scanCount: s.scanCount, reconcilePasses: s.reconcilePasses }; })()', ctx.executionContextId);
+      assert.equal(after.scanCount, before.scanCount, `Monaco class 与 contenteditable 输入不得触发扫描风暴 (${before.scanCount} -> ${after.scanCount})`);
+      assert.equal(after.reconcilePasses, before.reconcilePasses, `Monaco class 不得触发全量 reconcile (${before.reconcilePasses} -> ${after.reconcilePasses})`);
+
+      assert.equal(await text(main, '#hr06-dynamic-btn'), 'Install');
+      await main.evaluate('document.querySelector("#hr06-dynamic-root").removeAttribute("data-gravitybox-protect")');
+      await until(async () => (await text(main, '#hr06-dynamic-btn')) === '安装', 6000, 'hr06 dynamic root unprotect');
+    } finally {
+      await main.evaluate('document.querySelector("#hr06-e2e-test")?.remove()').catch(() => {});
+    }
+  });
+  await check('HR-02 & HR-10 (CE-13): 真实 Chromium Shadow DOM 分栏防遮挡与 html.dark + body.theme-light 显式浅色 CSS 覆写', async () => {
+    const tree = await main.send('Page.getFrameTree');
+    const ctx = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
+    await main.evaluate(`(() => {
+      document.querySelector('#hr02-split-fixture')?.remove();
+      document.body.insertAdjacentHTML('beforeend',
+        '<div id="hr02-split-fixture" data-split-root="true" style="position:fixed;left:0;top:0;width:1020px;height:700px;display:flex;z-index:9999;background:#fff">' +
+          '<div id="hr02-left-pane" data-testid="conversation-view" data-cascade-id="66666666-6666-4666-8666-666666666666" style="width:380px;height:700px;display:flex;flex-direction:column;justify-content:flex-end;box-sizing:border-box;">' +
+            '<div data-testid="agent-input-box"><div class="surface-composer" style="width:100%;height:40px;"></div></div>' +
+          '</div>' +
+          '<div id="hr02-right-pane" style="width:640px;height:700px;background:#f4f4f6;"></div>' +
+        '</div>'
+      );
+    })()`);
+    try {
+      await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId);
+      await until(async () => await main.evaluate('Boolean(document.querySelector("#hr02-left-pane #__gravitybox_hud_host__")?.shadowRoot)', ctx.executionContextId), 5000, 'hr02 hud mounted');
+      const popGeom = await main.evaluate(`(() => {
+        const host = document.querySelector('#hr02-left-pane #__gravitybox_hud_host__');
+        const btn = host?.shadowRoot?.querySelector('.capsule-context');
+        if (!btn) return null;
+        btn.click();
+        const pop = host.shadowRoot.querySelector('#hud-popover-context');
+        const pr = pop.getBoundingClientRect();
+        const lr = document.querySelector('#hr02-left-pane').getBoundingClientRect();
+        return { hidden: pop.hasAttribute('hidden'), popLeft: pr.left, popRight: pr.right, paneLeft: lr.left, paneRight: lr.right };
+      })()`, ctx.executionContextId);
+      assert.ok(popGeom && !popGeom.hidden && popGeom.popRight <= popGeom.paneRight - 10, `真实 Shadow DOM Popover 必须夹紧在左栏内: ${JSON.stringify(popGeom)}`);
+
+      // HR-10 (CE-13): html.dark + body.theme-light 真实 Chromium 计算样式必须为浅色而非深色 #16171B
+      const themeColors = await main.evaluate(`(() => {
+        document.documentElement.classList.add('dark');
+        document.body.classList.add('theme-light');
+        const host = document.querySelector('#hr02-left-pane #__gravitybox_hud_host__');
+        const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+        const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+        inst?.syncTheme();
+        const pop = host.shadowRoot.querySelector('#hud-popover-context');
+        const cs = getComputedStyle(pop);
+        return { dataTheme: host.getAttribute('data-theme'), popBg: cs.backgroundColor, popColor: cs.color };
+      })()`, ctx.executionContextId);
+      assert.equal(themeColors.dataTheme, 'light', 'html.dark + body.theme-light 下宿主必须显式设置 data-theme="light"');
+      assert.match(themeColors.popBg, /^rgba?\(255,\s*255,\s*255/, `CE-13 后置 :host([data-theme="light"]) 必须压过 :host-context(html.dark)，实得 ${themeColors.popBg}`);
+    } finally {
+      await main.evaluate(`(() => {
+        document.documentElement.classList.remove('dark');
+        document.body.classList.remove('theme-light');
+        document.querySelector('#hr02-split-fixture')?.remove();
+      })()`).catch(() => {});
+      await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId).catch(() => {});
+    }
+  });
   const resources = (await execute('/bin/ps', ['-p', String(backend.pid), '-o', 'rss=,%cpu=,time='])).stdout.trim();
   const finalStatus = await status();
   const finalHeap = await main.send('Runtime.getHeapUsage');

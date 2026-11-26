@@ -28,6 +28,15 @@ function isRawNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+/**
+ * HR-11: 单调时钟毫秒值，隔离系统墙钟 NTP 校时或手动回拨/前跳对前端走表增量的干扰。
+ */
+function monotonicNowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function trimFallbackTrailingZeros(text) {
   return String(text).replace(/(\d+)\.(\d*[1-9])?0+(?=[KMBkmb]?$)/g, (_m, intPart, frac) =>
     frac ? `${intPart}.${frac}` : intPart
@@ -420,7 +429,7 @@ export class HudInstance {
       this.runningSubagentCount = this.domRunningSubagentCount;
       this.isStreaming = this.domIsStreaming;
       this.hasActiveWork = Boolean(this.domIsStreaming || this.isSubagentRunning);
-      this.streamResumeAtMs = this.hasActiveWork ? Date.now() : 0;
+      this.streamResumeAtMs = this.hasActiveWork ? monotonicNowMs() : 0;
       this.activityPhase = this.computeMergedActivityPhase();
       this.sessionRevision = this.allocateRevision
         ? Math.max(this.sessionRevision + 1, this.allocateRevision())
@@ -454,7 +463,7 @@ export class HudInstance {
           (this.lastMetrics?.session?.activeToolStepCount || 0) > 0
       );
       if (!wasActiveWork && this.hasActiveWork) {
-        this.streamResumeAtMs = Date.now();
+        this.streamResumeAtMs = monotonicNowMs();
         if (this.lastMetrics?.availability === 'remote_unbridged') {
           this.turnHighWaterMark = null;
           this.frozenClockSnapshot = null;
@@ -566,7 +575,7 @@ export class HudInstance {
           (this.lastMetrics?.session?.activeToolStepCount || 0) > 0
       );
       if (!wasActiveWork && this.hasActiveWork) {
-        this.streamResumeAtMs = Date.now();
+        this.streamResumeAtMs = monotonicNowMs();
         if (this.lastMetrics?.availability === 'remote_unbridged') {
           this.turnHighWaterMark = null;
           this.frozenClockSnapshot = null;
@@ -625,7 +634,7 @@ export class HudInstance {
    * 避免立刻用过期的 this.lastMetrics 刷旧 DOM，等待真实 updateMetrics 到来后再统一校准或恢复。
    */
   freezeActiveClocksForPendingIdle() {
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     const s = this.lastMetrics?.session || {};
     const turns = this.turnClockAnchor?.turns ?? (isRawNumber(s.turns) ? s.turns : 0);
     const cappedBackendSec = isRawNumber(s.currentTurnDurationSeconds)
@@ -640,7 +649,7 @@ export class HudInstance {
     );
     const liveTurnSec = this.turnClockAnchor
       ? Math.max(
-          this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000,
+          this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000),
           matchesTurn(this.turnHighWaterMark) ? (this.turnHighWaterMark.seconds ?? 0) : 0
         )
       : Math.max(
@@ -916,6 +925,7 @@ export class HudInstance {
     if (typeof document === 'undefined') return '';
     const bodyCls = document.body?.className || '';
     const htmlCls = document.documentElement?.className || '';
+    const bodyStyle = document.body?.getAttribute?.('style') || '';
     const htmlStyle = document.documentElement?.getAttribute?.('style') || '';
     const bodyDataTheme = document.body?.getAttribute?.('data-theme') || '';
     const htmlDataTheme = document.documentElement?.getAttribute?.('data-theme') || '';
@@ -923,7 +933,7 @@ export class HudInstance {
       typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)')?.matches
         ? '1'
         : '0';
-    return `${bodyCls}|${htmlCls}|${htmlStyle}|${bodyDataTheme}|${htmlDataTheme}|${sysDark}`;
+    return `${bodyCls}|${htmlCls}|${bodyStyle}|${htmlStyle}|${bodyDataTheme}|${htmlDataTheme}|${sysDark}`;
   }
 
   syncTheme() {
@@ -933,35 +943,49 @@ export class HudInstance {
     const bodyDataTheme = (document.body?.getAttribute?.('data-theme') || '').toLowerCase();
     const htmlDataTheme = (document.documentElement?.getAttribute?.('data-theme') || '').toLowerCase();
 
-    const explicitDark =
+    const bodyExplicitDark = Boolean(
       bodyCls?.contains('theme-dark') ||
       bodyCls?.contains('dark') ||
       bodyCls?.contains('dark-theme') ||
       bodyCls?.contains('vs-dark') ||
-      htmlCls?.contains('dark') ||
-      htmlCls?.contains('theme-dark') ||
-      bodyDataTheme.includes('dark') ||
-      htmlDataTheme.includes('dark');
-
-    const explicitLight =
+      bodyDataTheme.includes('dark')
+    );
+    const bodyExplicitLight = Boolean(
       bodyCls?.contains('theme-light') ||
       bodyCls?.contains('light') ||
       bodyCls?.contains('light-theme') ||
+      bodyDataTheme.includes('light')
+    );
+    const htmlExplicitDark = Boolean(
+      htmlCls?.contains('dark') ||
+      htmlCls?.contains('theme-dark') ||
+      htmlDataTheme.includes('dark')
+    );
+    const htmlExplicitLight = Boolean(
       htmlCls?.contains('light') ||
       htmlCls?.contains('theme-light') ||
-      bodyDataTheme.includes('light') ||
-      htmlDataTheme.includes('light');
+      htmlDataTheme.includes('light')
+    );
 
     let isDark = false;
-    if (explicitDark) {
-      isDark = true;
-    } else if (explicitLight) {
+    // 优先级：body 显式声明 > html 显式声明 > computedStyle (colorScheme/backgroundColor alpha>0.05) > 系统 matchMedia
+    if (bodyExplicitLight && !bodyExplicitDark) {
       isDark = false;
+    } else if (bodyExplicitDark) {
+      isDark = true;
+    } else if (htmlExplicitLight && !htmlExplicitDark) {
+      isDark = false;
+    } else if (htmlExplicitDark) {
+      isDark = true;
     } else {
       let resolvedByComputed = false;
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
         try {
-          const csScheme = (window.getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+          const bodyScheme = document.body
+            ? (window.getComputedStyle(document.body).colorScheme || '').toLowerCase()
+            : '';
+          const htmlScheme = (window.getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+          const csScheme = bodyScheme === 'dark' || bodyScheme === 'light' ? bodyScheme : htmlScheme;
           if (csScheme === 'dark') {
             isDark = true;
             resolvedByComputed = true;
@@ -970,10 +994,13 @@ export class HudInstance {
             resolvedByComputed = true;
           } else if (document.body) {
             const bg = window.getComputedStyle(document.body).backgroundColor || '';
-            const rgb = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+            const rgb = bg.match(
+              /rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*\.?\d+))?/i
+            );
             if (rgb) {
-              const lum = 0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3]);
-              if (lum > 0 || !bg.includes('0, 0, 0, 0')) {
+              const alpha = rgb[4] !== undefined ? Number(rgb[4]) : 1;
+              if (Number.isFinite(alpha) && alpha > 0.05) {
+                const lum = 0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3]);
                 isDark = lum < 128;
                 resolvedByComputed = true;
               }
@@ -990,12 +1017,9 @@ export class HudInstance {
     }
 
     this.isDarkTheme = isDark;
-    if (isDark) {
-      if (this.host.getAttribute('data-theme') !== 'dark') {
-        this.host.setAttribute('data-theme', 'dark');
-      }
-    } else if (this.host.hasAttribute('data-theme')) {
-      this.host.removeAttribute('data-theme');
+    const nextThemeAttr = isDark ? 'dark' : 'light';
+    if (this.host.getAttribute('data-theme') !== nextThemeAttr) {
+      this.host.setAttribute('data-theme', nextThemeAttr);
     }
     const meterFillEl = this.getShadowEl('#hud-meter-fill');
     if (meterFillEl && this.lastMetrics?.context?.hasUsageData) {
@@ -1090,6 +1114,8 @@ export class HudInstance {
           }
         : null;
     this.cleanupListeners();
+    this.activePopoverId = null;
+    this.pinnedPopoverId = null;
     if (preservedClocks) {
       this.turnClockAnchor = preservedClocks.turnClockAnchor;
       this.modelClockAnchor = preservedClocks.modelClockAnchor;
@@ -1656,9 +1682,10 @@ export class HudInstance {
     this.toolClockAnchor = null;
   }
 
-  getLiveClockSeconds(anchor, nowMs = Date.now()) {
+  getLiveClockSeconds(anchor, nowMs = monotonicNowMs()) {
     if (!anchor) return 0;
-    return Math.max(0, anchor.baseSeconds + ((nowMs - anchor.anchorMs) / 1000) * anchor.rate);
+    const deltaSec = Math.max(0, (nowMs - anchor.anchorMs) / 1000);
+    return Math.max(0, anchor.baseSeconds + deltaSec * anchor.rate);
   }
 
   syncSubClock(anchorKey, backendTotal, completedBase, rate, isWorkingNow, nowMs, resumeFloor = 0) {
@@ -1740,7 +1767,7 @@ export class HudInstance {
     return true;
   }
 
-  capPostIdleBackendTurnSec(rawBackendSec, metrics, nowMs = Date.now()) {
+  capPostIdleBackendTurnSec(rawBackendSec, metrics, nowMs = monotonicNowMs()) {
     if (!isRawNumber(rawBackendSec)) return rawBackendSec;
     const s = metrics?.session || {};
     const rawTurns = isRawNumber(s.turns) ? s.turns : 0;
@@ -1768,7 +1795,7 @@ export class HudInstance {
 
   syncTurnClock(metrics, isWorkingNow) {
     const s = metrics?.session || {};
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     const rawBackendSec = isRawNumber(s.currentTurnDurationSeconds) ? Math.max(0, s.currentTurnDurationSeconds) : 0;
     const awaitingNewTurnFlush = isWorkingNow && this.isAwaitingPostIdleNewTurnFlush(metrics);
     const backendSec = isWorkingNow
@@ -1786,7 +1813,7 @@ export class HudInstance {
     if (!isWorkingNow || !this.shadow) {
       if (this.turnClockAnchor) {
         if (!this.turnClockAnchor.awaitingNewTurnFlush) {
-          const liveSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+          const liveSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
           const prevHigh = matchesTurnOrZeroToOne(this.turnHighWaterMark)
             ? this.turnHighWaterMark.seconds
             : 0;
@@ -1857,7 +1884,7 @@ export class HudInstance {
         ...(awaitingNewTurnFlush ? { awaitingNewTurnFlush: true } : {}),
       };
     } else if (turns > this.turnClockAnchor.turns) {
-      const liveSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+      const liveSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
       if (
         (this.turnClockAnchor.turns === 0 && turns === 1 && backendSec < liveSec) ||
         (this.turnClockAnchor.awaitingNewTurnFlush && backendSec <= liveSec + 1.5)
@@ -1876,7 +1903,7 @@ export class HudInstance {
       if (!awaitingNewTurnFlush && this.turnClockAnchor.awaitingNewTurnFlush) {
         delete this.turnClockAnchor.awaitingNewTurnFlush;
       }
-      const liveSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+      const liveSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
       const highFloor =
         !awaitingNewTurnFlush && matchesTurnOrZeroToOne(this.turnHighWaterMark)
           ? this.turnHighWaterMark.seconds
@@ -1896,7 +1923,7 @@ export class HudInstance {
     }
     this.frozenClockSnapshot = null;
     if (!awaitingNewTurnFlush) {
-      const currentLive = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+      const currentLive = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
       const prevHigh = matchesTurnOrZeroToOne(this.turnHighWaterMark)
         ? this.turnHighWaterMark.seconds
         : 0;
@@ -1959,7 +1986,7 @@ export class HudInstance {
     ) {
       return;
     }
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     const modelAdvanced = this.updateSubClockDom(this.modelClockAnchor, '#val-model-dur', this.locale, nowMs);
     const toolAdvanced = this.updateSubClockDom(this.toolClockAnchor, '#val-tool-dur', this.locale, nowMs);
     if (modelAdvanced || toolAdvanced) {
@@ -1988,7 +2015,7 @@ export class HudInstance {
         })
       );
     }
-    const anchorTurnSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+    const anchorTurnSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
     const hwMatchesAnchor = this.isSameOrMigratedFirstTurn(
       this.turnHighWaterMark,
       this.turnClockAnchor.turns,
@@ -2097,7 +2124,7 @@ export class HudInstance {
       !isFrozenRemoteStale &&
       (metrics.availability !== 'cached' || Boolean(this.turnClockAnchor));
     this.syncTurnClock(metrics, clockActive);
-    const clockNowMs = Date.now();
+    const clockNowMs = monotonicNowMs();
     const rawBackendTurnSec = isRawNumber(s.currentTurnDurationSeconds)
       ? (isWorkingNow
           ? this.capPostIdleBackendTurnSec(Math.max(0, s.currentTurnDurationSeconds), metrics, clockNowMs)
@@ -2141,7 +2168,7 @@ export class HudInstance {
         : null;
     const liveElapsedSec = clockActive && this.turnClockAnchor
       ? Math.max(
-          this.turnClockAnchor.baseSeconds + (clockNowMs - this.turnClockAnchor.anchorMs) / 1000,
+          this.turnClockAnchor.baseSeconds + Math.max(0, (clockNowMs - this.turnClockAnchor.anchorMs) / 1000),
           hwMatchesRawTurns ? this.turnHighWaterMark.seconds : 0
         )
       : effectiveIdleTurnSec;
@@ -2976,6 +3003,16 @@ export class HudInstance {
 
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('resize', () => this.handleWindowResize(), { signal });
+      win.addEventListener(
+        'scroll',
+        (e) => {
+          if (!this.activePopoverId) return;
+          const path = typeof e?.composedPath === 'function' ? e.composedPath() : [];
+          if (this.host && path.includes(this.host)) return;
+          this.repositionActivePopover(false);
+        },
+        { signal, passive: true, capture: true }
+      );
       win.addEventListener('pointerdown', (e) => this.handleGlobalPointerDown(e), {
         signal,
         passive: true,

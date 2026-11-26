@@ -2649,7 +2649,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       }
     } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
       toolSteps++;
-      if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus)) {
+      if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus) && !isWaitingSubagentToolName(step.toolCallName)) {
         completedToolIntervals.push([start!, end!]);
       }
     }
@@ -3138,10 +3138,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
         turnModelIntervals.push([start, Math.max(start, nowSeconds)]);
       }
     } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
-      if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus)) {
-        turnToolIntervals.push([start!, end!]);
-      } else if (validSeconds(start) && activeNow) {
-        turnToolIntervals.push([start, Math.max(start, nowSeconds)]);
+      if (!isWaitingSubagentToolName(step.toolCallName)) {
+        if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus)) {
+          turnToolIntervals.push([start!, end!]);
+        } else if (validSeconds(start) && activeNow) {
+          turnToolIntervals.push([start, Math.max(start, nowSeconds)]);
+        }
       }
     }
   }
@@ -3164,28 +3166,31 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       }
     }
   }
-  const childStepsAll = steps.length > contextSteps.length ? steps.slice(contextSteps.length) : [];
+  // HR-14: 与 contextStepSet 契约一致，避免强假设 contextSteps 必为 steps 连续前缀
+  const childStepsAll = contextStepSet ? steps.filter((s) => !contextStepSet.has(s)) : [];
+  // HR-05: 跨轮仍在运行或跨界完工的子步骤必须纳入本轮重叠区间，并按本轮起点夹紧防历史时间倒灌
+  const mainTurnWallStart = turnWallStart;
   const childStepsInTurn = childStepsAll.filter((step) => {
     const start = step.t_start ?? step.startTimeSeconds ?? step.createdAtSeconds;
     const end = step.t_end ?? step.endTimeSeconds ?? step.finishedGeneratingSeconds ?? step.completedAtSeconds;
-    if (turnWallStart !== null) {
-      if (validSeconds(start)) return start >= turnWallStart - 1;
-      if (validSeconds(end)) return end >= turnWallStart - 1;
-      const activeChildNow =
-        !isFrozenSnapshot && isStepActiveNow(step, isStreaming, allowActiveInference);
-      return Boolean(hasSubagentStepInTurn && activeChildNow);
+    const activeChildNow =
+      !isFrozenSnapshot && isStepActiveNow(step, isStreaming, allowActiveInference);
+    if (mainTurnWallStart !== null) {
+      if (activeChildNow) return true;
+      if (validSeconds(end) && end >= mainTurnWallStart - 1) return true;
+      if (validSeconds(start) && start >= mainTurnWallStart - 1) return true;
+      return false;
     }
     if (prevTurnBoundarySeconds !== null) {
-      const activeChildNow =
-        !isFrozenSnapshot && isStepActiveNow(step, isStreaming, allowActiveInference);
       if (!hasSubagentStepInTurn && !activeChildNow) {
         return false;
       }
-      if (validSeconds(start)) return start >= prevTurnBoundarySeconds;
-      if (validSeconds(end)) return end >= prevTurnBoundarySeconds;
-      return activeChildNow;
+      if (activeChildNow) return true;
+      if (validSeconds(end) && end >= prevTurnBoundarySeconds) return true;
+      if (validSeconds(start) && start >= prevTurnBoundarySeconds) return true;
+      return false;
     }
-    return isSubagentRunning;
+    return isSubagentRunning || activeChildNow;
   });
   for (const childStep of childStepsInTurn) {
     const stepType = childStep.step_type ?? childStep.stepType ?? 0;
@@ -3195,16 +3200,25 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     const rawStart = childStep.t_start ?? childStep.startTimeSeconds;
     const rawEnd = childStep.t_end ?? childStep.endTimeSeconds;
     const hasInterval = validSeconds(rawStart) && validSeconds(rawEnd) && rawEnd > rawStart;
-    trackWallStart(start);
+    const isWaitingTool = isWaitingSubagentToolName(childStep.toolCallName);
+    if (mainTurnWallStart === null || (validSeconds(start) && start >= mainTurnWallStart)) {
+      trackWallStart(start);
+    }
     if (!isFrozenSnapshot && stepType !== 14 && isStepActiveNow(childStep, isStreaming, allowActiveInference)) {
       hasActiveStepInTurn = true;
       if (validSeconds(rawStart)) {
-        const activeInterval: readonly [number, number] = [rawStart, Math.max(rawStart, nowSeconds)];
-        turnChildIntervals.push(activeInterval);
+        const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart, mainTurnWallStart) : rawStart;
+        const activeInterval: readonly [number, number] = [clampedStart, Math.max(clampedStart, nowSeconds)];
         if (stepType === 15) {
+          turnChildIntervals.push(activeInterval);
           turnModelIntervals.push(activeInterval);
         } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
-          turnToolIntervals.push(activeInterval);
+          if (!isWaitingTool) {
+            turnChildIntervals.push(activeInterval);
+            turnToolIntervals.push(activeInterval);
+          }
+        } else {
+          turnChildIntervals.push(activeInterval);
         }
       }
     } else if (stepType !== 14) {
@@ -3213,7 +3227,9 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
           ? isStepCompleted(childStep)
           : !TERMINAL_ABORTED_STEP_STATUSES.has(rawStatus) && (rawStatus === 3 || rawStatus === 5 || !ACTIVE_STEP_STATUSES.has(rawStatus));
       if (childCompleted) {
-        trackWallEnd(end ?? start);
+        if (!isWaitingTool) {
+          trackWallEnd(end ?? start);
+        }
         if (stepType === 15) {
           const gen = childStep.generation;
           const rawTtft = gen?.timeToFirstTokenSeconds;
@@ -3223,20 +3239,30 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
             : hasInterval ? rawEnd! - rawStart! : null;
           if (duration !== null) {
             if (validSeconds(rawStart)) {
-              const modelInterval: readonly [number, number] = [rawStart, rawStart + duration];
-              turnModelIntervals.push(modelInterval);
-              turnChildIntervals.push(modelInterval);
+              const modelEnd = rawStart + duration;
+              const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart, mainTurnWallStart) : rawStart;
+              if (modelEnd > clampedStart) {
+                const modelInterval: readonly [number, number] = [clampedStart, modelEnd];
+                turnModelIntervals.push(modelInterval);
+                turnChildIntervals.push(modelInterval);
+              }
             } else {
               unanchoredTurnModelDuration += duration;
             }
           } else if (hasInterval) {
-            turnChildIntervals.push([rawStart!, rawEnd!]);
+            const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart!, mainTurnWallStart) : rawStart!;
+            if (rawEnd! > clampedStart) {
+              turnChildIntervals.push([clampedStart, rawEnd!]);
+            }
           }
-        } else if (hasInterval) {
-          const toolInterval: readonly [number, number] = [rawStart!, rawEnd!];
-          turnChildIntervals.push(toolInterval);
-          if (!NON_TOOL_STEP_TYPES.has(stepType)) {
-            turnToolIntervals.push(toolInterval);
+        } else if (hasInterval && !isWaitingTool) {
+          const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart!, mainTurnWallStart) : rawStart!;
+          if (rawEnd! > clampedStart) {
+            const toolInterval: readonly [number, number] = [clampedStart, rawEnd!];
+            turnChildIntervals.push(toolInterval);
+            if (!NON_TOOL_STEP_TYPES.has(stepType)) {
+              turnToolIntervals.push(toolInterval);
+            }
           }
         }
       } else if (TERMINAL_ABORTED_STEP_STATUSES.has(rawStatus)) {
@@ -3249,7 +3275,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     }
   }
 
-  // 仅统计当前轮次（主对话本轮 + 归属于本轮的子智能体）真实活跃步，隔离历史残留未闭合/中止步并合并并行重叠区间
+  // 统计当前会话真实活跃步（主对话本轮 + 全量子步骤，确保跨轮运行中的子智能体实时耗时不冻结，并保持原始起点做精确并集去重）
   const activeModelIntervals: Array<readonly [number, number]> = [];
   const activeToolIntervals: Array<readonly [number, number]> = [];
   let activeModelStepCount = 0;
@@ -3265,12 +3291,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       if (stepType === 15) {
         activeModelIntervals.push(interval);
         activeModelStepCount++;
-      } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
+      } else if (!NON_TOOL_STEP_TYPES.has(stepType) && !isWaitingSubagentToolName(step.toolCallName)) {
         activeToolIntervals.push(interval);
         activeToolStepCount++;
       }
     }
-    for (const step of childStepsInTurn) {
+    for (const step of childStepsAll) {
       const stepType = step.step_type ?? step.stepType ?? 0;
       if (stepType === 14) continue;
       const start = step.t_start ?? step.startTimeSeconds;
@@ -3280,7 +3306,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       if (stepType === 15) {
         activeModelIntervals.push(interval);
         activeModelStepCount++;
-      } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
+      } else if (!NON_TOOL_STEP_TYPES.has(stepType) && !isWaitingSubagentToolName(step.toolCallName)) {
         activeToolIntervals.push(interval);
         activeToolStepCount++;
       }
@@ -3604,6 +3630,8 @@ export class ConversationMetricsEngine {
   private cachedPricingTable: { key: string; table: Record<string, ApiPricingEntry> } | null = null;
   private pricingResolveInFlight: Promise<Record<string, ApiPricingEntry>> | null = null;
   private hasLoadedRemotePricing = false;
+  private cacheGeneration = 0;
+  private pricingGeneration = 0;
   private readonly cache = new Map<string, CachedConversationState>();
   private readonly terminalChildCache = new Map<string, CachedConversationState>();
   private readonly protectedMainDbPaths = new Map<string, number>();
@@ -3631,7 +3659,9 @@ export class ConversationMetricsEngine {
   }
 
   public invalidatePricingCache(): void {
+    this.pricingGeneration++;
     this.cachedPricingTable = null;
+    this.pricingResolveInFlight = null;
   }
 
   public getEffectivePricingTable(): Promise<Record<string, ApiPricingEntry>> {
@@ -3642,6 +3672,7 @@ export class ConversationMetricsEngine {
     if (!this.remotePricingCachePath || !this.pricingCachePath) {
       return DEFAULT_API_PRICES;
     }
+    const gen = this.pricingGeneration;
     return (this.pricingResolveInFlight ??= (async () => {
       try {
         const [remoteStat, customStat] = await Promise.all([
@@ -3650,24 +3681,28 @@ export class ConversationMetricsEngine {
         ]);
         const key = `${remoteStat ? `${remoteStat.mtimeMs}:${remoteStat.size}` : 'none'}|${customStat ? `${customStat.mtimeMs}:${customStat.size}` : 'none'}`;
         if (key === 'none|none') {
-          if (this.cachedPricingTable !== null || this.hasLoadedRemotePricing) {
+          if (this.pricingGeneration === gen && (this.cachedPricingTable !== null || this.hasLoadedRemotePricing)) {
             this.cachedPricingTable = null;
             this.hasLoadedRemotePricing = false;
             resetAndRegisterRemoteModelMetadata({});
           }
           return DEFAULT_API_PRICES;
         }
-        if (this.cachedPricingTable?.key === key) {
+        if (this.pricingGeneration === gen && this.cachedPricingTable?.key === key) {
           return this.cachedPricingTable.table;
         }
         const { billingPrices } = await loadRawPricingTable(this.remotePricingCachePath!, this.pricingCachePath!);
-        this.hasLoadedRemotePricing = true;
-        this.cachedPricingTable = { key, table: billingPrices };
+        if (this.pricingGeneration === gen) {
+          this.hasLoadedRemotePricing = true;
+          this.cachedPricingTable = { key, table: billingPrices };
+        }
         return billingPrices;
       } catch {
         return DEFAULT_API_PRICES;
       } finally {
-        this.pricingResolveInFlight = null;
+        if (this.pricingGeneration === gen) {
+          this.pricingResolveInFlight = null;
+        }
       }
     })());
   }
@@ -3688,6 +3723,7 @@ export class ConversationMetricsEngine {
     const cleanSelf = [...new Set(selfIds.map(s => s.trim().toLowerCase()).filter(Boolean))].sort();
     const emptyRes = () => ({ available: false, childIds: new Set<string>(), terminalChildIds: new Set<string>(), runningChildIds: new Set<string>(), selfRunning: false });
     if (cleanParents.length === 0 && cleanSelf.length === 0) return emptyRes();
+    const cacheGen = this.cacheGeneration;
     const now = Date.now();
     if (now < this.summariesMissingUntilMs) {
       return emptyRes();
@@ -3698,7 +3734,9 @@ export class ConversationMetricsEngine {
       const altPath = join(this.conversationsDir, 'conversation_summaries.db');
       st = await lstat(altPath).catch(() => null);
       if (!st || !st.isFile() || st.isSymbolicLink()) {
-        this.summariesMissingUntilMs = now + 2000;
+        if (this.cacheGeneration === cacheGen) {
+          this.summariesMissingUntilMs = now + 2000;
+        }
         return emptyRes();
       }
       targetPath = altPath;
@@ -3720,14 +3758,16 @@ export class ConversationMetricsEngine {
     if (!res || !res.foundTable) {
       return emptyRes();
     }
-    if (this.summariesChildCache.size >= MAX_CACHED_CONVERSATIONS && !this.summariesChildCache.has(cacheKey)) {
-      const oldest = this.summariesChildCache.keys().next().value;
-      if (oldest !== undefined) this.summariesChildCache.delete(oldest);
-    }
     const terminalList = Array.isArray(res.terminalChildIds) ? res.terminalChildIds : [];
     const runningList = Array.isArray(res.runningChildIds) ? res.runningChildIds : [];
     const selfRunning = Boolean(res.selfRunning);
-    this.summariesChildCache.set(cacheKey, { sig, childIds: res.childIds, terminalChildIds: terminalList, runningChildIds: runningList, selfRunning });
+    if (this.cacheGeneration === cacheGen) {
+      if (this.summariesChildCache.size >= MAX_CACHED_CONVERSATIONS && !this.summariesChildCache.has(cacheKey)) {
+        const oldest = this.summariesChildCache.keys().next().value;
+        if (oldest !== undefined) this.summariesChildCache.delete(oldest);
+      }
+      this.summariesChildCache.set(cacheKey, { sig, childIds: res.childIds, terminalChildIds: terminalList, runningChildIds: runningList, selfRunning });
+    }
     return {
       available: true,
       childIds: new Set(res.childIds),
@@ -3805,6 +3845,7 @@ export class ConversationMetricsEngine {
     dbPath: string,
     selfConversationId: string
   ): Promise<CachedConversationState | null> {
+    const cacheGen = this.cacheGeneration;
     let dbStat: { mtimeMs: number; size: number; fileId: string } | null = null;
     let walStat: { mtimeMs: number; size: number } | null = null;
     try {
@@ -3835,10 +3876,12 @@ export class ConversationMetricsEngine {
       existing.walMtimeMs === walMtimeMs &&
       existing.walSize === walSize
     ) {
-      if (existing.isCompactTerminalChild) {
-        this.setTerminalChildCache(dbPath, existing);
-      } else {
-        this.setCachedState(dbPath, existing);
+      if (this.cacheGeneration === cacheGen) {
+        if (existing.isCompactTerminalChild) {
+          this.setTerminalChildCache(dbPath, existing);
+        } else {
+          this.setCachedState(dbPath, existing);
+        }
       }
       return existing;
     }
@@ -4334,10 +4377,12 @@ export class ConversationMetricsEngine {
       const verifiedSniffedChildren = new Set<string>(
         timelineShrunk ? [] : (persistedSniff?.children ?? existing?.verifiedSniffedChildren ?? [])
       );
-      if (timelineShrunk) {
-        this.verifiedSniffedChildrenByDb.delete(dbPath);
-      } else if (persistedSniff) {
-        persistedSniff.stepCount = Math.max(persistedSniff.stepCount, baseSteps.length);
+      if (this.cacheGeneration === cacheGen) {
+        if (timelineShrunk) {
+          this.verifiedSniffedChildrenByDb.delete(dbPath);
+        } else if (persistedSniff) {
+          persistedSniff.stepCount = Math.max(persistedSniff.stepCount, baseSteps.length);
+        }
       }
 
       const nowMs = Date.now();
@@ -4381,7 +4426,9 @@ export class ConversationMetricsEngine {
         generations,
         unmatchedUsageGenerations,
       };
-      this.setCachedState(dbPath, nextState);
+      if (this.cacheGeneration === cacheGen) {
+        this.setCachedState(dbPath, nextState);
+      }
       return nextState;
     } catch {
       if (existing) {
@@ -4420,6 +4467,7 @@ export class ConversationMetricsEngine {
       dbPathOverride,
     } = options;
 
+    const callCacheGen = this.cacheGeneration;
     const dbPath = dbPathOverride || this.resolveDbPath(conversationId);
     const mainState = await this.readSingleDbState(dbPath, conversationId);
     if (!mainState) {
@@ -4572,6 +4620,7 @@ export class ConversationMetricsEngine {
       (!summariesIndexAvailable || candidateChildIds.size === 0);
     if (needsActiveFallbackSniff || needsColdHistoricalSniff) {
       try {
+        const sniffGen = this.cacheGeneration;
         const allEntries = await (this.sniffInFlight ??= (async () => {
           try {
             const dirStat = await lstat(this.conversationsDir).catch(() => null);
@@ -4598,7 +4647,7 @@ export class ConversationMetricsEngine {
                   dbEntries.push({ file, id: potentialChildId });
                 }
               }
-              if (dirStat) {
+              if (dirStat && this.cacheGeneration === sniffGen) {
                 this.sniffDirListCache = { dirMtimeMs: dirStat.mtimeMs, dbEntries };
               }
             }
@@ -4616,21 +4665,27 @@ export class ConversationMetricsEngine {
                 found.push({ id: potentialChildId, mtimeMs: latestMtime });
               }));
             }
-            this.sniffDirCache = { at: checkNow, dirMtimeMs, allEntries: found };
+            if (this.cacheGeneration === sniffGen) {
+              this.sniffDirCache = { at: checkNow, dirMtimeMs, allEntries: found };
+            }
             return found;
           } finally {
-            this.sniffInFlight = null;
+            if (this.cacheGeneration === sniffGen) {
+              this.sniffInFlight = null;
+            }
           }
         })());
         let candidateEntries: Array<{ id: string; mtimeMs: number }>;
         if (isSubagentRunning || hasActiveSubagentStep) {
           candidateEntries = allEntries.filter((e) => nowMs - e.mtimeMs <= ACTIVE_DB_RECENCY_MS);
         } else {
-          if (this.coldSniffedByDb.size >= MAX_CACHED_CONVERSATIONS && !this.coldSniffedByDb.has(dbPath)) {
-            const oldestCold = this.coldSniffedByDb.keys().next().value;
-            if (oldestCold !== undefined) this.coldSniffedByDb.delete(oldestCold);
+          if (this.cacheGeneration === callCacheGen) {
+            if (this.coldSniffedByDb.size >= MAX_CACHED_CONVERSATIONS && !this.coldSniffedByDb.has(dbPath)) {
+              const oldestCold = this.coldSniffedByDb.keys().next().value;
+              if (oldestCold !== undefined) this.coldSniffedByDb.delete(oldestCold);
+            }
+            this.coldSniffedByDb.set(dbPath, { fileId: mainState.fileId, stepCount: mainState.steps.length });
           }
-          this.coldSniffedByDb.set(dbPath, { fileId: mainState.fileId, stepCount: mainState.steps.length });
           const mainLatestMs = Math.max(mainState.mtimeMs, mainState.walMtimeMs);
           let minEpochSec = Number.POSITIVE_INFINITY;
           let maxEpochSec = 0;
@@ -4667,7 +4722,10 @@ export class ConversationMetricsEngine {
     }
 
     if (!dbPathOverride) {
-      this.protectedMainDbPaths.set(dbPath, (this.protectedMainDbPaths.get(dbPath) ?? 0) + 1);
+      const protectedOnEntry = this.cacheGeneration === callCacheGen;
+      if (protectedOnEntry) {
+        this.protectedMainDbPaths.set(dbPath, (this.protectedMainDbPaths.get(dbPath) ?? 0) + 1);
+      }
       try {
       const pendingChildren = [...candidateChildIds].map(childId => ({
         childId,
@@ -4748,7 +4806,7 @@ export class ConversationMetricsEngine {
               (!childTrajLower || childForkParent !== childTrajLower)
           );
           if (childState.trajectoryType === 22 || childHasExternalForkParent) {
-            if (edge.sniffed) {
+            if (edge.sniffed && this.cacheGeneration === callCacheGen) {
               const rejectKey = `${mainIdLower}::${mainTrajLower}::${childId}`;
               const latestChildMtime = Math.max(childState.mtimeMs, childState.walMtimeMs);
               if (this.rejectedSniffMtimeByKey.size >= 1024 && !this.rejectedSniffMtimeByKey.has(rejectKey)) {
@@ -4778,7 +4836,7 @@ export class ConversationMetricsEngine {
             const indexedWithoutConflict =
               edge.indexed && childState.referencedUuidsInMetaBlob.size === 0;
             if (!belongsToParent && !indexedWithoutConflict) {
-              if (edge.sniffed) {
+              if (edge.sniffed && this.cacheGeneration === callCacheGen) {
                 const rejectKey = `${mainIdLower}::${mainTrajLower}::${childId}`;
                 const latestChildMtime = Math.max(childState.mtimeMs, childState.walMtimeMs);
                 if (this.rejectedSniffMtimeByKey.size >= 1024 && !this.rejectedSniffMtimeByKey.has(rejectKey)) {
@@ -4795,18 +4853,20 @@ export class ConversationMetricsEngine {
           verifiedChildIds.add(childId);
           if (edge.sniffed) {
             mainState.verifiedSniffedChildren.add(childId);
-            let sniffRecord = this.verifiedSniffedChildrenByDb.get(dbPath);
-            if (!sniffRecord || sniffRecord.fileId !== mainState.fileId) {
-              sniffRecord = { fileId: mainState.fileId, stepCount: mainState.steps.length, children: new Set() };
-              if (this.verifiedSniffedChildrenByDb.size >= MAX_CACHED_CONVERSATIONS) {
-                const oldestSniffKey = this.verifiedSniffedChildrenByDb.keys().next().value;
-                if (oldestSniffKey !== undefined) this.verifiedSniffedChildrenByDb.delete(oldestSniffKey);
+            if (this.cacheGeneration === callCacheGen) {
+              let sniffRecord = this.verifiedSniffedChildrenByDb.get(dbPath);
+              if (!sniffRecord || sniffRecord.fileId !== mainState.fileId) {
+                sniffRecord = { fileId: mainState.fileId, stepCount: mainState.steps.length, children: new Set() };
+                if (this.verifiedSniffedChildrenByDb.size >= MAX_CACHED_CONVERSATIONS) {
+                  const oldestSniffKey = this.verifiedSniffedChildrenByDb.keys().next().value;
+                  if (oldestSniffKey !== undefined) this.verifiedSniffedChildrenByDb.delete(oldestSniffKey);
+                }
+              } else {
+                this.verifiedSniffedChildrenByDb.delete(dbPath);
               }
-            } else {
-              this.verifiedSniffedChildrenByDb.delete(dbPath);
+              sniffRecord.children.add(childId);
+              this.verifiedSniffedChildrenByDb.set(dbPath, sniffRecord);
             }
-            sniffRecord.children.add(childId);
-            this.verifiedSniffedChildrenByDb.set(dbPath, sniffRecord);
           }
           totalSubagentSteps += childState.steps.length;
           const latestChildMtime = Math.max(childState.mtimeMs, childState.walMtimeMs);
@@ -4933,13 +4993,15 @@ export class ConversationMetricsEngine {
         const { childId, childDbPath, childState, latestChildMtime } = record;
         let childActive = explicitActive;
         if (childActive) {
-          if (this.recentActiveChildUntilByDb.has(childDbPath)) {
-            this.recentActiveChildUntilByDb.delete(childDbPath);
-          } else if (this.recentActiveChildUntilByDb.size >= MAX_CACHED_CONVERSATIONS * 2) {
-            const oldestActiveKey = this.recentActiveChildUntilByDb.keys().next().value;
-            if (oldestActiveKey !== undefined) this.recentActiveChildUntilByDb.delete(oldestActiveKey);
+          if (this.cacheGeneration === callCacheGen) {
+            if (this.recentActiveChildUntilByDb.has(childDbPath)) {
+              this.recentActiveChildUntilByDb.delete(childDbPath);
+            } else if (this.recentActiveChildUntilByDb.size >= MAX_CACHED_CONVERSATIONS * 2) {
+              const oldestActiveKey = this.recentActiveChildUntilByDb.keys().next().value;
+              if (oldestActiveKey !== undefined) this.recentActiveChildUntilByDb.delete(oldestActiveKey);
+            }
+            this.recentActiveChildUntilByDb.set(childDbPath, nowMs + 12_000);
           }
-          this.recentActiveChildUntilByDb.set(childDbPath, nowMs + 12_000);
         } else if (!childTurnTerminated && childState.steps.length > 0) {
           const holdUntil = this.recentActiveChildUntilByDb.get(childDbPath) ?? 0;
           const parentCorroboratesActive = Boolean(
@@ -4952,11 +5014,13 @@ export class ConversationMetricsEngine {
             nowMs - latestChildMtime <= 15_000 && parentCorroboratesActive;
           if ((holdUntil > nowMs && parentCorroboratesActive) || childMidStepTransition) {
             childActive = true;
-          } else if (holdUntil > 0 && !parentCorroboratesActive) {
+          } else if (holdUntil > 0 && !parentCorroboratesActive && this.cacheGeneration === callCacheGen) {
             this.recentActiveChildUntilByDb.delete(childDbPath);
           }
         } else if (childTurnTerminated) {
-          this.recentActiveChildUntilByDb.delete(childDbPath);
+          if (this.cacheGeneration === callCacheGen) {
+            this.recentActiveChildUntilByDb.delete(childDbPath);
+          }
           terminatedRecentChildIds.add(childId);
         }
         if (childActive) {
@@ -4965,19 +5029,23 @@ export class ConversationMetricsEngine {
         }
       }
       // 将已确认终态且非活跃的历史子库降级为轻量不可变聚合缓存（释放 rawSteps/generations 并提容至 512），消除超长 Swarm 会话 LRU 抖动风暴
-      for (const record of verifiedChildRecords) {
-        if (activeVerifiedChildIds.has(record.childId)) continue;
-        if (!record.recent || terminatedRecentChildIds.has(record.childId)) {
-          this.demoteTerminalChildToCompactCache(record.childDbPath, record.childState);
+      if (this.cacheGeneration === callCacheGen) {
+        for (const record of verifiedChildRecords) {
+          if (activeVerifiedChildIds.has(record.childId)) continue;
+          if (!record.recent || terminatedRecentChildIds.has(record.childId)) {
+            this.demoteTerminalChildToCompactCache(record.childDbPath, record.childState);
+          }
+        }
+        if (!mainState.fromErrorFallback && !mainState.isCompactTerminalChild) {
+          this.setCachedState(dbPath, mainState);
         }
       }
-      if (!mainState.fromErrorFallback && !mainState.isCompactTerminalChild) {
-        this.setCachedState(dbPath, mainState);
-      }
       } finally {
-        const nextRefs = (this.protectedMainDbPaths.get(dbPath) ?? 1) - 1;
-        if (nextRefs <= 0) this.protectedMainDbPaths.delete(dbPath);
-        else this.protectedMainDbPaths.set(dbPath, nextRefs);
+        if (protectedOnEntry && this.cacheGeneration === callCacheGen) {
+          const nextRefs = (this.protectedMainDbPaths.get(dbPath) ?? 1) - 1;
+          if (nextRefs <= 0) this.protectedMainDbPaths.delete(dbPath);
+          else this.protectedMainDbPaths.set(dbPath, nextRefs);
+        }
       }
     }
 
@@ -5138,9 +5206,12 @@ export class ConversationMetricsEngine {
   }
 
   public clearCache(): void {
+    this.cacheGeneration++;
+    this.pricingGeneration++;
     this.cache.clear();
     this.terminalChildCache.clear();
     this.protectedMainDbPaths.clear();
+    this.pendingReads.clear();
     this.verifiedSniffedChildrenByDb.clear();
     this.recentActiveChildUntilByDb.clear();
     this.coldSniffedByDb.clear();

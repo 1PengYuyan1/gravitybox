@@ -135,6 +135,7 @@ export class AntigravityHudManager {
         let hasContentChildList = false;
         if (Array.isArray(mutations) && mutations.length > 0) {
           let hasRelevant = false;
+          let childChecks = 0;
           for (const m of mutations) {
             const t = m?.target;
             if (
@@ -146,10 +147,14 @@ export class AntigravityHudManager {
             }
             if (m?.type === 'childList') {
               hasRelevant = true;
-              if (!hasUrgent) {
+              if (!hasUrgent && childChecks < 32) {
+                childChecks++;
                 if (isUrgentChildMutation(m, t)) hasUrgent = true;
                 else hasContentChildList = true;
+              } else {
+                hasContentChildList = true;
               }
+              if (hasUrgent) break;
               continue;
             }
             const attr = m?.attributeName || '';
@@ -158,7 +163,7 @@ export class AntigravityHudManager {
               hasRelevant = true;
               hasUrgent = true;
               hasAttrMutation = true;
-              continue;
+              break;
             }
             if (
               !t ||
@@ -189,6 +194,7 @@ export class AntigravityHudManager {
               hasAttrMutation = true;
               if (t.tagName === 'BUTTON' || attr === 'aria-label') hasUrgent = true;
             }
+            if (hasRelevant && hasUrgent) break;
           }
           if (!hasRelevant) return;
         } else {
@@ -520,10 +526,10 @@ export class AntigravityHudManager {
         const isSubpane = paneKind !== 'main';
         const rawCascadeId =
           subConvNode?.getAttribute?.('data-cascade-id') || view.getAttribute?.('data-cascade-id');
-        let slotId = this.viewToSlotId.get(view);
+        let slotId = this.viewToSlotId?.get(view);
         if (!slotId) {
           slotId = `slot-${this.nextSlotSeq++}`;
-          this.viewToSlotId.set(view, slotId);
+          this.viewToSlotId?.set(view, slotId);
         }
         return {
           view,
@@ -549,25 +555,63 @@ export class AntigravityHudManager {
     this.syncComposerTextObservers(new Set(panes.map((p) => p.composer)));
     const mainPaneCount = panes.filter((p) => !p.isSubpane).length;
     const sharedGlobalSubagentIds = mainPaneCount <= 1 ? this.collectDomSubagentIds() : null;
-    for (const { view, index, paneKind, isSubpane, rawCascadeId, slotId, composer } of panes) {
+    for (const { view, index, paneKind, isSubpane, subConvNode, rawCascadeId, slotId, composer } of panes) {
+      // HR-04: 多标签子分栏下将探测作用域严格收敛到当前可见 subConvNode（并兼容 BTW 兄弟 composer 布局），隔离隐藏兄弟标签运行态信号
+      const probeRoot = isSubpane && subConvNode ? subConvNode : view;
+      const externalComposer =
+        isSubpane &&
+        composer &&
+        composer !== probeRoot &&
+        (typeof probeRoot.contains !== 'function' || !probeRoot.contains(composer)) &&
+        !composer.closest?.('[data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]')
+          ? composer
+          : null;
       const domSubagentIds = isSubpane
         ? []
         : sharedGlobalSubagentIds ?? this.collectDomSubagentIds(view, mainPaneCount);
       const effectiveViewCount = isSubpane ? Math.max(2, views.length) : Math.max(1, mainPaneCount);
-      const convId = this.resolveConversationId(view, rawCascadeId, effectiveViewCount, isSubpane);
-      const modelId = this.resolveActiveModel(view, effectiveViewCount);
-      const modelCapacity = this.resolveActiveModelCapacity(view, effectiveViewCount);
-      const sharedButtons =
-        typeof view.querySelectorAll === 'function' ? view.querySelectorAll('button, [role="button"]') : null;
-      const subagentState = this.resolveSubagentState(view, {
+      const convId = this.resolveConversationId(probeRoot, rawCascadeId, effectiveViewCount, isSubpane);
+      const modelId =
+        this.resolveActiveModel(probeRoot, effectiveViewCount) ||
+        (externalComposer ? this.resolveActiveModel(externalComposer, effectiveViewCount) : '');
+      const modelCapacity =
+        this.resolveActiveModelCapacity(probeRoot, effectiveViewCount) ??
+        (externalComposer ? this.resolveActiveModelCapacity(externalComposer, effectiveViewCount) : undefined);
+      const collectVisibleButtons = (root) => {
+        if (!root || typeof root.querySelectorAll !== 'function') return [];
+        const raw = root.querySelectorAll('button, [role="button"]');
+        const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
+        return isSubpane ? list.filter((b) => this.isNodeVisibleInDom(b, view)) : list;
+      };
+      const sharedButtons = collectVisibleButtons(probeRoot);
+      const composerButtons = externalComposer ? collectVisibleButtons(externalComposer) : [];
+      const headerButtons =
+        isSubpane && paneKind === 'subagent' && probeRoot !== view && typeof view.querySelectorAll === 'function'
+          ? (() => {
+              const raw = view.querySelectorAll('button, [role="button"]');
+              const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
+              return list.filter(
+                (b) =>
+                  !b.closest?.(
+                    '[data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]'
+                  ) && this.isNodeVisibleInDom(b, view)
+              );
+            })()
+          : [];
+      const mergedButtons =
+        composerButtons.length > 0 || headerButtons.length > 0
+          ? [...sharedButtons, ...composerButtons, ...headerButtons]
+          : sharedButtons;
+      const subagentState = this.resolveSubagentState(probeRoot, {
         isSubpane,
         paneKind,
-        buttons: sharedButtons,
+        buttons: mergedButtons,
       });
-      const activityPhase = this.resolveActivityPhase(view, subagentState, {
+      const activityPhase = this.resolveActivityPhase(probeRoot, subagentState, {
         isSubpane,
         paneKind,
-        buttons: sharedButtons,
+        buttons: mergedButtons,
+        composer: externalComposer,
       });
       const isStreaming = activityPhase !== 'idle';
       let instance = this.instances.get(slotId);
@@ -649,6 +693,7 @@ export class AntigravityHudManager {
     let depth = 0;
     while (cursor && cursor !== stopAt && depth++ < 8) {
       if (cursor.hasAttribute?.('hidden')) return false;
+      if (cursor.style?.display === 'none' || cursor.style?.visibility === 'hidden') return false;
       if (win && typeof win.getComputedStyle === 'function') {
         try {
           const cs = win.getComputedStyle(cursor);
@@ -1256,16 +1301,21 @@ export class AntigravityHudManager {
     }
 
     // 仅认准当前分栏的前台轮次终止/流式信号（排除后台等待期的 idle-status-text 伴生 agent-loading 与附件处理状态）
-    const foregroundTurnNodes = view.querySelectorAll(
-      '[data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-state="streaming"], [data-streaming="true"]'
-    );
+    const fgSelector =
+      '[data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-state="streaming"], [data-streaming="true"]';
+    const rawFgNodes = view.querySelectorAll(fgSelector);
+    const extraFgNodes =
+      options?.composer && typeof options.composer.querySelectorAll === 'function'
+        ? options.composer.querySelectorAll(fgSelector)
+        : null;
+    const foregroundTurnNodes = [
+      ...(rawFgNodes ? (typeof rawFgNodes[Symbol.iterator] === 'function' ? [...rawFgNodes] : Array.from(rawFgNodes)) : []),
+      ...(extraFgNodes ? (typeof extraFgNodes[Symbol.iterator] === 'function' ? [...extraFgNodes] : Array.from(extraFgNodes)) : []),
+    ];
     let hasForegroundTurn = false;
     let onlyAgentLoadingSeen = false;
-    if (foregroundTurnNodes && foregroundTurnNodes.length > 0) {
-      const nodeList = typeof foregroundTurnNodes.forEach === 'function'
-        ? foregroundTurnNodes
-        : Array.from(foregroundTurnNodes);
-      nodeList.forEach((node) => {
+    if (foregroundTurnNodes.length > 0) {
+      foregroundTurnNodes.forEach((node) => {
         if (hasForegroundTurn) return;
         const nodeTestId = node.getAttribute?.('data-testid') || '';
         if (!isSubpane) {
@@ -1303,7 +1353,7 @@ export class AntigravityHudManager {
     }
 
     if (!hasForegroundTurn) {
-      const composerRoot = this.resolveComposerElement(view);
+      const composerRoot = this.resolveComposerElement(view) || options?.composer || null;
       const buttonScope = composerRoot || (isSubpane ? view : null);
       const buttons = buttonScope?.querySelectorAll?.('button, [role="button"]');
       if (buttons && typeof buttons.forEach === 'function') {
@@ -1523,9 +1573,10 @@ export class AntigravityHudManager {
   if (boot !== undefined && !globalThis.__GRAVITYBOX_ENGINE_V1__) return;
   const initialEnabled = boot?.hudEnabled !== false;
   const initialLang = normalizeHudLocale(boot?.locale || globalThis.__GRAVITYBOX_ENGINE_V1__?.getLanguageMode?.() || 'zh-Hans');
+  const runtimeIdSig = typeof boot?.runtimeId === 'string' && boot.runtimeId ? boot.runtimeId : 'runtime';
   const buildSig = typeof HUD_STYLES_CSS === 'string' && typeof HUD_I18N === 'object'
-    ? `${HUD_STYLES_CSS.length}:${Object.keys(HUD_I18N['zh-Hans'] || {}).length}`
-    : 'runtime';
+    ? `${runtimeIdSig}:${HUD_STYLES_CSS.length}:${Object.keys(HUD_I18N['zh-Hans'] || {}).length}`
+    : runtimeIdSig;
   if (globalThis.__GRAVITYBOX_HUD_V1__?.active) {
     const existingSig = globalThis.__GRAVITYBOX_HUD_V1__.__hudBuildSig;
     if (!existingSig || existingSig === buildSig) {

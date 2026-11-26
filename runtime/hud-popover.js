@@ -22,7 +22,21 @@ export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
   let left = 0;
   let right = viewportWidth;
 
-  if (!anchorEl || typeof anchorEl.closest !== 'function') {
+  if (!anchorEl) {
+    return { left, right, viewportWidth };
+  }
+  // HR-02: 穿透 Open ShadowRoot 边界解析轻 DOM 宿主锚点，防止 Shadow 内胶囊调用 closest/contains 恒返 null/false
+  let lightAnchor = anchorEl;
+  let rootGuard = 0;
+  while (lightAnchor && typeof lightAnchor.getRootNode === 'function' && rootGuard++ < 6) {
+    const root = lightAnchor.getRootNode();
+    if (root && root.host && root.host !== lightAnchor) {
+      lightAnchor = root.host;
+    } else {
+      break;
+    }
+  }
+  if (!lightAnchor || typeof lightAnchor.closest !== 'function') {
     return { left, right, viewportWidth };
   }
 
@@ -47,24 +61,24 @@ export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
     right = Math.min(right, pRight);
   };
 
-  const convView = anchorEl.closest(
+  const convView = lightAnchor.closest(
     '[data-testid="conversation-view"], [data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]'
   );
   if (convView) {
     clampWithPane(convView, false);
   }
-  const overviewHost = anchorEl.closest('[data-testid="overview-panel-host"]');
+  const overviewHost = lightAnchor.closest('[data-testid="overview-panel-host"]');
   if (overviewHost) {
     clampWithPane(overviewHost, true);
   }
 
   // 遍历外层分栏容器 ([data-split-root="true"])：夹紧到所属分栏槽位，并以右侧分栏/分隔条左边缘为硬上界
-  let splitCursor = anchorEl.closest('[data-split-root="true"]');
+  let splitCursor = lightAnchor.closest('[data-split-root="true"]');
   let guard = 0;
   while (splitCursor && guard++ < 6) {
     const children = splitCursor.children ? [...splitCursor.children] : [];
     const slotIndex = children.findIndex((child) =>
-      typeof child?.contains === 'function' ? child.contains(anchorEl) : false
+      typeof child?.contains === 'function' ? child.contains(lightAnchor) : false
     );
     if (slotIndex >= 0) {
       const mySlot = children[slotIndex];
@@ -124,10 +138,14 @@ export function computeUpwardPopoverPosition(
   const viewportHeight = Number(win.innerHeight) || 768;
 
   // 1. 动态有效宽度计算：当分栏或视口可用宽度不足容纳标准卡片与双向留白时，平滑收缩卡片有效宽度
-  const rawSpanWidth = bounds.right - bounds.left;
-  const effectiveMargin = rawSpanWidth < 180 ? Math.max(4, Math.min(safeMargin, Math.floor((rawSpanWidth - 120) / 2))) : safeMargin;
-  const availablePaneWidth = rawSpanWidth - 2 * effectiveMargin;
-  const effectivePopoverWidth = Math.max(120, Math.min(popoverWidth, availablePaneWidth));
+  const rawSpanWidth = Math.max(0, bounds.right - bounds.left);
+  const effectiveMargin =
+    rawSpanWidth < 180
+      ? Math.max(4, Math.min(safeMargin, Math.floor(Math.max(0, rawSpanWidth - 120) / 2)))
+      : safeMargin;
+  const availablePaneWidth = Math.max(0, rawSpanWidth - 2 * effectiveMargin);
+  const minWidthFloor = Math.min(120, availablePaneWidth);
+  const effectivePopoverWidth = Math.max(minWidthFloor, Math.min(popoverWidth, availablePaneWidth));
 
   // 2. 胶囊在可见分栏中的水平中心（若胶囊自身右侧已被窄栏裁剪，则取可见交集中心）
   const visibleCapsuleLeft = Math.max(rect.left, bounds.left);
@@ -146,25 +164,28 @@ export function computeUpwardPopoverPosition(
   const clampedLeft = Math.max(minLeft, Math.min(idealLeft, maxLeft));
 
   // 5. 向上/向下垂直坐标与顶部防裁切检查：当上方空间不足容纳最小卡片且下方空间更充裕时自动向下翻转
+  const effectiveVMargin = Math.min(safeMargin, Math.max(4, Math.floor(viewportHeight * 0.04)));
   const topAvailableSpace = rect.top - verticalGap;
   const bottomAvailableSpace = viewportHeight - rect.bottom - verticalGap;
   const direction =
-    topAvailableSpace - safeMargin < popoverHeight && bottomAvailableSpace > topAvailableSpace
+    topAvailableSpace - effectiveVMargin < popoverHeight && bottomAvailableSpace > topAvailableSpace
       ? 'down'
       : 'up';
   const bottom = Math.round(viewportHeight - rect.top + verticalGap);
   const top = Math.round(rect.bottom + verticalGap);
-  const maxAllowedHeight =
+  const realMaxSpace =
     direction === 'down'
-      ? Math.max(100, bottomAvailableSpace - safeMargin)
-      : Math.max(100, topAvailableSpace - safeMargin);
+      ? Math.max(0, bottomAvailableSpace - effectiveVMargin)
+      : Math.max(0, topAvailableSpace - effectiveVMargin);
+  const maxAllowedHeight = Math.max(0, realMaxSpace);
 
   // 7. 指示小三角平直底边避障计算 (小三角半宽 7px, 圆角半径 borderRadius)
-  const minArrow = borderRadius + 7; // 12 + 7 = 19px
-  const maxArrow = Math.max(minArrow, effectivePopoverWidth - borderRadius - 7); // effectiveWidth - 19px
+  const safeWidthForArrow = Math.max(1, effectivePopoverWidth);
+  const minArrow = Math.min(borderRadius + 7, safeWidthForArrow / 2);
+  const maxArrow = Math.max(minArrow, safeWidthForArrow - minArrow);
   const rawArrowPixel = capsuleCenterX - clampedLeft;
   const clampedArrowPixel = Math.max(minArrow, Math.min(rawArrowPixel, maxArrow));
-  const arrowOffsetPercent = Number(((clampedArrowPixel / effectivePopoverWidth) * 100).toFixed(1));
+  const arrowOffsetPercent = Number(((clampedArrowPixel / safeWidthForArrow) * 100).toFixed(1));
 
   // 8. 判定对齐模式
   let alignment = 'center';
@@ -226,6 +247,12 @@ export function applyPopoverGeometry(popoverEl, arrowEl, pos, options = {}) {
 
   popoverEl.style.width = `${pos.width}px`;
   popoverEl.style.maxHeight = `${pos.maxHeight}px`;
+  popoverEl.style.setProperty?.('--hud-popover-max-height', `${pos.maxHeight}px`);
+  if (pos.width <= 230) {
+    popoverEl.classList?.add?.('is-narrow');
+  } else {
+    popoverEl.classList?.remove?.('is-narrow');
+  }
   popoverEl.style.left = `${pos.left}px`;
   if (pos.direction === 'down' && typeof pos.top === 'number') {
     popoverEl.style.top = `${pos.top}px`;

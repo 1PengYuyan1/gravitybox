@@ -123,6 +123,55 @@ export const HUD_STYLES_CSS = `
   --hud-skeleton-highlight: rgba(255, 255, 255, 0.13);
 }
 
+/* HR-10 / CE-13: 标准后置显式浅色覆写块（双属性提高特异性至 (0,3,0)，压过 :host-context(html.dark) 的 (0,2,1)） */
+:host([data-theme="light"]),
+:host([data-theme="light"][data-theme="light"]) {
+  --hud-dock-bg: rgba(10, 10, 12, 0.032);
+  --hud-dock-border: rgba(10, 10, 12, 0.075);
+  --hud-dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  --hud-bg: transparent;
+  --hud-bg-hover: rgba(255, 255, 255, 0.88);
+  --hud-bg-active: #FFFFFF;
+  --hud-border: transparent;
+  --hud-border-hover: rgba(10, 10, 12, 0.07);
+  --hud-seg-shadow-hover: 0 1px 2.5px rgba(10, 10, 12, 0.06);
+  --hud-text-primary: #0A0A0C;
+  --hud-text-secondary: #52525B;
+  --hud-text-muted: #71717A;
+  --hud-popover-bg: rgba(255, 255, 255, 0.98);
+  --hud-popover-border: rgba(10, 10, 12, 0.085);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06);
+  --hud-badge-bg: rgba(10, 10, 12, 0.045);
+  --hud-divider: rgba(10, 10, 12, 0.08);
+  --hud-progress-track: rgba(10, 10, 12, 0.065);
+
+  --hud-accent-blue: #3186FF;
+  --hud-breathe-glow: rgba(49, 134, 255, 0.55);
+  --hud-breathe-glow-end: rgba(49, 134, 255, 0);
+  --hud-seg-sys-color: #3186FF;
+  --hud-seg-tool-color: #38BDF8;
+  --hud-seg-msg-color: #10B981;
+  --hud-warn-color: #B45309;
+  --hud-danger-color: #B91C1C;
+  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-compaction-low-fg: #FFFFFF;
+  --hud-compaction-low-border: transparent;
+  --hud-compaction-low-shadow: 0 1px 2px rgba(49, 134, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #D97706 0%, #B45309 100%);
+  --hud-compaction-warn-fg: #FFFFFF;
+  --hud-compaction-warn-border: transparent;
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(180, 83, 9, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
+  --hud-compaction-danger-fg: #FFFFFF;
+  --hud-compaction-danger-border: transparent;
+  --hud-compaction-danger-shadow: 0 1px 2px rgba(185, 28, 28, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-role-badge-bg: rgba(10, 10, 12, 0.055);
+  --hud-role-badge-fg: #52525B;
+
+  --hud-skeleton-base: rgba(10, 10, 12, 0.04);
+  --hud-skeleton-highlight: rgba(10, 10, 12, 0.10);
+}
+
 @keyframes hud-shimmer {
   0% { background-position: -200% 0; }
   100% { background-position: 200% 0; }
@@ -726,12 +775,14 @@ export const HUD_STYLES_CSS = `
 /* 外层定位壳设置 overflow: visible，防止底部 -6px 指示小三角被 overflow 裁切 */
 .hud-popover {
   position: fixed;
+  display: flex;
+  flex-direction: column;
   inset: auto;
   margin: 0;
   padding: 0;
   box-sizing: border-box;
-  max-width: calc(100vw - 24px);
-  max-height: calc(100vh - 48px);
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
   overflow: visible;
   border-radius: var(--hud-radius-card);
   background-color: var(--hud-popover-bg);
@@ -781,7 +832,9 @@ export const HUD_STYLES_CSS = `
 .hud-popover-inner {
   box-sizing: border-box;
   width: 100%;
-  max-height: inherit;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(var(--hud-popover-max-height, calc(100vh - 8px)) - 2px);
   overflow-y: auto;
   overflow-x: hidden;
   padding: 12px 14px;
@@ -858,6 +911,15 @@ export const HUD_STYLES_CSS = `
   min-width: 0;
   gap: 4px;
   flex-wrap: nowrap;
+}
+
+#hud-popover-context.is-narrow .hud-popover-header {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+#hud-popover-context.is-narrow .hud-popover-title {
+  flex-wrap: wrap;
 }
 
 #hud-popover-context #pop-ctx-prefix {

@@ -100,7 +100,7 @@
     // HUD-only connection: expose the lifecycle contract without installing
     // translators, project markers, mutation observers or scan collectors.
     let dictionary = options.dictionary;
-    const state = () => ({ active: true, version: dictionary.version, runtimeId: options.runtimeId,
+    const state = () => ({ active: true, hudOnly: true, version: dictionary.version, runtimeId: options.runtimeId,
       languageMode: 'en', pending: 0, scanCount: 0, translatedNodes: 0 });
     globalThis[KEY] = {
       state, getLanguageMode: () => 'en', refresh() {},
@@ -116,7 +116,15 @@
     globalThis.__GRAVITYBOX_ATTACH_HUD__?.();
     return;
   }
-  if (globalThis[KEY]) { globalThis[KEY].setShortcutEnabled?.(options.shortcutEnabled !== false); globalThis[KEY].update(options.dictionary); return; }
+  if (globalThis[KEY]) {
+    if (globalThis[KEY].state?.()?.hudOnly) {
+      try { globalThis[KEY].dispose?.({ keepHud: true }); } catch {}
+    } else {
+      globalThis[KEY].setShortcutEnabled?.(options.shortcutEnabled !== false);
+      globalThis[KEY].update(options.dictionary);
+      return;
+    }
+  }
   installFocusListeners();
   let shortcutEnabled = options.path === '/fixture' && options.shortcutEnabled !== false;
   const ownedProjectMarkers = new Set();
@@ -147,16 +155,34 @@
   function entityAnchorPath(anchor) {
     try { const url = new URL(anchor.getAttribute('href') || '', location.href); return url.origin === location.origin ? url.pathname : ''; } catch { return ''; }
   }
+  const USER_NAMED_CONTROL_EXEMPT =
+    '[data-testid*="-toggle"],[data-testid*="-trigger"],[data-testid$="-button"],[data-testid$="-select"],[data-testid="ssh-config-file"],[data-testid="ssh-connect-progress"],[data-testid="ssh-connect-error"]';
   function userNamed(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
-    if (element.closest('[data-testid*="-toggle"],[data-testid*="-trigger"],[data-testid$="-button"],[data-testid$="-select"],[data-testid="ssh-config-file"],[data-testid="ssh-connect-progress"],[data-testid="ssh-connect-error"]')) return false;
+    // 1. 显式 J01 用户内容契约与实体详情链接绝对优先，不可被外层 -trigger/-button/-select 绕过
     if (element.closest(USER_CONTENT)) return true;
     const anchor = element.closest('a[href]');
     if (anchor && ENTITY_HREF.test(entityAnchorPath(anchor))) return true;
+    // 2. 非用户内容内的常规交互控件保持可译
+    if (element.closest(USER_NAMED_CONTROL_EXEMPT)) return false;
     if (element.closest('[data-testid^="conversation-copy-"]')) return false;
-    if (element.matches(USER_NAME_ROW)) {
-      const row = element.closest(ENTITY_ROW);
-      if (row && !row.matches('[data-testid^="conversation-copy-"]') && (row.querySelector(ROW_ACTIONS) || (matches(row, ENTITY_CONTAINER) && !row.closest('[role="menu"]')) || row.closest(ENTITY_CONTAINER))) return true;
+    // 3. 穿透标题/名称内嵌子元素，同时放行标题内嵌操作按钮并保护本身即 name 节点的按钮 (CE-05)
+    const nameHeading = element.closest(USER_NAME_ROW);
+    if (nameHeading) {
+      const nearestBtn = element.closest('button,[role="button"],[role="menuitem"]');
+      if (!nearestBtn || nearestBtn === nameHeading) {
+        const row = nameHeading.closest(ENTITY_ROW);
+        if (
+          row &&
+          row.contains(element) &&
+          !row.matches('[data-testid^="conversation-copy-"]') &&
+          (row.querySelector(ROW_ACTIONS) ||
+            (matches(row, ENTITY_CONTAINER) && !row.closest('[role="menu"]')) ||
+            row.closest(ENTITY_CONTAINER))
+        ) {
+          return true;
+        }
+      }
     }
     const leaf = element.closest(USER_NAME_LEAF);
     if (leaf && !element.closest('button,[role="button"],a[href],label,[role="menuitem"]')) {
@@ -527,10 +553,12 @@
       '|' + isProtectedHref(el) +
       '|' + (el.getAttribute('data-testid') || '');
   }
+  const EMPTY_PROTECTION_TOKEN = '||||||';
   function protectionChanged(el) {
     const token = protectionToken(el);
     const previous = protectionTokens.get(el);
     protectionTokens.set(el, token);
+    if (previous === undefined) return token !== EMPTY_PROTECTION_TOKEN;
     return previous !== token;
   }
   /* Project names are not fixed at load time: projects can be created, renamed or rendered
@@ -3070,6 +3098,11 @@
         if (isConvoRow) for (const badge of node.querySelectorAll('span,time')) if (isRelativeTimeBadge(badge)) queue.add(badge);
         if (isConvoRow) for (const control of node.querySelectorAll('button,[role="button"]')) queue.add(control);
         if (node.closest('[data-testid*="model"]')) for (const label of node.querySelectorAll('span,p,h1,h2,h3,h4,div')) if (modelUiLabel(label)) queue.add(label);
+        if ((matches(node, USER_NAME_ROW) || matches(node, USER_NAME_LEAF)) && !node.closest(USER_CONTENT)) {
+          for (const control of node.querySelectorAll(`button,[role="button"],[role="menuitem"],${USER_NAMED_CONTROL_EXEMPT}`)) {
+            if (!blocked(control, scan)) queue.add(control);
+          }
+        }
         return;
       }
       if (node.shadowRoot) { observe(node.shadowRoot); queue.add(node.shadowRoot); }
@@ -3195,13 +3228,17 @@
   /* Any mutation of class / role / contenteditable / protection / message / link attributes can switch
      a node between "translatable" and "protected", so a reconcile pass is requested; the reconcile
      walks only the recorded nodes instead of re-scanning the changed node's whole subtree. */
+  const STATIC_PROTECTED_OBS_SELECTOR =
+    '[data-gravitybox-protect],.monaco-editor,.xterm,[data-message-id],[data-message-author-role],[data-testid="planner-response-text"],.markdown,.prose,pre,code,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[contenteditable]:not([contenteditable="false"])';
   observer = new MutationObserver(mutations => {
     if (!scanning) checkRoute();
+    if (routeExcluded) return;
     let hasAdded = false;
     for (const mutation of mutations) {
       const targetEl = mutation.target.nodeType === Node.ELEMENT_NODE ? mutation.target : mutation.target.parentElement;
+      const staticRoot = targetEl?.closest?.(STATIC_PROTECTED_OBS_SELECTOR) ?? null;
       const inStaticProtected = Boolean(
-        targetEl?.closest?.('[data-gravitybox-protect],.monaco-editor,.xterm,[data-message-id],[data-message-author-role],[data-testid="planner-response-text"],.markdown,.prose,pre,code,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"]') &&
+        staticRoot &&
         !targetEl.closest?.('[data-testid="conversation-row-sidebar"],[data-testid*="model"]')
       );
       if (mutation.type === 'childList') {
@@ -3231,6 +3268,7 @@
         const slot = nodeSlots.get(mutation.target)?.get(attr);
         if (slot && getValue(mutation.target, attr) === slot.last) continue;
         if (attr === 'href' && mutation.target.tagName !== 'A') continue;
+        if (inStaticProtected && staticRoot !== mutation.target && !nodeSlots.has(mutation.target)) continue;
         if (PROTECTION_ATTR_SET.has(attr)) {
           if (!protectionChanged(mutation.target)) continue;
           reconcileRequested = true;
