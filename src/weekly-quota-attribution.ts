@@ -165,6 +165,11 @@ const MIN_CALIBRATION_USD = 0.01;
 const MIN_CALIBRATION_DROP = 0.002;
 const MIN_CLEAN_SAMPLES_FOR_SPIKE_CLIP = 3;
 const SPIKE_CLIP_MULTIPLIER = 1.8;
+const SPIKE_CLIP_MIN_BURST_DROP_PCT = 1.0;
+const SPIKE_CLIP_MIN_EXCESS_PCT = 0.5;
+const MICRO_DELAYED_SETTLEMENT_MAX_DROP_PCT = 0.25;
+const MAX_PLATEAU_DELAY_SEC = 3600;
+const LONG_GAP_FULL_MATCH_TOLERANCE = 1.15;
 const MEANINGFUL_HINT_DROP = 0.01;
 const CONFIRMED_OTHER_HINT_THRESHOLD_PCT = 1.0;
 const MAX_QUERY_LOOKBACK_SEC = 60 * 86400;
@@ -1363,6 +1368,54 @@ function collectCleanShortSamples(
   return samples;
 }
 
+function shouldTriggerSpikeClip(candidateBurstDropPct: number, burstExpectedPct: number): boolean {
+  return (
+    candidateBurstDropPct >= SPIKE_CLIP_MIN_BURST_DROP_PCT &&
+    candidateBurstDropPct - burstExpectedPct >= SPIKE_CLIP_MIN_EXCESS_PCT &&
+    candidateBurstDropPct > burstExpectedPct * SPIKE_CLIP_MULTIPLIER
+  );
+}
+
+function hasContinuousLocalCoverage(
+  events: ReadonlyArray<WeeklyAttributionEvent>,
+  windowStartSec: number,
+  windowEndSec: number,
+): boolean {
+  if (events.length === 0) return false;
+  let coveredUntil = windowStartSec;
+  for (const ev of events) {
+    if (ev.timestamp_seconds - coveredUntil > SHORT_GAP_SEC) return false;
+    coveredUntil = Math.max(coveredUntil, eventActiveEndSec(ev));
+  }
+  return windowEndSec - coveredUntil <= SHORT_GAP_SEC;
+}
+
+function attributeLedgerVerifiedGap(params: {
+  dropPct: number;
+  gapUsd: number;
+  hasUnpriced: boolean;
+  usdPer1Pct: number | null;
+  continuousLocalCoverage: boolean;
+}): { localPart: number; mixedPart: number } {
+  const { dropPct, gapUsd, hasUnpriced, usdPer1Pct, continuousLocalCoverage } = params;
+  if (
+    usdPer1Pct === null ||
+    !Number.isFinite(usdPer1Pct) ||
+    usdPer1Pct <= 0 ||
+    hasUnpriced ||
+    !Number.isFinite(gapUsd) ||
+    gapUsd < MIN_CALIBRATION_USD
+  ) {
+    return { localPart: 0, mixedPart: dropPct };
+  }
+  const expectedPct = gapUsd / usdPer1Pct;
+  if (continuousLocalCoverage && dropPct <= expectedPct * LONG_GAP_FULL_MATCH_TOLERANCE) {
+    return { localPart: dropPct, mixedPart: 0 };
+  }
+  const localPart = Math.min(dropPct, expectedPct);
+  return { localPart, mixedPart: Math.max(0, dropPct - localPart) };
+}
+
 function analyzeSingleCycle(
   cycle: WeeklySnapshotCycle,
   poolEvents: WeeklyAttributionEvent[],
@@ -1466,6 +1519,7 @@ function analyzeSingleCycle(
       const isShortActivationWindow = elapsedFromCycleStart >= -FORWARD_SKEW_BUFFER_SEC && elapsedFromCycleStart <= SHORT_GAP_SEC;
       const prePresenceStart = cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC;
 
+      const preCycleEvents: WeeklyAttributionEvent[] = [];
       let hasPreLocal = false;
       let preCount = 0;
       let preUsd = 0;
@@ -1488,13 +1542,30 @@ function analyzeSingleCycle(
           }
         } else if (ev.timestamp_seconds <= firstPoint.at) {
           countedIndices.add(idx);
+          if (evEnd >= cycle.cycleStartSec) {
+            preCycleEvents.push(ev);
+            if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
+              preUsd += ev.estimated_usd;
+            } else {
+              preHasUnpriced = true;
+            }
+          }
         }
       }
 
       if (!hasPreLocal) {
         confirmedOtherRaw += preDropPct;
       } else if (!isShortActivationWindow) {
-        unobservedMixedRaw += preDropPct;
+        const continuous = preCycleEvents.length > 0 && hasContinuousLocalCoverage(preCycleEvents, cycle.cycleStartSec, firstPoint.at);
+        const { localPart, mixedPart } = attributeLedgerVerifiedGap({
+          dropPct: preDropPct,
+          gapUsd: preUsd,
+          hasUnpriced: preHasUnpriced,
+          usdPer1Pct,
+          continuousLocalCoverage: continuous,
+        });
+        observedLocalRaw += localPart;
+        unobservedMixedRaw += mixedPart;
       } else {
         burstUsd = preUsd;
         burstHasUnpriced = preHasUnpriced;
@@ -1503,7 +1574,7 @@ function analyzeSingleCycle(
         }
         if (usdPer1Pct !== null && usdPer1Pct > 0 && !burstHasUnpriced) {
           const burstExpectedPct = burstUsd / usdPer1Pct;
-          if (preDropPct > burstExpectedPct * SPIKE_CLIP_MULTIPLIER) {
+          if (shouldTriggerSpikeClip(preDropPct, burstExpectedPct)) {
             const localPart = Math.min(preDropPct, burstExpectedPct);
             observedLocalRaw += localPart;
             unobservedMixedRaw += Math.max(0, preDropPct - localPart);
@@ -1538,13 +1609,21 @@ function analyzeSingleCycle(
       ? Math.min(curr.at + FORWARD_SKEW_BUFFER_SEC, Math.max(curr.at, nextPt.at - 1))
       : curr.at + FORWARD_SKEW_BUFFER_SEC;
 
-    // 存在性判定与计费去重彻底解耦：未消费事件保留平台期/长流式窗口（360s），已消费事件仅在短阶梯补扣窗口（120s）内作为存在依据
-    const presenceStart = Math.max(
+    // 存在性判定与计费去重彻底解耦：未消费事件保留前缘 360s（极小尾部补扣回望平坦平台期），已消费事件按跌落量级放宽至 120s/360s
+    const isMicroDelayedDrop = dropPct <= MICRO_DELAYED_SETTLEMENT_MAX_DROP_PCT;
+    const basePresenceStart = Math.max(
       cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC,
-      Math.min(prev.lastSeenAt, curr.at - SERVER_SETTLEMENT_LAG_SEC),
+      prev.lastSeenAt - SERVER_SETTLEMENT_LAG_SEC,
     );
-    const countedPresenceStart = Math.max(presenceStart, curr.at - STAGGERED_SPLIT_LAG_SEC);
+    const plateauPresenceStart =
+      isMicroDelayedDrop && prev.lastSeenAt > prev.at
+        ? Math.max(cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC, curr.at - MAX_PLATEAU_DELAY_SEC, prev.at)
+        : basePresenceStart;
+    const presenceStart = Math.min(basePresenceStart, plateauPresenceStart);
+    const countedLookbackSec = isMicroDelayedDrop ? SERVER_SETTLEMENT_LAG_SEC : STAGGERED_SPLIT_LAG_SEC;
+    const countedPresenceStart = Math.max(basePresenceStart, curr.at - countedLookbackSec);
 
+    const gapMatchedEvents: WeeklyAttributionEvent[] = [];
     let hasAnyLocalInPresence = false;
     let newCount = 0;
     let usd = 0;
@@ -1563,6 +1642,7 @@ function analyzeSingleCycle(
       if (evEnd < presenceStart) continue;
       hasAnyLocalInPresence = true;
       countedIndices.add(idx);
+      gapMatchedEvents.push(ev);
       newCount += 1;
       if (evEnd > maxCountedEnd) maxCountedEnd = evEnd;
       if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
@@ -1576,7 +1656,16 @@ function analyzeSingleCycle(
       confirmedOtherRaw += dropPct;
       resetBurst();
     } else if (gapSec > SHORT_GAP_SEC) {
-      unobservedMixedRaw += dropPct;
+      const continuous = gapMatchedEvents.length > 0 && hasContinuousLocalCoverage(gapMatchedEvents, prev.lastSeenAt, curr.at);
+      const { localPart, mixedPart } = attributeLedgerVerifiedGap({
+        dropPct,
+        gapUsd: usd,
+        hasUnpriced,
+        usdPer1Pct,
+        continuousLocalCoverage: continuous,
+      });
+      observedLocalRaw += localPart;
+      unobservedMixedRaw += mixedPart;
       resetBurst();
     } else {
       if (curr.at > burstUntil) {
@@ -1590,7 +1679,8 @@ function analyzeSingleCycle(
 
       if (usdPer1Pct !== null && usdPer1Pct > 0 && !burstHasUnpriced) {
         const burstExpectedPct = burstUsd / usdPer1Pct;
-        if (burstDropPct + dropPct > burstExpectedPct * SPIKE_CLIP_MULTIPLIER) {
+        const candidateBurstDropPct = burstDropPct + dropPct;
+        if (shouldTriggerSpikeClip(candidateBurstDropPct, burstExpectedPct)) {
           const remainingExpectedPct = Math.max(0, burstExpectedPct - burstLocalAwardedPct);
           const localPart = Math.min(dropPct, remainingExpectedPct);
           observedLocalRaw += localPart;

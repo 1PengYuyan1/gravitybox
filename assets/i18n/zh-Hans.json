@@ -987,7 +987,7 @@
     "weekly_attribution.history.others_used": "其他端 {pct}%",
     "weekly_attribution.history.mixed_used": "混合 {pct}%",
     "weekly_attribution.history.metrics": "{tokens} Token · {requests} 次",
-    "weekly_attribution.card.footer_note": "零新增网络请求：仅基于本地账本与既有配额快照交叉核对「本机 + 同账号 SSH」，首次快照前与长混合区间如实归为未观测/混合，不做强行反推。",
+    "weekly_attribution.card.footer_note": "零新增网络请求：基于本地账本与既有配额快照交叉核对「本机 + 同账号 SSH」；无校准依据或超出本端账本实证的区间如实归为未观测/混合，不做无依据反推。",
     "usage.env.offline_badge": "离线 SSH · {count}",
     "usage.env.offline_tooltip": "以下 SSH 主机当前离线，仍展示已同步的历史记录：{hosts}",
     "usage_event.env.local": "本机",

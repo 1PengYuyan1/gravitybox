@@ -987,7 +987,7 @@
     "weekly_attribution.history.others_used": "Other {pct}%",
     "weekly_attribution.history.mixed_used": "Mixed {pct}%",
     "weekly_attribution.history.metrics": "{tokens} tokens · {requests} req",
-    "weekly_attribution.card.footer_note": "Zero extra network requests: three-tier passive reconciliation from the local ledger and cached quota snapshots; mixed and pre-snapshot gaps remain unattributed rather than guessed.",
+    "weekly_attribution.card.footer_note": "Zero extra network requests: three-tier passive reconciliation from the local ledger and cached quota snapshots; uncalibrated gaps or drops exceeding verified local ledger spend remain unattributed rather than guessed.",
     "usage.env.offline_badge": "Offline SSH · {count}",
     "usage.env.offline_tooltip": "Disconnected SSH host(s) still showing previously synced history: {hosts}",
     "usage_event.env.local": "Local",

@@ -1625,3 +1625,377 @@ AccountsManager.prototype.probeLiveLanguageServer = async function() {
   const disabled = await runHeartbeatScenario({ disableHeartbeat: true });
   assert.equal(disabled.heartbeatCalls, 0, `禁用心跳时静默期增量探测必须为 0，实际=${disabled.heartbeatCalls}`);
 });
+
+test('跨模型微跌落不误触 SPIKE_CLIP，大额突发仍精准拦截', async () => {
+  await withNoNetworkFetch(async () => {
+    const w1Start = 1_796_100_000;
+    const w1Reset = w1Start + WEEK_SEC;
+    const w2Start = w1Reset;
+    const w2Reset = w2Start + WEEK_SEC;
+
+    const w1Points = [
+      { at: w1Start + 100, lastSeenAt: w1Start + 100, remaining: 1.00, source: 'live' },
+      { at: w1Start + 300, lastSeenAt: w1Start + 300, remaining: 0.90, source: 'live' },
+      { at: w1Start + 500, lastSeenAt: w1Start + 500, remaining: 0.80, source: 'live' },
+      { at: w1Start + 700, lastSeenAt: w1Start + 700, remaining: 0.70, source: 'live' },
+    ];
+    const w1Events = [
+      makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-neon', timestampSec: w1Start + 200, estimatedUsd: 70.0 }),
+      makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-neon', timestampSec: w1Start + 400, estimatedUsd: 70.0 }),
+      makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-neon', timestampSec: w1Start + 600, estimatedUsd: 70.0 }),
+    ];
+
+    // 子用例 A：仅轻量模型产生三次 0.06% / 0.12% / 0.08% 微跌落 -> 必须完整归入本端，0 误裁
+    const resMicroOnly = computeAccountWeeklyAttribution({
+      accountId: 'acc-micro',
+      email: 'micro@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'micro@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [
+              { cycleStartSec: w1Start, resetTimeSec: w1Reset, resetTimeIso: new Date(w1Reset * 1000).toISOString(), tier: 'ULTRA', points: w1Points },
+              {
+                cycleStartSec: w2Start,
+                resetTimeSec: w2Reset,
+                resetTimeIso: new Date(w2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: w2Start + 50, lastSeenAt: w2Start + 50, remaining: 1.0, source: 'live' },
+                  { at: w2Start + 200, lastSeenAt: w2Start + 200, remaining: 0.9994, source: 'live' },
+                  { at: w2Start + 400, lastSeenAt: w2Start + 400, remaining: 0.9982, source: 'live' },
+                  { at: w2Start + 600, lastSeenAt: w2Start + 600, remaining: 0.9974, source: 'live' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        ...w1Events,
+        makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-hydrogen', timestampSec: w2Start + 150, estimatedUsd: 0.20 }),
+        makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-hydrogen', timestampSec: w2Start + 350, estimatedUsd: 0.32 }),
+        makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-hydrogen', timestampSec: w2Start + 550, estimatedUsd: 0.21 }),
+      ],
+      nowSec: w2Start + 650,
+      includeHistory: true,
+    });
+    const pMicro = resMicroOnly.pools[0];
+    assert.equal(pMicro.usdPer1Pct, 7);
+    assert.equal(pMicro.totalUsedPct, 0.3);
+    assert.equal(pMicro.observedLocalUsedPct, 0.3);
+    assert.equal(pMicro.unobservedMixedUsedPct, 0);
+    assertSumConserved(pMicro);
+
+    // 子用例 B：同池随后发生大额 10% 突发跌落（仅 $0.70 ≈ 0.1% 本地消耗）-> 仍精准裁剪，溢出 9.9% 归混合
+    const resWithSpike = computeAccountWeeklyAttribution({
+      accountId: 'acc-micro',
+      email: 'micro@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'micro@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [
+              { cycleStartSec: w1Start, resetTimeSec: w1Reset, resetTimeIso: new Date(w1Reset * 1000).toISOString(), tier: 'ULTRA', points: w1Points },
+              {
+                cycleStartSec: w2Start,
+                resetTimeSec: w2Reset,
+                resetTimeIso: new Date(w2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: w2Start + 50, lastSeenAt: w2Start + 50, remaining: 1.0, source: 'live' },
+                  { at: w2Start + 200, lastSeenAt: w2Start + 200, remaining: 0.9994, source: 'live' },
+                  { at: w2Start + 400, lastSeenAt: w2Start + 400, remaining: 0.9982, source: 'live' },
+                  { at: w2Start + 900, lastSeenAt: w2Start + 900, remaining: 0.8982, source: 'live' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        ...w1Events,
+        makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-hydrogen', timestampSec: w2Start + 150, estimatedUsd: 0.20 }),
+        makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-hydrogen', timestampSec: w2Start + 350, estimatedUsd: 0.32 }),
+        makeEvent({ accountId: 'acc-micro', accountEmail: 'micro@example.invalid', model: 'gemini-4-hydrogen', timestampSec: w2Start + 850, estimatedUsd: 0.70 }),
+      ],
+      nowSec: w2Start + 950,
+      includeHistory: true,
+    });
+    const pSpike = resWithSpike.pools[0];
+    assert.equal(pSpike.totalUsedPct, 10.2);
+    assert.equal(pSpike.observedLocalUsedPct, 0.3);
+    assert.equal(pSpike.unobservedMixedUsedPct, 9.9);
+    assert.equal(pSpike.confirmedOtherUsedPct, 0);
+    assertSumConserved(pSpike);
+  });
+});
+
+test('延迟结算前缘、平坦平台期未消费事件与极小尾部补扣保护', async () => {
+  await withNoNetworkFetch(async () => {
+    const cycleStart = 1_796_200_000;
+    const resetSec = cycleStart + WEEK_SEC;
+
+    // A: 0.02% 极小尾部补扣晚于本地调用 145s (<= 360s) -> 归本端不误判他端
+    const tailRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-delay',
+      email: 'delay@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'delay@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: cycleStart,
+              resetTimeSec: resetSec,
+              resetTimeIso: new Date(resetSec * 1000).toISOString(),
+              tier: 'ULTRA',
+              points: [
+                { at: cycleStart + 50, lastSeenAt: cycleStart + 50, remaining: 1.0, source: 'live' },
+                { at: cycleStart + 115, lastSeenAt: cycleStart + 240, remaining: 0.9982, source: 'live' },
+                { at: cycleStart + 255, lastSeenAt: cycleStart + 255, remaining: 0.9980, source: 'live' }, // 0.02% 尾部晚于 +110 达 145s
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-delay', accountEmail: 'delay@example.invalid', timestampSec: cycleStart + 100, ttftSeconds: 2, streamingDurationSeconds: 8, estimatedUsd: 0.5 }),
+      ],
+      nowSec: cycleStart + 300,
+    });
+    assert.equal(tailRes.pools[0].observedLocalUsedPct, 0.2);
+    assert.equal(tailRes.pools[0].confirmedOtherUsedPct, 0);
+
+    // B: 29 分钟平坦平台期内存在未消费本地请求，末端延迟扣减 0.074% -> 归本端而非确定他端
+    const plateauRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-plateau',
+      email: 'plateau@example.invalid',
+      tier: 'PRO',
+      storedAccount: {
+        email: 'plateau@example.invalid',
+        tier: 'PRO',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'PRO',
+            cycles: [{
+              cycleStartSec: cycleStart,
+              resetTimeSec: resetSec,
+              resetTimeIso: new Date(resetSec * 1000).toISOString(),
+              tier: 'PRO',
+              points: [
+                { at: cycleStart + 100, lastSeenAt: cycleStart + 1840, remaining: 1.000, source: 'live' },
+                { at: cycleStart + 1850, lastSeenAt: cycleStart + 1850, remaining: 0.99926, source: 'live' },
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-plateau', accountEmail: 'plateau@example.invalid', timestampSec: cycleStart + 500, estimatedUsd: 0.10 }),
+      ],
+      nowSec: cycleStart + 1900,
+    });
+    assert.equal(plateauRes.pools[0].observedLocalUsedPct, 0.1);
+    assert.equal(plateauRes.pools[0].confirmedOtherUsedPct, 0);
+
+    // C: 刚结束本地调用 54s 后切号，28 分钟后云端刷新看到 0.191% 扣额 -> 绝不误报确定他端
+    const switchRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-switch-lag',
+      email: 'switch-lag@example.invalid',
+      tier: 'PRO',
+      storedAccount: {
+        email: 'switch-lag@example.invalid',
+        tier: 'PRO',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'PRO',
+            cycles: [{
+              cycleStartSec: cycleStart,
+              resetTimeSec: resetSec,
+              resetTimeIso: new Date(resetSec * 1000).toISOString(),
+              tier: 'PRO',
+              points: [
+                { at: cycleStart + 100, lastSeenAt: cycleStart + 220, remaining: 1.0, source: 'live' },
+                { at: cycleStart + 1900, lastSeenAt: cycleStart + 1900, remaining: 0.99809, source: 'cloud' },
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-switch-lag', accountEmail: 'switch-lag@example.invalid', timestampSec: cycleStart + 150, ttftSeconds: 2, streamingDurationSeconds: 14, estimatedUsd: 0.25 }),
+      ],
+      nowSec: cycleStart + 1950,
+    });
+    assert.equal(switchRes.pools[0].confirmedOtherUsedPct, 0);
+    assert.equal(switchRes.hasConfirmedOther, false);
+  });
+});
+
+test('长断档与冷启动首点前强账本实证受控归因及防洗白对照', async () => {
+  await withNoNetworkFetch(async () => {
+    const w1Start = 1_796_300_000;
+    const w1Reset = w1Start + WEEK_SEC;
+    const w2Start = w1Reset;
+    const w2Reset = w2Start + WEEK_SEC;
+
+    const calPoints = [
+      { at: w1Start + 100, lastSeenAt: w1Start + 100, remaining: 1.00, source: 'live' },
+      { at: w1Start + 300, lastSeenAt: w1Start + 300, remaining: 0.96, source: 'live' },
+      { at: w1Start + 500, lastSeenAt: w1Start + 500, remaining: 0.92, source: 'live' },
+      { at: w1Start + 700, lastSeenAt: w1Start + 700, remaining: 0.88, source: 'live' },
+    ];
+    // usdPer1Pct = $0.25/1% ($1.00 per 4%)
+    const calEvents = [
+      makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w1Start + 200, estimatedUsd: 1.0 }),
+      makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w1Start + 400, estimatedUsd: 1.0 }),
+      makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w1Start + 600, estimatedUsd: 1.0 }),
+    ];
+
+    // A: 已校准 28 分钟长断档，本地连续调用 $4.25 (~17.0%，1.15x容差上限19.55% >= 17.8%) -> 全额归本端
+    const resFullGap = computeAccountWeeklyAttribution({
+      accountId: 'acc-gap-ver',
+      email: 'gap-ver@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'gap-ver@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [
+              { cycleStartSec: w1Start, resetTimeSec: w1Reset, resetTimeIso: new Date(w1Reset * 1000).toISOString(), tier: 'ULTRA', points: calPoints },
+              {
+                cycleStartSec: w2Start,
+                resetTimeSec: w2Reset,
+                resetTimeIso: new Date(w2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: w2Start + 100, lastSeenAt: w2Start + 100, remaining: 1.0, source: 'live' },
+                  { at: w2Start + 1780, lastSeenAt: w2Start + 1780, remaining: 0.822, source: 'live' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        ...calEvents,
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 300, estimatedUsd: 1.50 }),
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 900, estimatedUsd: 1.50 }),
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 1500, estimatedUsd: 1.25 }),
+      ],
+      nowSec: w2Start + 1850,
+      includeHistory: true,
+    });
+    assert.equal(resFullGap.pools[0].usdPer1Pct, 0.25);
+    assert.equal(resFullGap.pools[0].observedLocalUsedPct, 17.8);
+    assert.equal(resFullGap.pools[0].unobservedMixedUsedPct, 0);
+    assert.equal(resFullGap.pools[0].confirmedOtherUsedPct, 0);
+    assertSumConserved(resFullGap.pools[0]);
+
+    // B: 防洗白对照 — 40 分钟长断档跌落 20%，本机仅 $1.00 (= 4% at $0.25/1%) -> 仅认领下界 4%，其余 16% 留混合
+    const resAntiWash = computeAccountWeeklyAttribution({
+      accountId: 'acc-gap-ver',
+      email: 'gap-ver@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'gap-ver@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [
+              { cycleStartSec: w1Start, resetTimeSec: w1Reset, resetTimeIso: new Date(w1Reset * 1000).toISOString(), tier: 'ULTRA', points: calPoints },
+              {
+                cycleStartSec: w2Start,
+                resetTimeSec: w2Reset,
+                resetTimeIso: new Date(w2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: w2Start + 100, lastSeenAt: w2Start + 100, remaining: 1.0, source: 'live' },
+                  { at: w2Start + 2500, lastSeenAt: w2Start + 2500, remaining: 0.80, source: 'live' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        ...calEvents,
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 800, estimatedUsd: 1.0 }),
+      ],
+      nowSec: w2Start + 2550,
+      includeHistory: true,
+    });
+    assert.equal(resAntiWash.pools[0].observedLocalUsedPct, 4);
+    assert.equal(resAntiWash.pools[0].unobservedMixedUsedPct, 16);
+    assert.equal(resAntiWash.pools[0].confirmedOtherUsedPct, 0);
+    assertSumConserved(resAntiWash.pools[0]);
+
+    // C: 已校准冷启动首点前（+36m 首点），本地账本金额覆盖全部 5% 跌落 -> 归本端
+    const resColdCal = computeAccountWeeklyAttribution({
+      accountId: 'acc-gap-ver',
+      email: 'gap-ver@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'gap-ver@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [
+              { cycleStartSec: w1Start, resetTimeSec: w1Reset, resetTimeIso: new Date(w1Reset * 1000).toISOString(), tier: 'ULTRA', points: calPoints },
+              {
+                cycleStartSec: w2Start,
+                resetTimeSec: w2Reset,
+                resetTimeIso: new Date(w2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: w2Start + 2160, lastSeenAt: w2Start + 2160, remaining: 0.95, source: 'live' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        ...calEvents,
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 400, estimatedUsd: 0.45 }),
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 1000, estimatedUsd: 0.45 }),
+        makeEvent({ accountId: 'acc-gap-ver', accountEmail: 'gap-ver@example.invalid', model: 'claude-opus-5-5', timestampSec: w2Start + 1600, estimatedUsd: 0.40 }),
+      ],
+      nowSec: w2Start + 2200,
+      includeHistory: true,
+    });
+    assert.equal(resColdCal.pools[0].observedLocalUsedPct, 5);
+    assert.equal(resColdCal.pools[0].unobservedMixedUsedPct, 0);
+    assert.equal(resColdCal.pools[0].confirmedOtherUsedPct, 0);
+    assertSumConserved(resColdCal.pools[0]);
+  });
+});
