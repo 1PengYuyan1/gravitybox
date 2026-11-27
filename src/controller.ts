@@ -1411,6 +1411,7 @@ export class Controller {
 
   public async probeRemoteSessions(options?: {
     force?: boolean;
+    onlyUnobserved?: boolean;
     remoteKey?: string;
     environmentId?: string;
     nowMs?: number;
@@ -1454,7 +1455,7 @@ export class Controller {
           !entry.probing &&
           Boolean(entry.email) &&
           entry.observedAt !== null &&
-          nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS;
+          (options?.onlyUnobserved === true || nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
         if (cacheFresh) {
           if (entry.email && options?.matchAccountId) {
             entry.matchedLocalAccountId = options.matchAccountId(entry.email);

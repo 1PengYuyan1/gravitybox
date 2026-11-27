@@ -4119,6 +4119,43 @@ import Cocoa
                 !standbyHost.accountSwitchInFlight && standbyHost.singleAccountRefreshNotices["sb-elapsed"] == nil
             }
             check(standbyHost.singleAccountRefreshNotices["sb-elapsed"] == nil, "Successful switch must clear singleAccountRefreshNotices for target account")
+
+            // Manual-Only guard: quotaRefreshMinutes == 0 blocks triggerResetOverdueRefreshIfNeeded and checkAndTriggerOverdueQuotaRefreshIfNeeded even when menu/window is visible
+            var autoOverdueRefreshCalls = 0
+            let savedStandbyReply = standbyHost.bridge.fixtureReply
+            standbyHost.bridge.fixtureReply = { req in
+                let cmd = req["command"] as? String ?? ""
+                if cmd == "quota_refresh" || cmd == "quota_refresh_start" {
+                    autoOverdueRefreshCalls += 1
+                }
+                return savedStandbyReply?(req) ?? ["ok": true]
+            }
+            let overdueActiveAcc: [String: Any] = [
+                "id": "sb-active-overdue", "email": "active-overdue@example.invalid", "subscription_tier": "PRO",
+                "standbyRefreshStatus": ["mode": "live_active", "hasLocalOAuthClient": false, "canBackgroundRefresh": true],
+                "quota": ["last_updated": Date().timeIntervalSince1970],
+                "quotaGroups": [[
+                    "key": "gemini", "displayName": "Gemini", "brands": ["gemini"], "isStandalone": false, "availability": "available", "quotaState": "known",
+                    "windows": [["id": "5h", "period": "5h", "label": "5 小时", "known": true, "remaining": 0.40, "stale": false, "resetTime": overdueIso]]
+                ]]
+            ]
+            standbyHost.configuration?.value.quotaRefreshMinutes = 0
+            standbyHost.cachedAccounts = [overdueActiveAcc]
+            standbyHost.activeAccountId = "sb-active-overdue"
+            standbyHost.currentPage = 0
+            standbyHost.menuTracking = true
+            check(standbyHost.triggerResetOverdueRefreshIfNeeded(for: overdueActiveAcc) == false, "Manual-Only mode (quotaRefreshMinutes == 0) must return false from triggerResetOverdueRefreshIfNeeded")
+            standbyHost.checkAndTriggerOverdueQuotaRefreshIfNeeded()
+            standbyMenu.selectTab(1, persist: false)
+            pump()
+            check(autoOverdueRefreshCalls == 0, "Manual-Only mode must not auto-trigger overdue quota refresh even when UI is active")
+
+            standbyHost.configuration?.value.quotaRefreshMinutes = 30
+            check(standbyHost.triggerResetOverdueRefreshIfNeeded(for: overdueActiveAcc) == true, "Scheduled auto-refresh mode (quotaRefreshMinutes == 30) must allow overdue correction for live_active account")
+            waitUntil(step: 0.01, description: "scheduled overdue correction finishes") {
+                !standbyHost.refreshingAccountIds.contains("sb-active-overdue")
+            }
+            check(autoOverdueRefreshCalls == 1, "Scheduled auto-refresh mode must issue overdue quota_refresh once")
         }
 
         // Milestone 1 SSH: 隔离验证 Overview / MenuPanel 远程只读上下文切换、降级态与清空自动回退
@@ -5841,6 +5878,8 @@ import Cocoa
             )
             L10n.shared.setLanguage("zh-Hans", notify: false)
             let lifecyclePrefsZh = PreferencesController(app: lifecycleHost)
+            check(PreferencesController.refreshIntervals == [0, 5, 10, 15, 30, 60], "PreferencesController must keep [0, 5, 10, 15, 30, 60] refresh intervals")
+            check(lifecyclePrefsZh.refresh.numberOfItems == 6 && lifecyclePrefsZh.refresh.itemTitle(at: 0) == "仅手动", "zh-Hans refresh popup first option must be 仅手动")
             check(lifecyclePrefsZh.launchAntigravityOnStartSwitch.state == .off, "launchAntigravityOnStartSwitch must initialize to .off")
             let zhPrefTexts = allTextValues(lifecyclePrefsZh.view)
             check(
@@ -5857,6 +5896,7 @@ import Cocoa
             )
             L10n.shared.setLanguage("en", notify: false)
             let lifecyclePrefsEn = PreferencesController(app: lifecycleHost)
+            check(lifecyclePrefsEn.refresh.numberOfItems == 6 && lifecyclePrefsEn.refresh.itemTitle(at: 0) == "Manual Only", "English refresh popup first option must be Manual Only")
             let enPrefTexts = allTextValues(lifecyclePrefsEn.view)
             check(
                 enPrefTexts.contains("Auto-Open Antigravity on Launch") &&

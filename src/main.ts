@@ -1058,9 +1058,10 @@ async function run() {
     if (!Number.isInteger(port) || !origin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error(bt('main.fixture_invalid'));
     fixture = { port, origin };
   }
+  const isAutoQuotaRefreshEnabled = () => [5, 10, 15, 30, 60].includes(accountsManager.getConfiguredQuotaRefreshMinutes());
   const expiredWindowRefreshAt = new Map<string, number>();
   function scheduleExpiredQuotaCorrection(targetId: string | null, quota: QuotaData | null | undefined, nowMs: number = Date.now()): void {
-    if (stopping || fixture) return;
+    if (stopping || fixture || !isAutoQuotaRefreshEnabled()) return;
     if (!hasExpiredQuotaWindow(quota, nowMs)) return;
     const key = targetId || '__live_unsaved__';
     const lastAttempt = expiredWindowRefreshAt.get(key) ?? 0;
@@ -1382,14 +1383,16 @@ async function run() {
       accountsManager.getAccountQuotaOverview({ quota }, { nowMs });
 
     const nowMs = Date.now();
+    const autoRefreshEnabled = isAutoQuotaRefreshEnabled();
     let sessions: RemoteSessionState[];
     if (options?.nonBlocking) {
       sessions = controller.getRemoteSessionsSnapshot(nowMs);
       const needsBgProbe = sessions.some(
-        s => s.state === 'connected' && (!s.observedAt || nowMs - s.observedAt >= 30_000)
+        s => s.state === 'connected' && (!s.observedAt || (autoRefreshEnabled && nowMs - s.observedAt >= 30_000))
       );
       if (needsBgProbe) {
         void controller.probeRemoteSessions({
+          onlyUnobserved: !autoRefreshEnabled,
           matchAccountId,
           getQuotaOverview,
         }).then(probed => {
@@ -1403,6 +1406,7 @@ async function run() {
     } else {
       sessions = await controller.probeRemoteSessions({
         force: options?.force,
+        onlyUnobserved: !options?.force && !autoRefreshEnabled,
         remoteKey: options?.remoteKey,
         environmentId: options?.environmentId,
         matchAccountId,
@@ -2610,26 +2614,26 @@ async function run() {
   let autoQuotaRefreshCheckInFlight = false;
   let lastAutoQuotaRefreshStartAt = 0;
   let lastAutoQuotaRefreshIntervalMinutes = 0;
-  const preExpirySnapFired = new Set<string>();
   const maybeScheduleAutoQuotaRefresh = () => {
     if (stopping || fixture || process.env.GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH === '1') return;
     if (autoQuotaRefreshCheckInFlight) return;
-    const hasLocalOAuthClient = hasLocalOAuthClientConfigured();
     const minutes = accountsManager.getConfiguredQuotaRefreshMinutes();
     const validInterval = [5, 10, 15, 30, 60].includes(minutes);
+    if (!validInterval) return;
+    const hasLocalOAuthClient = hasLocalOAuthClientConfigured();
     const cooldownMs = minutes * 60_000;
-    const autoIntervalDue = validInterval && !(lastAutoQuotaRefreshIntervalMinutes === minutes && Date.now() - lastAutoQuotaRefreshStartAt < cooldownMs);
+    const autoIntervalDue = !(lastAutoQuotaRefreshIntervalMinutes === minutes && Date.now() - lastAutoQuotaRefreshStartAt < cooldownMs);
     const onlineSshSessions = controller.getRemoteSessionsSnapshot().filter(s => s.state === 'connected');
-    if (!autoIntervalDue && hasLocalOAuthClient && onlineSshSessions.length === 0) return;
+    if (!autoIntervalDue && onlineSshSessions.length === 0) return;
     autoQuotaRefreshCheckInFlight = true;
     void (async () => {
       try {
         const nowMs = Date.now();
         const nowSec = nowMs / 1000;
         const staleMs = accountsManager.getConfiguredQuotaStaleSeconds() * 1000;
-        const sshRefreshIntervalMs = validInterval ? Math.min(cooldownMs, staleMs) : staleMs;
+        const sshRefreshIntervalMs = Math.min(cooldownMs, staleMs);
 
-        // 1. 在线 SSH 主机纳入定时静默配额刷新（即使本机无 OAuth 或未配置本地备用号也独立生效）
+        // 1. 在线 SSH 主机纳入定时静默配额刷新
         const overdueRemoteKeys = onlineSshSessions
           .filter(s => !s.observedAt || nowMs - s.observedAt >= sshRefreshIntervalMs)
           .map(s => s.remoteKey);
@@ -2637,7 +2641,7 @@ async function run() {
           await probeOverdueRemoteSessions(overdueRemoteKeys);
         }
 
-        if (autoIntervalDue && tasks.list().some(t => t.state === 'running')) return;
+        if (!autoIntervalDue || tasks.list().some(t => t.state === 'running')) return;
         const index = await accountsManager.loadIndex();
         const enabledSummaries = index.accounts.filter(acc => !acc.disabled);
         if (enabledSummaries.length === 0) return;
@@ -2666,26 +2670,13 @@ async function run() {
           });
           const lastUpdated = saved.quota?.last_updated ?? 0;
 
-          // Pre-expiry Last-Mile Snap: refresh standby account silently shortly before its harvested access token expires.
-          if (!hasLocalOAuthClient && !isActive && !isRemoteActive) {
-            const exp = saved.token?.expiry_timestamp;
-            const hasValidAccess = Boolean(saved.token?.access_token && saved.token.access_token !== 'pending_refresh');
-            const ttl = typeof exp === 'number' && Number.isFinite(exp) ? exp - nowSec : -1;
-            const snapKey = `${saved.id}:${exp}`;
-            if (hasValidAccess && ttl >= 315 && ttl <= 420 && nowSec - lastUpdated >= 300 && !preExpirySnapFired.has(snapKey)) {
-              if (preExpirySnapFired.size > 500) preExpirySnapFired.clear();
-              preExpirySnapFired.add(snapKey);
-              void accountsManager.refreshQuota(saved.id).catch(() => {});
-            }
-          }
-
-          if (autoIntervalDue && standbyStatus.canBackgroundRefresh) {
+          if (standbyStatus.canBackgroundRefresh) {
             if (!lastUpdated || nowSec - lastUpdated >= intervalSec) {
               hasOverdueAccount = true;
             }
           }
         }
-        if (!autoIntervalDue || !hasOverdueAccount || stopping) return;
+        if (!hasOverdueAccount || stopping) return;
         if (tasks.list().some(t => t.state === 'running')) return;
         lastAutoQuotaRefreshStartAt = Date.now();
         lastAutoQuotaRefreshIntervalMinutes = minutes;

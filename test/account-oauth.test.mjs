@@ -46,12 +46,19 @@ test('OAuth client ID and secret getters support dynamic environment overrides w
   assert.ok(cid.includes('.apps.googleusercontent.com'));
 });
 
-test('P1-18: CodedAccountError 保留业务错误语义，中英文凭据就绪度与 403/#3501 保持兼容', async t => {
+test('P1-18: CodedAccountError 保留业务错误语义，account-cloud 彻底收口仅保留 OAuth Client 读取器，中英文凭据就绪度保持兼容', async t => {
   const { CodedAccountError, accountErrorCode, accountCredentialReadiness } = await import('../dist/account-quota.js');
-  const { fetchCloudQuotaForAccount } = await import('../dist/account-cloud.js');
+  const accountCloud = await import('../dist/account-cloud.js');
   const { bt, setActiveLocale, getActiveLocale } = await import('../dist/i18n.js');
   const prevLocale = getActiveLocale();
   t.after(() => setActiveLocale(prevLocale));
+
+  assert.equal('fetchCloudQuotaForAccount' in accountCloud, false);
+  assert.equal('QUOTA_API_ENDPOINTS' in accountCloud, false);
+  assert.equal('QUOTA_SUMMARY_ENDPOINTS' in accountCloud, false);
+  assert.equal('CLOUD_CODE_LOAD_PROJECT_ENDPOINTS' in accountCloud, false);
+  assert.equal(typeof accountCloud.getGoogleClientId, 'function');
+  assert.equal(typeof accountCloud.getGoogleClientSecret, 'function');
 
   const account = {
     id: 'oauth-p118',
@@ -71,20 +78,9 @@ test('P1-18: CodedAccountError 保留业务错误语义，中英文凭据就绪�
     last_used: 1000,
   };
 
-  setActiveLocale('en');
-  await assert.rejects(
-    fetchCloudQuotaForAccount({
-      account: structuredClone(account),
-      fetchImpl: async url => {
-        assert.equal(url, 'https://oauth2.googleapis.com/token');
-        return Response.json({ access_token: 'fresh-access', expires_in: 3600 });
-      },
-      onTokenRefreshed: async () => {
-        throw new CodedAccountError('removed_stop_refresh', bt('accounts.err.removed_stop_refresh'));
-      },
-    }),
-    err => accountErrorCode(err) === 'removed_stop_refresh' && err.message === bt('accounts.err.removed_stop_refresh')
-  );
+  const coded = new CodedAccountError('removed_stop_refresh', bt('accounts.err.removed_stop_refresh'));
+  assert.equal(accountErrorCode(coded), 'removed_stop_refresh');
+  assert.equal(coded.message, bt('accounts.err.removed_stop_refresh'));
 
   const login = new GoogleAccountLogin(
     async () => {

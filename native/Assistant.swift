@@ -1737,6 +1737,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     @discardableResult
     func triggerResetOverdueRefreshIfNeeded(for account: [String: Any], now: Date = Date()) -> Bool {
         guard !quitting, reachable, !quotaRefreshing, pendingAccountTaskId == nil else { return false }
+        let minutes = configuration?.value.quotaRefreshMinutes ?? 0
+        guard [5, 10, 15, 30, 60].contains(minutes) else { return false }
         guard isEligibleForAutoQuotaRefresh(account) else { return false }
         guard let id = account["id"] as? String, !id.isEmpty, !refreshingAccountIds.contains(id) else { return false }
         let signature = QuotaPresentation.contract(account).overdueResetSignature(at: now)
@@ -1799,8 +1801,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             pendingAutoQuotaRefresh = false
         }
 
-        // 当任意启用账号出现“重置时间已过”窗口（刚重新进入 5h / 7d 计时周期）且处于可见刷新场景或开启了自动刷新时，主动纠偏单账号配额
-        let shouldAutoCorrectOverdueReset = autoEnabled || menuTracking || isMenuPanelShown || (contentVisible && currentPage <= 1)
+        // 当任意启用账号出现“重置时间已过”窗口（刚重新进入 5h / 7d 计时周期）且开启了自动刷新时，主动纠偏单账号配额
+        let shouldAutoCorrectOverdueReset = autoEnabled
         if shouldAutoCorrectOverdueReset && !cachedAccounts.isEmpty {
             for acc in cachedAccounts {
                 if triggerResetOverdueRefreshIfNeeded(for: acc, now: now) {

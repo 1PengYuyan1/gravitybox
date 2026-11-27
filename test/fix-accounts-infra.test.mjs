@@ -293,26 +293,28 @@ test('C1-04: refreshQuota failure branches honor expectedRefresh fence and do no
   };
   await mgr.saveAccount(acc);
 
-  let releaseFetch;
-  const fetchStarted = new Promise(resolve => {
-    releaseFetch = resolve;
+  let releaseProbe;
+  let probeStarted = new Promise(resolve => {
+    releaseProbe = resolve;
   });
   let triggerFail;
-  const hangPromise = new Promise((_, reject) => {
+  let hangPromise = new Promise((_, reject) => {
     triggerFail = reject;
   });
 
-  const slowFetch = async () => {
-    releaseFetch();
-    return await hangPromise;
-  };
+  const liveMgr = new AccountsManager(stateDir, {
+    probeLiveOnce: async () => {
+      releaseProbe();
+      return await hangPromise;
+    },
+  });
 
-  // 场景 A: 普通 fetch 失败（refresh_failed）期间并发更新凭据
-  const refreshPromise = mgr.refreshQuota(acc.id, slowFetch);
-  await fetchStarted;
+  // 场景 A: probeLiveOnce 失败期间并发更新凭据
+  const refreshPromise = liveMgr.refreshQuota(acc.id);
+  await probeStarted;
 
   // 在旧刷新挂起期间，用户重新授权写入新 refresh_token
-  await mgr.upsertAccount({
+  await liveMgr.upsertAccount({
     email: 'fence@example.test',
     refreshToken: '1//rt-new',
     accessToken: 'ya29.new',
@@ -323,7 +325,7 @@ test('C1-04: refreshQuota failure branches honor expectedRefresh fence and do no
   triggerFail(new Error('invalid_grant stale token'));
   await assert.rejects(() => refreshPromise);
 
-  const afterDisk = await mgr.getAccount(acc.id);
+  const afterDisk = await liveMgr.getAccount(acc.id);
   assert.equal(afterDisk.token.refresh_token, '1//rt-new');
   assert.equal(afterDisk.quota_refresh_error, null, '旧刷新失败不得污染新授权账号报错');
   assert.equal(afterDisk.quota.models.length, 1, '旧刷新失败不得清空新授权账号历史配额');
@@ -333,13 +335,12 @@ test('C1-04: refreshQuota failure branches honor expectedRefresh fence and do no
   const authEntered = new Promise(resolve => { releaseAuth = resolve; });
   let triggerAuthFail;
   const authHang = new Promise((_, reject) => { triggerAuthFail = reject; });
-  mgr.resolveProviderContext = async () => {
-    releaseAuth();
-    return await authHang;
-  };
-  const authRefreshPromise = mgr.refreshQuota(acc.id, async () => Response.json({}));
+  releaseProbe = releaseAuth;
+  hangPromise = authHang;
+  liveMgr.invalidateRuntimeCaches();
+  const authRefreshPromise = liveMgr.refreshQuota(acc.id);
   await authEntered;
-  await mgr.upsertAccount({
+  await liveMgr.upsertAccount({
     email: 'fence@example.test',
     refreshToken: '1//rt-newest',
     accessToken: 'ya29.newest',
@@ -347,7 +348,7 @@ test('C1-04: refreshQuota failure branches honor expectedRefresh fence and do no
   });
   triggerAuthFail(new CloudQuotaAuthorityError('stale authority failure'));
   await assert.rejects(() => authRefreshPromise, /stale authority failure/);
-  const afterAuthDisk = await mgr.getAccount(acc.id);
+  const afterAuthDisk = await liveMgr.getAccount(acc.id);
   assert.equal(afterAuthDisk.token.refresh_token, '1//rt-newest');
   assert.equal(afterAuthDisk.quota_refresh_error, null);
   assert.equal(afterAuthDisk.quota.models.length, 1, '旧刷新 CloudQuotaAuthorityError 不得清空新授权账号配额');
@@ -1630,53 +1631,32 @@ test('活跃桌面 ULTRA 账号因 5h 过期或 summary 失败回退云端且云
   };
   await mgr.saveAccount(acc);
 
-  const cloudTransport = async (url) => {
-    const u = String(url);
-    if (u.includes('loadCodeAssist')) {
-      return Response.json({
-        cloudaicompanionProject: 'proj-ultra',
-        currentTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
-      });
-    }
-    if (u.includes('fetchAvailableModels')) {
-      return Response.json({
-        models: {
-          'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 1.0, resetTime: future5h } },
-        },
-      });
-    }
-    return Response.json({
-      groups: [
-        {
-          displayName: 'Gemini Models',
-          buckets: [
-            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 1.0, resetTime: future5h },
-            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.75, resetTime: future7d },
-          ],
-        },
-      ],
-    });
+  let cloudCalled = false;
+  const cloudTransport = async () => {
+    cloudCalled = true;
+    throw new Error('unexpected cloud fallback');
   };
 
-  // Case A: hasExpiredLiveWindow 触发完整云端回退，云端返回 Antigravity Starter Quota
+  // Case A: hasExpiredLiveWindow 不得再触发云端回退，保持 live 来源与 ULTRA 套餐
   currentLiveMode = 'expired_window';
   const afterExpiredFallback = await mgr.refreshQuota(acc.id, cloudTransport);
-  assert.equal(afterExpiredFallback.quota?.source, 'cloud');
-  assert.equal(afterExpiredFallback.quota?.refresh_state?.complete, true);
-  assert.equal(afterExpiredFallback.quota?.subscription_tier, 'ULTRA', 'hasExpiredLiveWindow 云端回退时必须受 live ULTRA 保护');
+  assert.equal(cloudCalled, false, '5h 过期不得回退云端接口');
+  assert.equal(afterExpiredFallback.quota?.source, 'live');
+  assert.equal(afterExpiredFallback.quota?.subscription_tier, 'ULTRA');
   assert.equal(mgr.getAccountQuotaOverview(afterExpiredFallback).subscriptionTier, 'ULTRA');
 
-  // 即使在此前某次意外落盘曾写成 Starter/Free，只要本轮 live 实证 ULTRA，下一次云端回退也应自愈锚定为 ULTRA
+  // 即使在此前某次意外落盘曾写成 Starter/Free，只要本轮 live 实证 ULTRA，刷新后也应自愈锚定为 ULTRA 且不走云端
   const polluted = await mgr.getAccount(acc.id);
   polluted.quota = { ...polluted.quota, subscription_tier: 'Antigravity Starter Quota' };
   await mgr.saveAccount(polluted);
 
-  // Case B: liveSummaryFailed 触发云端回退
+  // Case B: liveSummaryFailed 不得触发云端回退，保留 carryover 并以本轮 live ULTRA 覆盖残留 Starter
   mgr.invalidateRuntimeCaches();
   currentLiveMode = 'summary_failed';
   const afterSummaryFallback = await mgr.refreshQuota(acc.id, cloudTransport);
-  assert.equal(afterSummaryFallback.quota?.source, 'cloud');
-  assert.equal(afterSummaryFallback.quota?.subscription_tier, 'ULTRA', 'liveSummaryFailed 云端回退时必须以本轮 live ULTRA 覆盖残留 Starter');
+  assert.equal(cloudCalled, false, 'live summary 失败不得回退云端接口');
+  assert.equal(afterSummaryFallback.quota?.source, 'live');
+  assert.equal(afterSummaryFallback.quota?.subscription_tier, 'ULTRA', 'liveSummaryFailed 时必须以本轮 live ULTRA 覆盖残留 Starter');
   assert.equal(mgr.getAccountQuotaOverview(afterSummaryFallback).subscriptionTier, 'ULTRA');
 });
 

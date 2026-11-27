@@ -82,7 +82,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         launchAntigravityOnStartSwitch.setAccessibilityLabel(L10n.t("settings.launch_antigravity.title", fallback: "启动时自动打开 Antigravity"))
 
         refresh.addItems(withTitles: [
-            L10n.t("settings.refresh.manual", fallback: "手动刷新"),
+            L10n.t("settings.refresh.manual", fallback: "仅手动"),
             L10n.t("settings.refresh.5m", fallback: "每 5 分钟"),
             L10n.t("settings.refresh.10m", fallback: "每 10 分钟"),
             L10n.t("settings.refresh.15m", fallback: "每 15 分钟"),
@@ -223,7 +223,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         for child in enhanceGroup.arrangedSubviews { fillWidth(child, in: enhanceGroup) }
 
         let dataSyncGroup = vertical([
-            settingRow(icon: "timer", tint: Design.blue, title: L10n.t("settings.refresh.title", fallback: "配额刷新间隔"), subtitle: L10n.t("settings.refresh.subtitle", fallback: "定时刷新本机与 SSH 在线账号配额；备用账号令牌过期后需切换更新"), control: refresh),
+            settingRow(icon: "timer", tint: Design.blue, title: L10n.t("settings.refresh.title", fallback: "配额刷新间隔"), subtitle: L10n.t("settings.refresh.subtitle", fallback: "仅读本机与 SSH 在线官方进程，不直连云端；仅手动时零后台刷新，备用号切换后更新"), control: refresh),
             divider(),
             settingRow(icon: "tag", tint: Design.blue, title: L10n.t("settings.pricing_sync.title", fallback: "自动更新价格基准"), subtitle: L10n.t("settings.pricing_sync.subtitle", fallback: "自动同步公开模型费率，每 24 小时检查一次"), control: pricingControlGroup),
             divider(),
@@ -707,7 +707,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         launchAntigravityOnStartSwitch.setAccessibilityLabel(L10n.t("settings.launch_antigravity.title", fallback: "启动时自动打开 Antigravity"))
         if (refresh.cell as? DesignPopUpCell)?.isTrackingMenu != true {
             let refreshTitles = [
-                L10n.t("settings.refresh.manual", fallback: "手动刷新"),
+                L10n.t("settings.refresh.manual", fallback: "仅手动"),
                 L10n.t("settings.refresh.5m", fallback: "每 5 分钟"),
                 L10n.t("settings.refresh.10m", fallback: "每 10 分钟"),
                 L10n.t("settings.refresh.15m", fallback: "每 15 分钟"),

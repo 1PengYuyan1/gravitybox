@@ -1865,7 +1865,6 @@ export function computeStandbyRefreshStatus(
   },
 ): StandbyRefreshStatus {
   const nowMs = options.nowMs ?? Date.now();
-  const nowSec = nowMs / 1000;
   const hasLocalOAuthClient = Boolean(options.hasLocalOAuthClient);
   const rawLastUpdated = account?.quota?.last_updated ?? (account as AccountSummary | null | undefined)?.quota_last_updated ?? null;
   const lastSampledAt = typeof rawLastUpdated === 'number' && Number.isFinite(rawLastUpdated) && rawLastUpdated > 0
@@ -1876,25 +1875,6 @@ export function computeStandbyRefreshStatus(
   if (options.isActive === true || options.isRemoteActive === true) {
     return {
       mode: 'live_active',
-      hasLocalOAuthClient,
-      canBackgroundRefresh: true,
-      lastSampledAt,
-      nextResetAt,
-      cooldownElapsedFamilies: [],
-    };
-  }
-
-  const token = (account as Account | null | undefined)?.token;
-  const hasValidAccessToken = Boolean(
-    token?.access_token
-    && token.access_token !== 'pending_refresh'
-    && typeof token.expiry_timestamp === 'number'
-    && Number.isFinite(token.expiry_timestamp)
-    && token.expiry_timestamp - nowSec >= 300,
-  );
-  if (hasLocalOAuthClient || hasValidAccessToken) {
-    return {
-      mode: 'cloud_auto',
       hasLocalOAuthClient,
       canBackgroundRefresh: true,
       lastSampledAt,
