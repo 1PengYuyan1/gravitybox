@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   WeeklyQuotaSnapshotStore,
   buildHintFromAttribution,
@@ -156,6 +156,8 @@ function makeEvent({
   model = 'gemini-3.8-flash',
   modelDisplayName,
   timestampSec,
+  ttftSeconds,
+  streamingDurationSeconds,
   inputTokens = 1000,
   outputTokens = 200,
   cachedTokens = 0,
@@ -178,6 +180,8 @@ function makeEvent({
     cached_tokens: cachedTokens,
     total_tokens: totalTokens ?? (inputTokens + outputTokens + cachedTokens),
     timestamp_seconds: timestampSec,
+    ...(typeof ttftSeconds === 'number' ? { ttft_seconds: ttftSeconds } : {}),
+    ...(typeof streamingDurationSeconds === 'number' ? { streaming_duration_seconds: streamingDurationSeconds } : {}),
     account_id: accountId ?? undefined,
     account_email: accountEmail ?? undefined,
     environment_kind: environmentKind,
@@ -581,6 +585,261 @@ test('>=3 样本启用加权 P70 突发裁剪（溢出诚实入 unobservedMixedU
   });
 });
 
+test('服务端批结算平台期、高频阶梯二次入账、长流式持续时间与防漏报对照', async () => {
+  await withNoNetworkFetch(async () => {
+    // 场景 1：服务端 5 分钟平台期批结算延迟（本地调用在扣额前 133s 发起并结束，超出旧 90s 缓冲）
+    const s1Start = 1_795_100_000;
+    const s1Res = computeAccountWeeklyAttribution({
+      accountId: 'acc-lag',
+      email: 'lag@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'lag@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: s1Start,
+              resetTimeSec: s1Start + WEEK_SEC,
+              resetTimeIso: new Date((s1Start + WEEK_SEC) * 1000).toISOString(),
+              tier: 'ULTRA',
+              points: [
+                { at: s1Start + 100, lastSeenAt: s1Start + 400, remaining: 1.0, source: 'cloud' },
+                { at: s1Start + 430, lastSeenAt: s1Start + 430, remaining: 0.9937, source: 'cloud' },
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({
+          accountId: 'acc-lag',
+          accountEmail: 'lag@example.invalid',
+          model: 'claude-opus-5-5',
+          timestampSec: s1Start + 297,
+          estimatedUsd: 0.25,
+        }),
+      ],
+      nowSec: s1Start + 450,
+    });
+    assert.equal(s1Res.pools[0].confirmedOtherUsedPct, 0);
+    assert.equal(s1Res.pools[0].observedLocalUsedPct, 0.6);
+    assert.equal(s1Res.pools[0].unobservedMixedUsedPct, 0);
+    assert.equal(s1Res.hasConfirmedOther, false);
+    assertSumConserved(s1Res.pools[0]);
+
+    // 场景 2：高频 1～4 秒阶梯二次入账 + 突发 USD 结转不误触发 1.8× 裁剪
+    const s2W1Start = 1_795_200_000;
+    const s2W1Reset = s2W1Start + WEEK_SEC;
+    const s2W2Start = s2W1Reset;
+    const s2W2Reset = s2W2Start + WEEK_SEC;
+    const s2Res = computeAccountWeeklyAttribution({
+      accountId: 'acc-stagger',
+      email: 'stagger@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'stagger@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [
+              {
+                cycleStartSec: s2W1Start,
+                resetTimeSec: s2W1Reset,
+                resetTimeIso: new Date(s2W1Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: s2W1Start + 100, lastSeenAt: s2W1Start + 100, remaining: 1.00, source: 'cloud' },
+                  { at: s2W1Start + 300, lastSeenAt: s2W1Start + 300, remaining: 0.99, source: 'cloud' },
+                  { at: s2W1Start + 500, lastSeenAt: s2W1Start + 500, remaining: 0.98, source: 'cloud' },
+                  { at: s2W1Start + 700, lastSeenAt: s2W1Start + 700, remaining: 0.97, source: 'cloud' },
+                ],
+              },
+              {
+                cycleStartSec: s2W2Start,
+                resetTimeSec: s2W2Reset,
+                resetTimeIso: new Date(s2W2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: s2W2Start + 80, lastSeenAt: s2W2Start + 80, remaining: 1.000, source: 'cloud' },
+                  { at: s2W2Start + 100, lastSeenAt: s2W2Start + 100, remaining: 0.995, source: 'cloud' },
+                  { at: s2W2Start + 102, lastSeenAt: s2W2Start + 102, remaining: 0.983, source: 'cloud' },
+                  { at: s2W2Start + 104, lastSeenAt: s2W2Start + 104, remaining: 0.973, source: 'cloud' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-stagger', accountEmail: 'stagger@example.invalid', timestampSec: s2W1Start + 200, estimatedUsd: 1.0 }),
+        makeEvent({ accountId: 'acc-stagger', accountEmail: 'stagger@example.invalid', timestampSec: s2W1Start + 400, estimatedUsd: 1.0 }),
+        makeEvent({ accountId: 'acc-stagger', accountEmail: 'stagger@example.invalid', timestampSec: s2W1Start + 600, estimatedUsd: 1.0 }),
+        makeEvent({ accountId: 'acc-stagger', accountEmail: 'stagger@example.invalid', timestampSec: s2W2Start + 90, estimatedUsd: 3.0 }),
+      ],
+      nowSec: s2W2Start + 120,
+      includeHistory: true,
+    });
+    const s2Pool = s2Res.pools[0];
+    assert.equal(s2Pool.usdPer1Pct, 1);
+    assert.equal(s2Pool.totalUsedPct, 2.7);
+    assert.equal(s2Pool.observedLocalUsedPct, 2.7);
+    assert.equal(s2Pool.confirmedOtherUsedPct, 0);
+    assert.equal(s2Pool.unobservedMixedUsedPct, 0);
+    assert.equal(s2Res.hasConfirmedOther, false);
+    assertSumConserved(s2Pool);
+
+    // 场景 3：330s 长流式/思考推理时长区间重叠匹配（发起于 380s 前、结束于扣额前 50s）
+    const s3Start = 1_795_300_000;
+    const s3Res = computeAccountWeeklyAttribution({
+      accountId: 'acc-stream',
+      email: 'stream@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'stream@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: s3Start,
+              resetTimeSec: s3Start + WEEK_SEC,
+              resetTimeIso: new Date((s3Start + WEEK_SEC) * 1000).toISOString(),
+              tier: 'ULTRA',
+              points: [
+                { at: s3Start + 500, lastSeenAt: s3Start + 550, remaining: 1.00, source: 'cloud' },
+                { at: s3Start + 580, lastSeenAt: s3Start + 580, remaining: 0.99, source: 'cloud' },
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({
+          accountId: 'acc-stream',
+          accountEmail: 'stream@example.invalid',
+          timestampSec: s3Start + 200,
+          ttftSeconds: 30,
+          streamingDurationSeconds: 300,
+          estimatedUsd: 4.0,
+        }),
+      ],
+      nowSec: s3Start + 600,
+    });
+    assert.equal(s3Res.pools[0].confirmedOtherUsedPct, 0);
+    assert.equal(s3Res.pools[0].observedLocalUsedPct, 1);
+    assert.equal(s3Res.pools[0].unobservedMixedUsedPct, 0);
+    assert.equal(s3Res.hasConfirmedOther, false);
+    assertSumConserved(s3Res.pools[0]);
+
+    // 场景 4(a)：防漏报对照 — 本地调用结束并静默 10 分钟后发生掉额 -> 仍准确判为其他端
+    const s4Start = 1_795_400_000;
+    const s4OtherRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-true-other',
+      email: 'true-other@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'true-other@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: s4Start,
+              resetTimeSec: s4Start + WEEK_SEC,
+              resetTimeIso: new Date((s4Start + WEEK_SEC) * 1000).toISOString(),
+              tier: 'ULTRA',
+              points: [
+                { at: s4Start + 90, lastSeenAt: s4Start + 700, remaining: 1.00, source: 'cloud' },
+                { at: s4Start + 730, lastSeenAt: s4Start + 730, remaining: 0.95, source: 'cloud' },
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-true-other', accountEmail: 'true-other@example.invalid', timestampSec: s4Start + 100, estimatedUsd: 1.0 }),
+      ],
+      nowSec: s4Start + 750,
+    });
+    assert.equal(s4OtherRes.pools[0].observedLocalUsedPct, 0);
+    assert.equal(s4OtherRes.pools[0].confirmedOtherUsedPct, 5);
+    assert.equal(s4OtherRes.hasConfirmedOther, true);
+    assertSumConserved(s4OtherRes.pools[0]);
+
+    // 场景 4(b)：防混合大额误归本地 — 本地仅 $0.5 并在 +100 扣 0.5%，紧邻 +160 突发掉额 15% 不得虚增 observedLocalUsedPct
+    const s4MixW1 = 1_795_500_000;
+    const s4MixW1Reset = s4MixW1 + WEEK_SEC;
+    const s4MixW2 = s4MixW1Reset;
+    const s4MixW2Reset = s4MixW2 + WEEK_SEC;
+    const s4MixRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-mixed-spike',
+      email: 'mixed-spike@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'mixed-spike@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'ULTRA',
+            cycles: [
+              {
+                cycleStartSec: s4MixW1,
+                resetTimeSec: s4MixW1Reset,
+                resetTimeIso: new Date(s4MixW1Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: s4MixW1 + 100, lastSeenAt: s4MixW1 + 100, remaining: 1.00, source: 'cloud' },
+                  { at: s4MixW1 + 300, lastSeenAt: s4MixW1 + 300, remaining: 0.99, source: 'cloud' },
+                  { at: s4MixW1 + 500, lastSeenAt: s4MixW1 + 500, remaining: 0.98, source: 'cloud' },
+                  { at: s4MixW1 + 700, lastSeenAt: s4MixW1 + 700, remaining: 0.97, source: 'cloud' },
+                ],
+              },
+              {
+                cycleStartSec: s4MixW2,
+                resetTimeSec: s4MixW2Reset,
+                resetTimeIso: new Date(s4MixW2Reset * 1000).toISOString(),
+                tier: 'ULTRA',
+                points: [
+                  { at: s4MixW2 + 80, lastSeenAt: s4MixW2 + 80, remaining: 1.000, source: 'cloud' },
+                  { at: s4MixW2 + 100, lastSeenAt: s4MixW2 + 100, remaining: 0.995, source: 'cloud' },
+                  { at: s4MixW2 + 160, lastSeenAt: s4MixW2 + 160, remaining: 0.845, source: 'cloud' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-mixed-spike', accountEmail: 'mixed-spike@example.invalid', timestampSec: s4MixW1 + 200, estimatedUsd: 1.0 }),
+        makeEvent({ accountId: 'acc-mixed-spike', accountEmail: 'mixed-spike@example.invalid', timestampSec: s4MixW1 + 400, estimatedUsd: 1.0 }),
+        makeEvent({ accountId: 'acc-mixed-spike', accountEmail: 'mixed-spike@example.invalid', timestampSec: s4MixW1 + 600, estimatedUsd: 1.0 }),
+        makeEvent({ accountId: 'acc-mixed-spike', accountEmail: 'mixed-spike@example.invalid', timestampSec: s4MixW2 + 90, estimatedUsd: 0.5 }),
+      ],
+      nowSec: s4MixW2 + 180,
+      includeHistory: true,
+    });
+    const s4MixPool = s4MixRes.pools[0];
+    assert.equal(s4MixPool.totalUsedPct, 15.5);
+    assert.equal(s4MixPool.observedLocalUsedPct, 0.5);
+    assert.equal(s4MixPool.unobservedMixedUsedPct, 15);
+    assert.equal(s4MixPool.confirmedOtherUsedPct, 0);
+    assertSumConserved(s4MixPool);
+  });
+});
+
 test('Orchestrator 元模型彻底过滤、SSH 同邮箱合并与异邮箱/合成库隔离', async () => {
   await withNoNetworkFetch(async () => {
     assert.equal(mapModelToWeeklyPool({ model: 'gemini-pro-orchestrator' }), null);
@@ -655,6 +914,8 @@ test('UsageLedger.range 与 getEventsWithCostsInRange 只读查询绝不写脏 u
       cached_tokens: 0,
       total_tokens: 1_200_000,
       timestamp_seconds: ts,
+      ttft_seconds: 12.5,
+      streaming_duration_seconds: 185.25,
       environment_kind: 'local',
       environment_id: 'local',
     }]);
@@ -664,6 +925,8 @@ test('UsageLedger.range 与 getEventsWithCostsInRange 只读查询绝不写脏 u
     assert.equal(rows.length, 1);
     assert.equal(rows[0].priced, true);
     assert.ok(rows[0].estimated_usd > 0);
+    assert.equal(rows[0].ttft_seconds, 12.5);
+    assert.equal(rows[0].streaming_duration_seconds, 185.25);
     assert.equal(existsSync(join(stateDir, 'usage-rate-locks.json')), false, '只读归因查库不得写脏 usage-rate-locks.json');
   });
 });
@@ -843,4 +1106,522 @@ test('dist/main.js IPC 集成：weekly_quota_usage、热路径 O(1) hint 与 acc
     await stopBackendChild(child);
     assert.equal(stderr, '');
   });
+});
+
+test('未激活满额池锚点(lastFullObservedAt)持久化、新周期基线注入、防误注长盲区与删号清除', async t => {
+  await withTempDir(t, async stateDir => {
+    await withNoNetworkFetch(async () => {
+      const store = new WeeklyQuotaSnapshotStore(stateDir);
+      await store.load();
+      const hints = [];
+      store.setOnHintDirty(email => hints.push(email));
+
+      const t0 = 1_796_000_000;
+      const resetSec = t0 + 40 + WEEK_SEC;
+
+      // 1. 连续记录未激活满额池 (remaining=1, resetTime="")：应保留 lastFullObservedAt 但不触发 onHintDirty 也不产空池
+      const makeUntouchedFull = obs => makeWeeklyQuota({
+        observedAtSec: obs,
+        tier: 'ULTRA',
+        source: 'live',
+        claudeWeekly: { remaining: 1.0, resetTime: '', source: 'live', observedAtSec: obs },
+      });
+      assert.equal(store.recordQuotaSnapshot({ email: 'Infinite@Example.Invalid', quota: makeUntouchedFull(t0), observedAtSec: t0 }), true);
+      assert.equal(store.recordQuotaSnapshot({ email: 'infinite@example.invalid', quota: makeUntouchedFull(t0), observedAtSec: t0 }), false);
+      assert.equal(store.recordQuotaSnapshot({ email: 'infinite@example.invalid', quota: makeUntouchedFull(t0 + 20), observedAtSec: t0 + 20 }), true);
+      assert.deepEqual(hints, [], '记录未激活满额锚点不得触发 onHintDirty');
+
+      // 无有效周期时不产生幽灵空池卡片
+      const beforeActivationAttr = computeAccountWeeklyAttribution({
+        accountId: 'acc-inf',
+        email: 'infinite@example.invalid',
+        tier: 'ULTRA',
+        snapshotStore: store,
+        events: [],
+        nowSec: t0 + 25,
+      });
+      assert.equal(beforeActivationAttr.pools.length, 0);
+
+      // 落盘重载后 lastFullObservedAt 仍完整保留
+      await store.flush();
+      const reloaded = new WeeklyQuotaSnapshotStore(stateDir);
+      await reloaded.load();
+      assert.equal(reloaded.getAccountRecord('infinite@example.invalid')?.pools.claude?.lastFullObservedAt, t0 + 20);
+
+      // 2. 35s 后激活周期：首次观测到有效 resetTime 且 remaining=0.974 -> 自动注入 remaining=1 基线点并清除 lastFullObservedAt
+      const tActivateObs = t0 + 55;
+      const cycleStartSec = resetSec - WEEK_SEC; // t0 + 40
+      assert.equal(
+        reloaded.recordQuotaSnapshot({
+          email: 'infinite@example.invalid',
+          quota: makeWeeklyQuota({
+            observedAtSec: tActivateObs,
+            tier: 'ULTRA',
+            source: 'live',
+            claudeWeekly: { remaining: 0.974, resetTimeSec: resetSec, source: 'live', observedAtSec: tActivateObs },
+          }),
+          observedAtSec: tActivateObs,
+        }),
+        true
+      );
+      const afterRec = reloaded.getAccountRecord('infinite@example.invalid')?.pools.claude;
+      assert.equal(afterRec?.lastFullObservedAt, undefined);
+      assert.equal(afterRec?.cycles.length, 1);
+      assert.deepEqual(
+        afterRec?.cycles[0]?.points.map(p => ({ at: p.at, rem: p.remaining })),
+        [
+          { at: t0 + 20, rem: 1 },
+          { at: tActivateObs, rem: 0.974 },
+        ]
+      );
+
+      // 激活首条请求在 cycleStartSec 前 7s 发起、耗时 7.5s 结算 -> 必须完整计入 localRequests & observedLocalUsedPct
+      const attrAfterActivation = computeAccountWeeklyAttribution({
+        accountId: 'acc-inf',
+        email: 'infinite@example.invalid',
+        tier: 'ULTRA',
+        snapshotStore: reloaded,
+        events: [
+          makeEvent({
+            accountId: 'acc-inf',
+            accountEmail: 'infinite@example.invalid',
+            model: 'claude-sonnet-5-5',
+            timestampSec: cycleStartSec - 7,
+            ttftSeconds: 1.5,
+            streamingDurationSeconds: 6.0,
+            estimatedUsd: 0.518,
+          }),
+        ],
+        nowSec: tActivateObs + 5,
+      });
+      const claudePool = attrAfterActivation.pools[0];
+      assert.equal(claudePool.totalUsedPct, 2.6);
+      assert.equal(claudePool.observedLocalUsedPct, 2.6);
+      assert.equal(claudePool.confirmedOtherUsedPct, 0);
+      assert.equal(claudePool.unobservedMixedUsedPct, 0);
+      assert.equal(claudePool.localRequests, 1);
+      assert.equal(claudePool.localUsd, 0.518);
+      assert.equal(claudePool.confidence, 'high');
+      assertSumConserved(claudePool);
+
+      // 3. 对照：满额锚点距激活超过 SHORT_GAP_SEC (25分钟前) 时不注入近距基线，且长盲区仍诚实归混合
+      const staleAnchorStore = new WeeklyQuotaSnapshotStore(join(stateDir, 'stale-anchor'));
+      const tFar = t0 - 1500;
+      staleAnchorStore.recordQuotaSnapshot({
+        email: 'far@example.invalid',
+        quota: makeWeeklyQuota({
+          observedAtSec: tFar,
+          tier: 'ULTRA',
+          claudeWeekly: { remaining: 1.0, resetTime: '', observedAtSec: tFar },
+        }),
+        observedAtSec: tFar,
+      });
+      const tFarActivate = t0 + 1200;
+      const farReset = t0 + WEEK_SEC;
+      staleAnchorStore.recordQuotaSnapshot({
+        email: 'far@example.invalid',
+        quota: makeWeeklyQuota({
+          observedAtSec: tFarActivate,
+          tier: 'ULTRA',
+          claudeWeekly: { remaining: 0.90, resetTimeSec: farReset, observedAtSec: tFarActivate },
+        }),
+        observedAtSec: tFarActivate,
+      });
+      const farRec = staleAnchorStore.getAccountRecord('far@example.invalid')?.pools.claude;
+      assert.equal(farRec?.cycles[0]?.points.length, 1);
+      const farAttr = computeAccountWeeklyAttribution({
+        accountId: 'acc-far',
+        email: 'far@example.invalid',
+        tier: 'ULTRA',
+        snapshotStore: staleAnchorStore,
+        events: [
+          makeEvent({
+            accountId: 'acc-far',
+            accountEmail: 'far@example.invalid',
+            model: 'claude-opus-5-5',
+            timestampSec: t0 + 300,
+            estimatedUsd: 2.0,
+          }),
+        ],
+        nowSec: tFarActivate + 10,
+      });
+      assert.equal(farAttr.pools[0].observedLocalUsedPct, 0);
+      assert.equal(farAttr.pools[0].unobservedMixedUsedPct, 10);
+
+      // 4. liveBucket 新建周期内存分支同步使用 stored.lastFullObservedAt 且 purgeAccount 可彻底清理仅含锚点的账号
+      const anchorOnlyStore = new WeeklyQuotaSnapshotStore(join(stateDir, 'anchor-only'));
+      anchorOnlyStore.recordQuotaSnapshot({
+        email: 'anchor-only@example.invalid',
+        quota: makeUntouchedFull(t0),
+        observedAtSec: t0,
+      });
+      const liveAttr = computeAccountWeeklyAttribution({
+        accountId: 'acc-live-only',
+        email: 'anchor-only@example.invalid',
+        tier: 'ULTRA',
+        snapshotStore: anchorOnlyStore,
+        quota: makeWeeklyQuota({
+          observedAtSec: t0 + 25,
+          tier: 'ULTRA',
+          source: 'live',
+          claudeWeekly: { remaining: 0.98, resetTimeSec: t0 + 10 + WEEK_SEC, source: 'live', observedAtSec: t0 + 25 },
+        }),
+        events: [
+          makeEvent({
+            accountId: 'acc-live-only',
+            accountEmail: 'anchor-only@example.invalid',
+            model: 'claude-opus-5-5',
+            timestampSec: t0 + 15,
+            estimatedUsd: 0.45,
+          }),
+        ],
+        nowSec: t0 + 30,
+      });
+      assert.equal(liveAttr.pools[0].observedLocalUsedPct, 2);
+      assert.equal(liveAttr.pools[0].unobservedMixedUsedPct, 0);
+      await anchorOnlyStore.flush();
+      assert.equal(await anchorOnlyStore.purgeAccount('anchor-only@example.invalid'), true);
+      assert.equal(anchorOnlyStore.getAccountRecord('anchor-only@example.invalid'), null);
+    });
+  });
+});
+
+test('短激活首窗归因(兼容既有首点数据)、countedIndices 防重复计费及防漏报/防洗白对照', async () => {
+  await withNoNetworkFetch(async () => {
+    const cycleStart = 1_795_800_000;
+    const resetSec = cycleStart + WEEK_SEC;
+
+    // 1. 兼容历史无 remaining=1 首点的短激活周期（cycleStart + 33s 首次扣减 2.6%），且验证 pts[1] 不重复计入首条激活请求
+    const shortRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-short-act',
+      email: 'short-act@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'short-act@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: cycleStart,
+              resetTimeSec: resetSec,
+              resetTimeIso: new Date(resetSec * 1000).toISOString(),
+              tier: 'ULTRA',
+              points: [
+                { at: cycleStart + 33, lastSeenAt: cycleStart + 33, remaining: 0.974, source: 'live' },
+                { at: cycleStart + 140, lastSeenAt: cycleStart + 140, remaining: 0.960, source: 'live' },
+              ],
+            }],
+          },
+        },
+      },
+      events: [
+        makeEvent({
+          accountId: 'acc-short-act',
+          accountEmail: 'short-act@example.invalid',
+          model: 'claude-sonnet-5-5',
+          timestampSec: cycleStart - 7,
+          ttftSeconds: 2.0,
+          streamingDurationSeconds: 5.5,
+          estimatedUsd: 0.50,
+        }),
+        makeEvent({
+          accountId: 'acc-short-act',
+          accountEmail: 'short-act@example.invalid',
+          model: 'claude-opus-5-5',
+          timestampSec: cycleStart + 80,
+          estimatedUsd: 0.30,
+        }),
+      ],
+      nowSec: cycleStart + 160,
+    });
+    const pShort = shortRes.pools[0];
+    assert.equal(pShort.totalUsedPct, 4.0);
+    assert.equal(pShort.observedLocalUsedPct, 4.0);
+    assert.equal(pShort.unobservedMixedUsedPct, 0);
+    assert.equal(pShort.confirmedOtherUsedPct, 0);
+    assert.equal(pShort.localRequests, 2);
+    assert.equal(pShort.localUsd, 0.8);
+    assert.equal(pShort.calibrationSamples, 2);
+    assertSumConserved(pShort);
+
+    // 2. 防漏报对照：短激活首窗内 0 本地事件 -> 必须 100% 归确定他端
+    const otherShortRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-short-other',
+      email: 'short-other@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'short-other@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: cycleStart,
+              resetTimeSec: resetSec,
+              resetTimeIso: new Date(resetSec * 1000).toISOString(),
+              tier: 'ULTRA',
+              points: [{ at: cycleStart + 30, lastSeenAt: cycleStart + 30, remaining: 0.95, source: 'live' }],
+            }],
+          },
+        },
+      },
+      events: [],
+      nowSec: cycleStart + 60,
+    });
+    assert.equal(otherShortRes.pools[0].confirmedOtherUsedPct, 5);
+    assert.equal(otherShortRes.pools[0].observedLocalUsedPct, 0);
+    assert.equal(otherShortRes.hasConfirmedOther, true);
+
+    // 3. 防洗白对照：已校准池 (usdPer1Pct = 0.5) 在短激活首窗暴跌 20%，但本地仅 $0.50 -> 突发裁剪精确拦截，溢出 19% 归混合
+    const w1Start = cycleStart - WEEK_SEC;
+    const w1Reset = cycleStart;
+    const spikeShortRes = computeAccountWeeklyAttribution({
+      accountId: 'acc-short-spike',
+      email: 'short-spike@example.invalid',
+      tier: 'PRO',
+      storedAccount: {
+        email: 'short-spike@example.invalid',
+        tier: 'PRO',
+        pools: {
+          gemini: {
+            poolKey: 'gemini',
+            displayName: 'Gemini',
+            tier: 'PRO',
+            cycles: [
+              {
+                cycleStartSec: w1Start,
+                resetTimeSec: w1Reset,
+                resetTimeIso: new Date(w1Reset * 1000).toISOString(),
+                tier: 'PRO',
+                points: [
+                  { at: w1Start + 100, lastSeenAt: w1Start + 100, remaining: 1.00, source: 'cloud' },
+                  { at: w1Start + 300, lastSeenAt: w1Start + 300, remaining: 0.96, source: 'cloud' },
+                  { at: w1Start + 500, lastSeenAt: w1Start + 500, remaining: 0.92, source: 'cloud' },
+                  { at: w1Start + 700, lastSeenAt: w1Start + 700, remaining: 0.88, source: 'cloud' },
+                ],
+              },
+              {
+                cycleStartSec: cycleStart,
+                resetTimeSec: resetSec,
+                resetTimeIso: new Date(resetSec * 1000).toISOString(),
+                tier: 'PRO',
+                points: [
+                  { at: cycleStart + 30, lastSeenAt: cycleStart + 30, remaining: 0.80, source: 'live' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      events: [
+        makeEvent({ accountId: 'acc-short-spike', accountEmail: 'short-spike@example.invalid', timestampSec: w1Start + 200, estimatedUsd: 2.0 }),
+        makeEvent({ accountId: 'acc-short-spike', accountEmail: 'short-spike@example.invalid', timestampSec: w1Start + 400, estimatedUsd: 2.0 }),
+        makeEvent({ accountId: 'acc-short-spike', accountEmail: 'short-spike@example.invalid', timestampSec: w1Start + 600, estimatedUsd: 2.0 }),
+        makeEvent({ accountId: 'acc-short-spike', accountEmail: 'short-spike@example.invalid', timestampSec: cycleStart + 10, estimatedUsd: 0.5 }),
+      ],
+      nowSec: cycleStart + 60,
+      includeHistory: true,
+    });
+    const pSpike = spikeShortRes.pools[0];
+    assert.equal(pSpike.usdPer1Pct, 0.5);
+    assert.equal(pSpike.totalUsedPct, 20);
+    assert.equal(pSpike.observedLocalUsedPct, 1);
+    assert.equal(pSpike.unobservedMixedUsedPct, 19);
+    assert.equal(pSpike.confirmedOtherUsedPct, 0);
+    assertSumConserved(pSpike);
+  });
+});
+
+test('校准样本批结算归并(45s内连续count>0合并、绝不吞并count=0静音点)', async () => {
+  await withNoNetworkFetch(async () => {
+    const cycleStart = 1_795_900_000;
+    const resetSec = cycleStart + WEEK_SEC;
+
+    // 3 组相隔 >120s 的批结算簇：每簇内部先在 +0s 计入 $0.90 仅小扣 0.5% (单独算会畸变成 $1.80/1%)，
+    // 35s 后批结算补扣 3.5% ($0.10) -> 归并后每簇真实费率为 $1.00 / 4.0% = $0.25/1%
+    const points = [{ at: cycleStart + 50, lastSeenAt: cycleStart + 50, remaining: 1.0, source: 'live' }];
+    const events = [];
+    let rem = 1.0;
+    for (let k = 0; k < 3; k += 1) {
+      const base = cycleStart + 100 + k * 300;
+      events.push(makeEvent({ accountId: 'acc-coal', accountEmail: 'coal@example.invalid', model: 'claude-opus-5-5', timestampSec: base - 10, estimatedUsd: 0.90 }));
+      rem -= 0.005;
+      points.push({ at: base, lastSeenAt: base, remaining: Number(rem.toFixed(4)), source: 'live' });
+
+      events.push(makeEvent({ accountId: 'acc-coal', accountEmail: 'coal@example.invalid', model: 'claude-opus-5-5', timestampSec: base + 32, estimatedUsd: 0.10 }));
+      rem -= 0.035;
+      points.push({ at: base + 35, lastSeenAt: base + 35, remaining: Number(rem.toFixed(4)), source: 'live' });
+    }
+    // 紧邻第 3 簇 +25s (<= 45s 归并窗但 count=0) 发生阶梯补扣 2% -> 必须绝不并入校准样本（否则第 3 簇单价会被稀释为 $0.167/1%）
+    rem -= 0.02;
+    points.push({ at: cycleStart + 760, lastSeenAt: cycleStart + 760, remaining: Number(rem.toFixed(4)), source: 'live' });
+    // 再过 >120s 静音期发生 0 本地事件掉额 2% -> 必须绝不并入样本，且准确判为确定他端消耗
+    rem -= 0.02;
+    points.push({ at: cycleStart + 950, lastSeenAt: cycleStart + 950, remaining: Number(rem.toFixed(4)), source: 'live' });
+
+    const res = computeAccountWeeklyAttribution({
+      accountId: 'acc-coal',
+      email: 'coal@example.invalid',
+      tier: 'ULTRA',
+      storedAccount: {
+        email: 'coal@example.invalid',
+        tier: 'ULTRA',
+        pools: {
+          claude: {
+            poolKey: 'claude',
+            displayName: 'Claude/GPT',
+            tier: 'ULTRA',
+            cycles: [{
+              cycleStartSec: cycleStart,
+              resetTimeSec: resetSec,
+              resetTimeIso: new Date(resetSec * 1000).toISOString(),
+              tier: 'ULTRA',
+              points,
+            }],
+          },
+        },
+      },
+      events,
+      nowSec: cycleStart + 1000,
+    });
+    const pool = res.pools[0];
+    assert.equal(pool.calibrationSamples, 3);
+    assert.equal(pool.usdPer1Pct, 0.25);
+    assert.equal(pool.observedLocalUsedPct, 14);
+    assert.equal(pool.confirmedOtherUsedPct, 2);
+    assert.equal(pool.unobservedMixedUsedPct, 0);
+    assertSumConserved(pool);
+  });
+});
+
+test('dist/main.js 独立周快照心跳：无 UI 轮询且禁用自动云端刷新时仍定时落盘周快照并干净停机', { timeout: 20_000 }, async t => {
+  const runHeartbeatScenario = async ({ disableHeartbeat }) => {
+    return await withTempDir(t, async dir => {
+      const mockGeminiDir = join(dir, 'gemini');
+      const mockHomeDir = join(dir, 'home');
+      const mockAppSupportDir = join(dir, 'app-support');
+      await mkdir(join(dir, '词典'), { recursive: true });
+      await mkdir(join(mockGeminiDir, 'antigravity', 'conversations'), { recursive: true });
+      await mkdir(mockHomeDir, { recursive: true });
+      await mkdir(mockAppSupportDir, { recursive: true });
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const resetSec = nowSec + 5 * 86400;
+      const logPath = join(dir, 'hb-calls.log');
+      const preloadPath = join(dir, 'preload.mjs');
+      const accountsJsHref = pathToFileURL(fileURLToPath(new URL('../dist/accounts.js', import.meta.url))).href;
+
+      await writeFile(
+        preloadPath,
+        `import { appendFileSync } from 'node:fs';
+import { AccountsManager } from ${JSON.stringify(accountsJsHref)};
+let callCount = 0;
+const baseSec = ${nowSec};
+const resetIso = ${JSON.stringify(new Date(resetSec * 1000).toISOString())};
+AccountsManager.prototype.probeLiveLanguageServer = async function() {
+  callCount += 1;
+  appendFileSync(${JSON.stringify(logPath)}, 'probe:' + callCount + '\\n');
+  const rem = Math.max(0.5, 1.0 - (callCount - 1) * 0.02);
+  const obsSec = baseSec + callCount;
+  return {
+    email: 'hb@example.invalid',
+    name: 'Heartbeat',
+    tier: 'ULTRA',
+    accountType: 'consumer',
+    quota: {
+      models: [{ name: 'claude-opus-5-5', model_id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5', family: 'claude', percentage: Math.round(rem * 100), percentage_known: true, reset_time: resetIso, quota_source: 'live' }],
+      quota_groups: [{
+        group_id: 'claude-group',
+        display_name: 'Claude/GPT',
+        family: 'claude',
+        observed_at: obsSec,
+        source: 'live',
+        buckets: [{
+          bucket_id: 'claude-weekly',
+          window: 'weekly',
+          remaining_fraction: rem,
+          remaining_fraction_known: true,
+          reset_time: resetIso,
+          observed_at: obsSec,
+          stale: false,
+          source: 'live',
+        }],
+      }],
+      last_updated: obsSec,
+      is_forbidden: false,
+      subscription_tier: 'ULTRA',
+      source: 'live',
+    },
+  };
+};`
+      );
+
+      const child = spawn(
+        process.execPath,
+        [
+          '--import', pathToFileURL(preloadPath).href,
+          fileURLToPath(new URL('../dist/main.js', import.meta.url)),
+          '--state-dir', dir,
+          '--app', '/nonexistent',
+          '--profile', join(dir, 'profile'),
+          '--gemini-dir', mockGeminiDir,
+          '--home-dir', mockHomeDir,
+          '--app-support-dir', mockAppSupportDir,
+        ],
+        {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          env: {
+            ...process.env,
+            GRAVITYBOX_DISABLE_AUTO_PRICING_NETWORK: '1',
+            GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH: '1',
+            GRAVITYBOX_WEEKLY_HEARTBEAT_INTERVAL_MS: '120',
+            ...(disableHeartbeat ? { GRAVITYBOX_DISABLE_WEEKLY_HEARTBEAT: '1' } : {}),
+          },
+        }
+      );
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      t.after(() => stopBackendChild(child));
+
+      const deadline = Date.now() + 12_000;
+      while (Date.now() < deadline) {
+        try {
+          const st = await sendBackendRpc(dir, { command: 'ping' }, { timeoutMs: 2000 });
+          if (st?.ok) break;
+        } catch {}
+        await new Promise(r => setTimeout(r, 40));
+      }
+
+      // 等待冷启动异步探测收敛后记录基线，再静默等待 600ms（全程不发起任何 status/dashboard_summary 请求）
+      await new Promise(r => setTimeout(r, 250));
+      const baselineCalls = existsSync(logPath)
+        ? (await readFile(logPath, 'utf8')).trim().split('\n').filter(Boolean).length
+        : 0;
+      await new Promise(r => setTimeout(r, 600));
+
+      await sendBackendRpc(dir, { command: 'stop' });
+      await stopBackendChild(child);
+      assert.equal(stderr, '');
+
+      const lines = existsSync(logPath)
+        ? (await readFile(logPath, 'utf8')).trim().split('\n').filter(Boolean)
+        : [];
+      const snapPath = join(dir, 'weekly-quota-snapshots.json');
+      const snapData = existsSync(snapPath) ? JSON.parse(await readFile(snapPath, 'utf8')) : null;
+      return { totalCalls: lines.length, heartbeatCalls: lines.length - baselineCalls, snapData };
+    });
+  };
+
+  const enabled = await runHeartbeatScenario({ disableHeartbeat: false });
+  assert.ok(enabled.heartbeatCalls >= 3, `独立心跳应在静默期触发 >=3 次，实际=${enabled.heartbeatCalls}`);
+  const claudePts = enabled.snapData?.accounts?.['hb@example.invalid']?.pools?.claude?.cycles?.[0]?.points ?? [];
+  assert.ok(claudePts.length >= 4, `心跳应独立追加至少 4 个快照点，实际=${claudePts.length}`);
+
+  const disabled = await runHeartbeatScenario({ disableHeartbeat: true });
+  assert.equal(disabled.heartbeatCalls, 0, `禁用心跳时静默期增量探测必须为 0，实际=${disabled.heartbeatCalls}`);
 });

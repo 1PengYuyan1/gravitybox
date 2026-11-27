@@ -1519,3 +1519,165 @@ test('C1-30: CacheMaintenance.setTarget preserves hooks and same-millisecond cle
   assert.match(r1.snapshotId, /^GravityBox-缓存-\d+$/);
   assert.match(r2.snapshotId, /^GravityBox-缓存-\d+$/);
 });
+
+// ---------------------------------------------------------------------------
+// 活跃桌面 ULTRA 账号经 hasExpiredLiveWindow / liveSummaryFailed 回退云端时的套餐锚点保护
+// ---------------------------------------------------------------------------
+test('活跃桌面 ULTRA 账号因 5h 过期或 summary 失败回退云端且云端返回 Starter/Free 时，保持 ULTRA 不误降级', async t => {
+  const root = await makeTempDir(t, 'gb-ultra-cloud-fallback-');
+  const stateDir = join(root, 'state');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expired5h = new Date((nowSec - 120) * 1000).toISOString();
+  const future5h = new Date((nowSec + 4 * 3600) * 1000).toISOString();
+  const future7d = new Date((nowSec + 6 * 86400) * 1000).toISOString();
+
+  let currentLiveMode = 'expired_window';
+  const mgr = new AccountsManager(stateDir, {
+    probeLiveOnce: async () => {
+      if (currentLiveMode === 'expired_window') {
+        return {
+          email: 'ultra-active@example.test',
+          name: 'Ultra User',
+          tier: 'ULTRA',
+          accountType: 'consumer',
+          userTierId: 'g1-ultra-lite-tier',
+          userTierName: 'Google AI Ultra',
+          quota: {
+            models: [
+              { name: 'gemini-3.8-flash', percentage: 90, percentage_known: true, reset_time: expired5h },
+            ],
+            quota_groups: [
+              {
+                display_name: 'Gemini Models',
+                family: 'gemini',
+                buckets: [
+                  { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: expired5h, observed_at: nowSec },
+                  { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.75, remaining_fraction_known: true, reset_time: future7d, observed_at: nowSec },
+                ],
+              },
+            ],
+            last_updated: nowSec,
+            is_forbidden: false,
+            subscription_tier: 'ULTRA',
+            model_forwarding_rules: {},
+            source: 'live',
+            refresh_state: {
+              complete: true,
+              endpointsAttempted: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
+              endpointsSucceeded: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
+              missingFamilies: [],
+              missingWindows: [],
+              carriedGroups: 0,
+              refreshedAt: nowSec,
+            },
+          },
+        };
+      }
+      return {
+        email: 'ultra-active@example.test',
+        name: 'Ultra User',
+        tier: 'ULTRA',
+        accountType: 'consumer',
+        userTierId: 'g1-ultra-lite-tier',
+        userTierName: 'Google AI Ultra',
+        quota: {
+          models: [
+            { name: 'gemini-3.8-flash', percentage: 90, percentage_known: true, reset_time: future5h },
+          ],
+          quota_groups: [],
+          last_updated: nowSec,
+          is_forbidden: false,
+          subscription_tier: 'ULTRA',
+          model_forwarding_rules: {},
+          source: 'live',
+          refresh_state: {
+            complete: false,
+            endpointsAttempted: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
+            endpointsSucceeded: ['live:GetUserStatus'],
+            missingFamilies: ['gemini'],
+            missingWindows: [],
+            carriedGroups: 0,
+            refreshedAt: nowSec,
+          },
+        },
+      };
+    },
+  });
+
+  const acc = await mgr.upsertAccount({
+    email: 'ultra-active@example.test',
+    name: 'Ultra User',
+    refreshToken: '1//rt-ultra',
+    accessToken: 'ya29.ultra-valid',
+    expiryTimestamp: nowSec + 3600,
+  });
+  acc.quota = {
+    models: [{ name: 'gemini-3.8-flash', percentage: 90, percentage_known: true, reset_time: future5h }],
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [
+          { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: future5h, observed_at: nowSec - 600 },
+          { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.75, remaining_fraction_known: true, reset_time: future7d, observed_at: nowSec - 600 },
+        ],
+      },
+    ],
+    last_updated: nowSec - 600,
+    is_forbidden: false,
+    subscription_tier: 'ULTRA',
+    model_forwarding_rules: {},
+    source: 'live',
+  };
+  await mgr.saveAccount(acc);
+
+  const cloudTransport = async (url) => {
+    const u = String(url);
+    if (u.includes('loadCodeAssist')) {
+      return Response.json({
+        cloudaicompanionProject: 'proj-ultra',
+        currentTier: { id: 'free-tier', name: 'Antigravity Starter Quota' },
+      });
+    }
+    if (u.includes('fetchAvailableModels')) {
+      return Response.json({
+        models: {
+          'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 1.0, resetTime: future5h } },
+        },
+      });
+    }
+    return Response.json({
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 1.0, resetTime: future5h },
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.75, resetTime: future7d },
+          ],
+        },
+      ],
+    });
+  };
+
+  // Case A: hasExpiredLiveWindow 触发完整云端回退，云端返回 Antigravity Starter Quota
+  currentLiveMode = 'expired_window';
+  const afterExpiredFallback = await mgr.refreshQuota(acc.id, cloudTransport);
+  assert.equal(afterExpiredFallback.quota?.source, 'cloud');
+  assert.equal(afterExpiredFallback.quota?.refresh_state?.complete, true);
+  assert.equal(afterExpiredFallback.quota?.subscription_tier, 'ULTRA', 'hasExpiredLiveWindow 云端回退时必须受 live ULTRA 保护');
+  assert.equal(mgr.getAccountQuotaOverview(afterExpiredFallback).subscriptionTier, 'ULTRA');
+
+  // 即使在此前某次意外落盘曾写成 Starter/Free，只要本轮 live 实证 ULTRA，下一次云端回退也应自愈锚定为 ULTRA
+  const polluted = await mgr.getAccount(acc.id);
+  polluted.quota = { ...polluted.quota, subscription_tier: 'Antigravity Starter Quota' };
+  await mgr.saveAccount(polluted);
+
+  // Case B: liveSummaryFailed 触发云端回退
+  mgr.invalidateRuntimeCaches();
+  currentLiveMode = 'summary_failed';
+  const afterSummaryFallback = await mgr.refreshQuota(acc.id, cloudTransport);
+  assert.equal(afterSummaryFallback.quota?.source, 'cloud');
+  assert.equal(afterSummaryFallback.quota?.subscription_tier, 'ULTRA', 'liveSummaryFailed 云端回退时必须以本轮 live ULTRA 覆盖残留 Starter');
+  assert.equal(mgr.getAccountQuotaOverview(afterSummaryFallback).subscriptionTier, 'ULTRA');
+});
+

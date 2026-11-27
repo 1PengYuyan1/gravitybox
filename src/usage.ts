@@ -88,6 +88,8 @@ export const MAX_CUSTOM_SUMMARY_CACHE_ENTRIES = 8;
 export interface UsageRangeCostEvent {
   event_key?: string;
   timestamp_seconds: number;
+  ttft_seconds?: number | null;
+  streaming_duration_seconds?: number | null;
   model: string;
   account_id?: string;
   account_email?: string;
@@ -2166,6 +2168,12 @@ export class UsageStatsManager {
       rows.push({
         ...(ev.event_key !== undefined ? { event_key: ev.event_key } : {}),
         timestamp_seconds: ev.timestamp_seconds,
+        ...(typeof ev.ttft_seconds === 'number' && Number.isFinite(ev.ttft_seconds) && ev.ttft_seconds >= 0
+          ? { ttft_seconds: ev.ttft_seconds }
+          : {}),
+        ...(typeof ev.streaming_duration_seconds === 'number' && Number.isFinite(ev.streaming_duration_seconds) && ev.streaming_duration_seconds >= 0
+          ? { streaming_duration_seconds: ev.streaming_duration_seconds }
+          : {}),
         model: resolvedModel,
         ...(ev.account_id !== undefined ? { account_id: ev.account_id } : {}),
         ...(ev.account_email !== undefined ? { account_email: ev.account_email } : {}),

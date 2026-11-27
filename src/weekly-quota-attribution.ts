@@ -110,6 +110,8 @@ export interface WeeklyPoolSnapshotRecord {
   poolKey: string;
   displayName: string;
   tier?: string;
+  lastFullObservedAt?: number;
+  lastFullSource?: string;
   cycles: WeeklySnapshotCycle[];
 }
 
@@ -127,6 +129,8 @@ interface PersistedWeeklySnapshotFile {
 export interface WeeklyAttributionEvent {
   event_key?: string;
   timestamp_seconds: number;
+  ttft_seconds?: number | null;
+  streaming_duration_seconds?: number | null;
   model: string;
   model_display_name?: string | null;
   account_id?: string | null;
@@ -151,7 +155,10 @@ const POINT_CHANGE_FLOAT_TOLERANCE = 1e-12;
 const SAVE_DEBOUNCE_MS = 5_000;
 const IDLE_SAVE_THROTTLE_MS = 300_000;
 const MIN_DROP_THRESHOLD = 0.00005;
-const LAG_BUFFER_SEC = 90;
+const SERVER_SETTLEMENT_LAG_SEC = 360;
+const STAGGERED_SPLIT_LAG_SEC = 120;
+const STAGGERED_CALIBRATION_COALESCE_SEC = 45;
+const MAX_EVENT_ACTIVE_DURATION_SEC = 1800;
 const FORWARD_SKEW_BUFFER_SEC = 30;
 const SHORT_GAP_SEC = 15 * 60;
 const MIN_CALIBRATION_USD = 0.01;
@@ -161,6 +168,17 @@ const SPIKE_CLIP_MULTIPLIER = 1.8;
 const MEANINGFUL_HINT_DROP = 0.01;
 const CONFIRMED_OTHER_HINT_THRESHOLD_PCT = 1.0;
 const MAX_QUERY_LOOKBACK_SEC = 60 * 86400;
+
+function eventActiveEndSec(ev: WeeklyAttributionEvent): number {
+  const start = ev.timestamp_seconds;
+  const ttft = typeof ev.ttft_seconds === 'number' && Number.isFinite(ev.ttft_seconds) && ev.ttft_seconds > 0
+    ? ev.ttft_seconds
+    : 0;
+  const stream = typeof ev.streaming_duration_seconds === 'number' && Number.isFinite(ev.streaming_duration_seconds) && ev.streaming_duration_seconds > 0
+    ? ev.streaming_duration_seconds
+    : 0;
+  return start + Math.min(MAX_EVENT_ACTIVE_DURATION_SEC, ttft + stream);
+}
 
 function hasMeaningfulRemainingChange(nextRemaining: number, prevRemaining: number): boolean {
   return Math.abs(nextRemaining - prevRemaining) + POINT_CHANGE_FLOAT_TOLERANCE >= POINT_CHANGE_EPSILON;
@@ -337,13 +355,28 @@ function sanitizeSnapshotData(raw: unknown): PersistedWeeklySnapshotFile {
         ? poolObj.displayName.trim()
         : poolKey;
       const poolTier = canonicalTierForMatching(poolObj.tier) || accTier;
+      const lastFullObservedAt = typeof poolObj.lastFullObservedAt === 'number'
+        && Number.isFinite(poolObj.lastFullObservedAt)
+        && poolObj.lastFullObservedAt > 0
+        ? Math.floor(poolObj.lastFullObservedAt)
+        : undefined;
+      const lastFullSource = lastFullObservedAt && typeof poolObj.lastFullSource === 'string' && poolObj.lastFullSource.trim()
+        ? poolObj.lastFullSource.trim()
+        : undefined;
       const cycles = (Array.isArray(poolObj.cycles) ? poolObj.cycles : [])
         .map(sanitizeCycle)
         .filter((c): c is WeeklySnapshotCycle => c !== null)
         .sort((a, b) => a.resetTimeSec - b.resetTimeSec)
         .slice(-MAX_CYCLES_PER_POOL);
-      if (cycles.length === 0) continue;
-      pools[poolKey] = { poolKey, displayName, ...(poolTier ? { tier: poolTier } : {}), cycles };
+      if (cycles.length === 0 && !lastFullObservedAt) continue;
+      pools[poolKey] = {
+        poolKey,
+        displayName,
+        ...(poolTier ? { tier: poolTier } : {}),
+        ...(lastFullObservedAt ? { lastFullObservedAt } : {}),
+        ...(lastFullSource ? { lastFullSource } : {}),
+        cycles,
+      };
     }
     if (Object.keys(pools).length === 0) continue;
     accounts[emailLower] = { email: emailStr, ...(accTier ? { tier: accTier } : {}), pools };
@@ -370,6 +403,14 @@ function mergeAccountRecords(base: WeeklyAccountSnapshotRecord, overlay: WeeklyA
     }
     if (overlayPool.displayName) targetPool.displayName = overlayPool.displayName;
     if (overlayPool.tier) targetPool.tier = overlayPool.tier;
+    if (
+      typeof overlayPool.lastFullObservedAt === 'number' &&
+      Number.isFinite(overlayPool.lastFullObservedAt) &&
+      overlayPool.lastFullObservedAt > (targetPool.lastFullObservedAt ?? 0)
+    ) {
+      targetPool.lastFullObservedAt = overlayPool.lastFullObservedAt;
+      if (overlayPool.lastFullSource) targetPool.lastFullSource = overlayPool.lastFullSource;
+    }
     for (const oc of overlayPool.cycles) {
       const existing = targetPool.cycles.find(c => Math.abs(c.resetTimeSec - oc.resetTimeSec) <= SAME_CYCLE_RESET_TOLERANCE_SEC);
       if (!existing) {
@@ -402,6 +443,93 @@ interface ExtractedWeeklyBucket {
   observedAtSec: number;
   stale: boolean;
   source: string;
+}
+
+interface ExtractedUntouchedFullWeeklyPool {
+  poolKey: string;
+  displayName: string;
+  observedAtSec: number;
+  source: string;
+}
+
+function resolveQuotaObservedAtSec(
+  quota: QuotaData,
+  fallbackSec: number,
+  windowObservedAt?: number | null,
+): number {
+  if (typeof windowObservedAt === 'number' && Number.isFinite(windowObservedAt) && windowObservedAt > 0) {
+    return Math.floor(windowObservedAt);
+  }
+  return typeof quota.last_updated === 'number' && quota.last_updated > 0
+    ? Math.floor(quota.last_updated)
+    : fallbackSec;
+}
+
+function extractUntouchedFullWeeklyPoolsFromQuota(
+  quota: QuotaData | null | undefined,
+  referenceNowSec: number,
+  options?: { overview?: QuotaOverview; normalizedGroups?: NormalizedGroup[] },
+): ExtractedUntouchedFullWeeklyPool[] {
+  if (!quota || typeof quota !== 'object' || quota.is_forbidden) return [];
+  const overview = options?.overview ?? buildAccountQuotaOverview({ quota }, { nowMs: referenceNowSec * 1000 });
+  const sourceDefault = quota.source === 'live' ? 'live' : 'cloud';
+  let groups = options?.normalizedGroups;
+  if (!groups) {
+    try {
+      groups = Array.isArray(quota.quota_groups)
+        ? normalizeStoredGroups(quota.quota_groups, quota.last_updated ?? referenceNowSec, sourceDefault)
+        : [];
+    } catch {
+      groups = [];
+    }
+  }
+
+  const byPool = new Map<string, ExtractedUntouchedFullWeeklyPool>();
+  for (const group of overview.projectedQuotaGroups ?? []) {
+    const poolKey = group.key.trim().toLowerCase();
+    if (!poolKey) continue;
+    const weeklyWin = group.windows.find(w => w.period === 'weekly');
+    if (!weeklyWin || !weeklyWin.known || weeklyWin.remaining === null) continue;
+    if (!Number.isFinite(weeklyWin.remaining)) continue;
+    if (weeklyWin.stale || weeklyWin.source === 'carried') continue;
+    if (weeklyWin.remaining < 1 - POINT_CHANGE_FLOAT_TOLERANCE) continue;
+    if (normalizeResetTime(weeklyWin.resetTime)) continue;
+
+    let obsSec = resolveQuotaObservedAtSec(quota, referenceNowSec, weeklyWin.observedAt);
+    let conflict = false;
+    for (const ng of groups) {
+      if (deriveGroupStandaloneKey(ng) !== poolKey) continue;
+      const matchingBuckets = ng.buckets.filter(b =>
+        b.disabled !== true &&
+        b.window === 'weekly' &&
+        b.remaining_fraction_known &&
+        b.remaining_fraction !== null &&
+        !b.stale &&
+        b.source !== 'carried'
+      );
+      if (matchingBuckets.length === 0) {
+        conflict = true;
+        break;
+      }
+      const lowest = matchingBuckets.reduce((l, r) => (l.remaining_fraction! <= r.remaining_fraction! ? l : r));
+      if (lowest.remaining_fraction === null || lowest.remaining_fraction < 1 - POINT_CHANGE_FLOAT_TOLERANCE) {
+        conflict = true;
+        break;
+      }
+      if (lowest.observed_at && lowest.observed_at > 0) {
+        obsSec = Math.floor(lowest.observed_at);
+      }
+    }
+    if (conflict) continue;
+
+    byPool.set(poolKey, {
+      poolKey,
+      displayName: group.displayName || defaultPoolDisplayName(poolKey),
+      observedAtSec: obsSec,
+      source: weeklyWin.source ?? sourceDefault,
+    });
+  }
+  return [...byPool.values()];
 }
 
 function deriveGroupStandaloneKey(group: NormalizedGroup): string {
@@ -716,7 +844,11 @@ export class WeeklyQuotaSnapshotStore {
       overview,
       normalizedGroups,
     });
-    if (buckets.length === 0) return false;
+    const fullPools = extractUntouchedFullWeeklyPoolsFromQuota(input.quota, obsSec, {
+      overview,
+      normalizedGroups,
+    });
+    if (buckets.length === 0 && fullPools.length === 0) return false;
 
     const src = typeof input.source === 'string' && input.source.trim()
       ? input.source.trim()
@@ -738,6 +870,32 @@ export class WeeklyQuotaSnapshotStore {
     let addedPoint = false;
     let updatedIdleOnly = false;
     let meaningfulDrop = false;
+
+    for (const fullPool of fullPools) {
+      let poolRec = accRec.pools[fullPool.poolKey];
+      if (!poolRec) {
+        poolRec = {
+          poolKey: fullPool.poolKey,
+          displayName: fullPool.displayName,
+          ...(resolvedTier ? { tier: resolvedTier } : {}),
+          cycles: [],
+        };
+        accRec.pools[fullPool.poolKey] = poolRec;
+      } else {
+        if (fullPool.displayName) poolRec.displayName = fullPool.displayName;
+        if (resolvedTier) poolRec.tier = resolvedTier;
+      }
+      const latest = poolRec.cycles[poolRec.cycles.length - 1];
+      if (latest && fullPool.observedAtSec < latest.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC) {
+        continue;
+      }
+      if (!poolRec.lastFullObservedAt || fullPool.observedAtSec > poolRec.lastFullObservedAt) {
+        poolRec.lastFullObservedAt = fullPool.observedAtSec;
+        poolRec.lastFullSource = src;
+        changed = true;
+        updatedIdleOnly = true;
+      }
+    }
 
     for (const bucket of buckets) {
       let poolRec = accRec.pools[bucket.poolKey];
@@ -820,12 +978,32 @@ export class WeeklyQuotaSnapshotStore {
         if (bucket.remaining <= 1 - MEANINGFUL_HINT_DROP) {
           meaningfulDrop = true;
         }
+        const newPoints: WeeklySnapshotPoint[] = [];
+        if (
+          typeof poolRec.lastFullObservedAt === 'number' &&
+          Number.isFinite(poolRec.lastFullObservedAt) &&
+          poolRec.lastFullObservedAt > 0 &&
+          poolRec.lastFullObservedAt <= pointObsSec &&
+          pointObsSec - poolRec.lastFullObservedAt <= SHORT_GAP_SEC &&
+          bucket.remaining < 1 - POINT_CHANGE_FLOAT_TOLERANCE
+        ) {
+          const anchorAt = poolRec.lastFullObservedAt < pointObsSec ? poolRec.lastFullObservedAt : pointObsSec - 1;
+          newPoints.push({
+            at: anchorAt,
+            lastSeenAt: anchorAt,
+            remaining: 1,
+            source: poolRec.lastFullSource || src,
+          });
+        }
+        newPoints.push({ at: pointObsSec, lastSeenAt: pointObsSec, remaining: bucket.remaining, source: src });
+        delete poolRec.lastFullObservedAt;
+        delete poolRec.lastFullSource;
         poolRec.cycles.push({
           cycleStartSec: bucket.resetTimeSec - WEEK_SEC,
           resetTimeSec: bucket.resetTimeSec,
           resetTimeIso: bucket.resetTimeIso,
           ...(resolvedTier ? { tier: resolvedTier } : {}),
-          points: [{ at: pointObsSec, lastSeenAt: pointObsSec, remaining: bucket.remaining, source: src }],
+          points: newPoints,
         });
         if (poolRec.cycles.length > MAX_CYCLES_PER_POOL) {
           poolRec.cycles = poolRec.cycles.slice(-MAX_CYCLES_PER_POOL);
@@ -1058,9 +1236,73 @@ function collectCleanShortSamples(
   for (const cycle of cycles) {
     if (!tiersCompatible(cycle.tier, currentTier)) continue;
     const pts = cycle.points;
-    if (pts.length < 2) continue;
-    let prevAttributedUntil = cycle.cycleStartSec - LAG_BUFFER_SEC;
-    let minRemainingSoFar = pts[0]!.remaining;
+    if (pts.length === 0) continue;
+    const countedIndices = new Set<number>();
+    let openSample: {
+      lastDropAt: number;
+      usd: number;
+      dropFrac: number;
+      count: number;
+      hasUnpriced: boolean;
+    } | null = null;
+    const flushOpenSample = () => {
+      if (
+        openSample &&
+        openSample.count > 0 &&
+        !openSample.hasUnpriced &&
+        openSample.usd >= MIN_CALIBRATION_USD &&
+        openSample.dropFrac >= MIN_CALIBRATION_DROP
+      ) {
+        samples.push({
+          usdPer1Pct: openSample.usd / (openSample.dropFrac * 100),
+          weight: openSample.dropFrac,
+        });
+      }
+      openSample = null;
+    };
+
+    const firstPoint = pts[0]!;
+    const preDropFrac = Math.max(0, 1 - firstPoint.remaining);
+    if (preDropFrac > MIN_DROP_THRESHOLD) {
+      const nextAfterFirst = pts[1];
+      const preWinEnd = nextAfterFirst
+        ? Math.min(firstPoint.at + FORWARD_SKEW_BUFFER_SEC, Math.max(firstPoint.at, nextAfterFirst.at - 1))
+        : firstPoint.at + FORWARD_SKEW_BUFFER_SEC;
+      const elapsedFromCycleStart = firstPoint.at - cycle.cycleStartSec;
+      const isShortActivationWindow = elapsedFromCycleStart >= -FORWARD_SKEW_BUFFER_SEC && elapsedFromCycleStart <= SHORT_GAP_SEC;
+      const prePresenceStart = cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC;
+
+      let preCount = 0;
+      let preUsd = 0;
+      let preHasUnpriced = false;
+      for (let idx = 0; idx < poolEvents.length; idx += 1) {
+        const ev = poolEvents[idx]!;
+        if (ev.timestamp_seconds > preWinEnd) break;
+        if (eventActiveEndSec(ev) < prePresenceStart) continue;
+        if (isShortActivationWindow) {
+          countedIndices.add(idx);
+          preCount += 1;
+          if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
+            preUsd += ev.estimated_usd;
+          } else {
+            preHasUnpriced = true;
+          }
+        } else if (ev.timestamp_seconds <= firstPoint.at) {
+          countedIndices.add(idx);
+        }
+      }
+      if (isShortActivationWindow && preCount > 0) {
+        openSample = {
+          lastDropAt: firstPoint.at,
+          usd: preUsd,
+          dropFrac: preDropFrac,
+          count: preCount,
+          hasUnpriced: preHasUnpriced,
+        };
+      }
+    }
+
+    let minRemainingSoFar = firstPoint.remaining;
     for (let i = 1; i < pts.length; i += 1) {
       const prev = pts[i - 1]!;
       const curr = pts[i]!;
@@ -1068,8 +1310,14 @@ function collectCleanShortSamples(
       if (dropFrac <= MIN_DROP_THRESHOLD) continue;
       minRemainingSoFar = curr.remaining;
       const gapSec = Math.max(0, curr.at - prev.lastSeenAt);
-      if (gapSec > SHORT_GAP_SEC) continue;
-      const winStart = Math.max(prevAttributedUntil, prev.lastSeenAt - LAG_BUFFER_SEC);
+      if (gapSec > SHORT_GAP_SEC) {
+        flushOpenSample();
+        continue;
+      }
+      const accountingFloor = Math.max(
+        cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC,
+        Math.min(prev.lastSeenAt, curr.at - SERVER_SETTLEMENT_LAG_SEC),
+      );
       const nextPt = pts[i + 1];
       const winEnd = nextPt
         ? Math.min(curr.at + FORWARD_SKEW_BUFFER_SEC, Math.max(curr.at, nextPt.at - 1))
@@ -1078,23 +1326,39 @@ function collectCleanShortSamples(
       let count = 0;
       let usd = 0;
       let hasUnpriced = false;
-      let maxMatchedEventTs = curr.at;
-      for (const ev of poolEvents) {
+      for (let idx = 0; idx < poolEvents.length; idx += 1) {
+        const ev = poolEvents[idx]!;
         if (ev.timestamp_seconds > winEnd) break;
-        if (ev.timestamp_seconds < winStart) continue;
+        if (countedIndices.has(idx)) continue;
+        if (eventActiveEndSec(ev) < accountingFloor) continue;
+        countedIndices.add(idx);
         count += 1;
-        if (ev.timestamp_seconds > maxMatchedEventTs) maxMatchedEventTs = ev.timestamp_seconds;
         if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
           usd += ev.estimated_usd;
         } else {
           hasUnpriced = true;
         }
       }
-      if (count > 0) prevAttributedUntil = Math.max(curr.at, maxMatchedEventTs) + 1;
-      if (count > 0 && !hasUnpriced && usd >= MIN_CALIBRATION_USD && dropFrac >= MIN_CALIBRATION_DROP) {
-        samples.push({ usdPer1Pct: usd / (dropFrac * 100), weight: dropFrac });
+      if (count > 0) {
+        if (openSample && curr.at - openSample.lastDropAt <= STAGGERED_CALIBRATION_COALESCE_SEC) {
+          openSample.lastDropAt = curr.at;
+          openSample.usd += usd;
+          openSample.dropFrac += dropFrac;
+          openSample.count += count;
+          openSample.hasUnpriced = openSample.hasUnpriced || hasUnpriced;
+        } else {
+          flushOpenSample();
+          openSample = {
+            lastDropAt: curr.at,
+            usd,
+            dropFrac,
+            count,
+            hasUnpriced,
+          };
+        }
       }
     }
+    flushOpenSample();
   }
   return samples;
 }
@@ -1121,10 +1385,11 @@ function analyzeSingleCycle(
   const cycleEnd = lastPoint ? Math.max(cycle.resetTimeSec, lastPoint.lastSeenAt) : cycle.resetTimeSec;
   const attributionEvents: WeeklyAttributionEvent[] = [];
   for (const ev of poolEvents) {
-    if (ev.timestamp_seconds < cycle.cycleStartSec - LAG_BUFFER_SEC) continue;
+    const evEndSec = eventActiveEndSec(ev);
+    if (evEndSec < cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC) continue;
     if (ev.timestamp_seconds > cycleEnd + FORWARD_SKEW_BUFFER_SEC) break;
     attributionEvents.push(ev);
-    if (ev.timestamp_seconds >= cycle.cycleStartSec && ev.timestamp_seconds <= cycleEnd) {
+    if (evEndSec >= cycle.cycleStartSec && evEndSec <= cycleEnd && ev.timestamp_seconds <= cycleEnd) {
       const tokens = eventTotalTokens(ev);
       localRequests += 1;
       localTokens += tokens;
@@ -1173,26 +1438,92 @@ function analyzeSingleCycle(
   let confirmedOtherRaw = 0;
   let unobservedMixedRaw = 0;
 
+  const countedIndices = new Set<number>();
+  let minRemainingSoFar = firstPoint ? firstPoint.remaining : 1;
+  let burstUsd = 0;
+  let burstDropPct = 0;
+  let burstLocalAwardedPct = 0;
+  let burstHasUnpriced = false;
+  let burstUntil = -Infinity;
+  const resetBurst = () => {
+    burstUsd = 0;
+    burstDropPct = 0;
+    burstLocalAwardedPct = 0;
+    burstHasUnpriced = false;
+    burstUntil = -Infinity;
+  };
+
   // 1. Pre-snapshot drop before first observation
   if (firstPoint) {
-    const preDropPct = Math.max(0, (1 - firstPoint.remaining) * 100);
-    if (preDropPct > MIN_DROP_THRESHOLD * 100) {
+    const preDropFrac = Math.max(0, 1 - firstPoint.remaining);
+    const preDropPct = preDropFrac * 100;
+    if (preDropFrac > MIN_DROP_THRESHOLD) {
       const nextAfterFirst = pts[1];
       const preWinEnd = nextAfterFirst
         ? Math.min(firstPoint.at + FORWARD_SKEW_BUFFER_SEC, Math.max(firstPoint.at, nextAfterFirst.at - 1))
         : firstPoint.at + FORWARD_SKEW_BUFFER_SEC;
-      const hasPreLocal = attributionEvents.some(ev => ev.timestamp_seconds <= preWinEnd);
-      if (hasPreLocal) {
+      const elapsedFromCycleStart = firstPoint.at - cycle.cycleStartSec;
+      const isShortActivationWindow = elapsedFromCycleStart >= -FORWARD_SKEW_BUFFER_SEC && elapsedFromCycleStart <= SHORT_GAP_SEC;
+      const prePresenceStart = cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC;
+
+      let hasPreLocal = false;
+      let preCount = 0;
+      let preUsd = 0;
+      let preHasUnpriced = false;
+      let preMaxEnd = firstPoint.at;
+      for (let idx = 0; idx < attributionEvents.length; idx += 1) {
+        const ev = attributionEvents[idx]!;
+        if (ev.timestamp_seconds > preWinEnd) break;
+        const evEnd = eventActiveEndSec(ev);
+        if (evEnd < prePresenceStart) continue;
+        hasPreLocal = true;
+        if (isShortActivationWindow) {
+          countedIndices.add(idx);
+          preCount += 1;
+          if (evEnd > preMaxEnd) preMaxEnd = evEnd;
+          if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
+            preUsd += ev.estimated_usd;
+          } else {
+            preHasUnpriced = true;
+          }
+        } else if (ev.timestamp_seconds <= firstPoint.at) {
+          countedIndices.add(idx);
+        }
+      }
+
+      if (!hasPreLocal) {
+        confirmedOtherRaw += preDropPct;
+      } else if (!isShortActivationWindow) {
         unobservedMixedRaw += preDropPct;
       } else {
-        confirmedOtherRaw += preDropPct;
+        burstUsd = preUsd;
+        burstHasUnpriced = preHasUnpriced;
+        if (preCount > 0) {
+          burstUntil = Math.max(firstPoint.at, preMaxEnd) + SERVER_SETTLEMENT_LAG_SEC;
+        }
+        if (usdPer1Pct !== null && usdPer1Pct > 0 && !burstHasUnpriced) {
+          const burstExpectedPct = burstUsd / usdPer1Pct;
+          if (preDropPct > burstExpectedPct * SPIKE_CLIP_MULTIPLIER) {
+            const localPart = Math.min(preDropPct, burstExpectedPct);
+            observedLocalRaw += localPart;
+            unobservedMixedRaw += Math.max(0, preDropPct - localPart);
+            burstLocalAwardedPct = localPart;
+          } else {
+            observedLocalRaw += preDropPct;
+            burstLocalAwardedPct = preDropPct;
+          }
+          burstDropPct = preDropPct;
+        } else {
+          observedLocalRaw += preDropPct;
+          burstLocalAwardedPct = preDropPct;
+          burstDropPct = preDropPct;
+        }
       }
     }
   }
 
   // 2. Inter-snapshot drops
-  let prevAttributedUntil = cycle.cycleStartSec - LAG_BUFFER_SEC;
-  let minRemainingSoFar = firstPoint ? firstPoint.remaining : 1;
+
   for (let i = 1; i < pts.length; i += 1) {
     const prev = pts[i - 1]!;
     const curr = pts[i]!;
@@ -1202,44 +1533,79 @@ function analyzeSingleCycle(
 
     const dropPct = dropFrac * 100;
     const gapSec = Math.max(0, curr.at - prev.lastSeenAt);
-    const winStart = Math.max(prevAttributedUntil, prev.lastSeenAt - LAG_BUFFER_SEC);
     const nextPt = pts[i + 1];
     const winEnd = nextPt
       ? Math.min(curr.at + FORWARD_SKEW_BUFFER_SEC, Math.max(curr.at, nextPt.at - 1))
       : curr.at + FORWARD_SKEW_BUFFER_SEC;
 
-    let count = 0;
+    // 存在性判定与计费去重彻底解耦：未消费事件保留平台期/长流式窗口（360s），已消费事件仅在短阶梯补扣窗口（120s）内作为存在依据
+    const presenceStart = Math.max(
+      cycle.cycleStartSec - SERVER_SETTLEMENT_LAG_SEC,
+      Math.min(prev.lastSeenAt, curr.at - SERVER_SETTLEMENT_LAG_SEC),
+    );
+    const countedPresenceStart = Math.max(presenceStart, curr.at - STAGGERED_SPLIT_LAG_SEC);
+
+    let hasAnyLocalInPresence = false;
+    let newCount = 0;
     let usd = 0;
     let hasUnpriced = false;
-    let maxMatchedEventTs = curr.at;
-    for (const ev of attributionEvents) {
+    let maxCountedEnd = curr.at;
+    for (let idx = 0; idx < attributionEvents.length; idx += 1) {
+      const ev = attributionEvents[idx]!;
       if (ev.timestamp_seconds > winEnd) break;
-      if (ev.timestamp_seconds < winStart) continue;
-      count += 1;
-      if (ev.timestamp_seconds > maxMatchedEventTs) maxMatchedEventTs = ev.timestamp_seconds;
+      const evEnd = eventActiveEndSec(ev);
+      if (countedIndices.has(idx)) {
+        if (evEnd >= countedPresenceStart) {
+          hasAnyLocalInPresence = true;
+        }
+        continue;
+      }
+      if (evEnd < presenceStart) continue;
+      hasAnyLocalInPresence = true;
+      countedIndices.add(idx);
+      newCount += 1;
+      if (evEnd > maxCountedEnd) maxCountedEnd = evEnd;
       if (typeof ev.estimated_usd === 'number' && Number.isFinite(ev.estimated_usd) && ev.estimated_usd >= 0) {
         usd += ev.estimated_usd;
       } else {
         hasUnpriced = true;
       }
     }
-    if (count > 0) prevAttributedUntil = Math.max(curr.at, maxMatchedEventTs) + 1;
 
-    if (count === 0) {
+    if (!hasAnyLocalInPresence) {
       confirmedOtherRaw += dropPct;
+      resetBurst();
     } else if (gapSec > SHORT_GAP_SEC) {
       unobservedMixedRaw += dropPct;
-    } else if (usdPer1Pct !== null && usdPer1Pct > 0 && !hasUnpriced && usd > 0) {
-      const expectedLocalPct = usd / usdPer1Pct;
-      if (dropPct > expectedLocalPct * SPIKE_CLIP_MULTIPLIER) {
-        const localPart = Math.min(dropPct, expectedLocalPct);
-        observedLocalRaw += localPart;
-        unobservedMixedRaw += Math.max(0, dropPct - localPart);
+      resetBurst();
+    } else {
+      if (curr.at > burstUntil) {
+        resetBurst();
+      }
+      burstUsd += usd;
+      if (hasUnpriced) burstHasUnpriced = true;
+      if (newCount > 0) {
+        burstUntil = Math.max(burstUntil, Math.max(curr.at, maxCountedEnd) + SERVER_SETTLEMENT_LAG_SEC);
+      }
+
+      if (usdPer1Pct !== null && usdPer1Pct > 0 && !burstHasUnpriced) {
+        const burstExpectedPct = burstUsd / usdPer1Pct;
+        if (burstDropPct + dropPct > burstExpectedPct * SPIKE_CLIP_MULTIPLIER) {
+          const remainingExpectedPct = Math.max(0, burstExpectedPct - burstLocalAwardedPct);
+          const localPart = Math.min(dropPct, remainingExpectedPct);
+          observedLocalRaw += localPart;
+          unobservedMixedRaw += Math.max(0, dropPct - localPart);
+          burstLocalAwardedPct += localPart;
+        } else {
+          observedLocalRaw += dropPct;
+          burstLocalAwardedPct += dropPct;
+        }
+        burstDropPct += dropPct;
       } else {
         observedLocalRaw += dropPct;
+        burstLocalAwardedPct += dropPct;
+        burstDropPct += dropPct;
       }
-    } else {
-      observedLocalRaw += dropPct;
     }
   }
 
@@ -1391,12 +1757,31 @@ export function computeAccountWeeklyAttribution(input: {
           latest.points.push({ at: bucketObs, lastSeenAt: bucketObs, remaining: liveBucket.remaining, source: liveBucket.source });
         }
       } else if (!latest || liveBucket.resetTimeSec > latest.resetTimeSec + SAME_CYCLE_RESET_TOLERANCE_SEC) {
+        const livePoints: WeeklySnapshotPoint[] = [];
+        if (
+          typeof storedPool?.lastFullObservedAt === 'number' &&
+          Number.isFinite(storedPool.lastFullObservedAt) &&
+          storedPool.lastFullObservedAt > 0 &&
+          (!latest || storedPool.lastFullObservedAt >= latest.resetTimeSec - SAME_CYCLE_RESET_TOLERANCE_SEC) &&
+          storedPool.lastFullObservedAt <= bucketObs &&
+          bucketObs - storedPool.lastFullObservedAt <= SHORT_GAP_SEC &&
+          liveBucket.remaining < 1 - POINT_CHANGE_FLOAT_TOLERANCE
+        ) {
+          const anchorAt = storedPool.lastFullObservedAt < bucketObs ? storedPool.lastFullObservedAt : bucketObs - 1;
+          livePoints.push({
+            at: anchorAt,
+            lastSeenAt: anchorAt,
+            remaining: 1,
+            source: storedPool.lastFullSource || liveBucket.source,
+          });
+        }
+        livePoints.push({ at: bucketObs, lastSeenAt: bucketObs, remaining: liveBucket.remaining, source: liveBucket.source });
         rawCycles.push({
           cycleStartSec: liveBucket.resetTimeSec - WEEK_SEC,
           resetTimeSec: liveBucket.resetTimeSec,
           resetTimeIso: liveBucket.resetTimeIso,
           ...(effectiveTier ? { tier: effectiveTier } : {}),
-          points: [{ at: bucketObs, lastSeenAt: bucketObs, remaining: liveBucket.remaining, source: liveBucket.source }],
+          points: livePoints,
         });
       }
     }
@@ -1513,7 +1898,7 @@ export function computeWeeklyEventQueryRange(params: {
   if (earliest === null) return null;
   const minFloor = nowSec - MAX_QUERY_LOOKBACK_SEC;
   return {
-    startSec: Math.max(minFloor, earliest - LAG_BUFFER_SEC),
-    endSec: Math.min(latestEnd + LAG_BUFFER_SEC, nowSec + WEEK_SEC + LAG_BUFFER_SEC),
+    startSec: Math.max(minFloor, earliest - SERVER_SETTLEMENT_LAG_SEC - MAX_EVENT_ACTIVE_DURATION_SEC),
+    endSec: Math.min(latestEnd + SERVER_SETTLEMENT_LAG_SEC, nowSec + WEEK_SEC + SERVER_SETTLEMENT_LAG_SEC),
   };
 }

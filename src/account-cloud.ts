@@ -1,4 +1,10 @@
-import { CloudQuotaAuthorityError, mergeSubscriptionTier, type CloudProviderContext } from './account-probe.js';
+import {
+  CloudQuotaAuthorityError,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
+  mergeSubscriptionTier,
+  type CloudProviderContext,
+} from './account-probe.js';
 import { bt } from './i18n.js';
 import { normalizeCatalogTierLabel } from './pricing.js';
 import { resolveOutboundFetch } from './proxy.js';
@@ -70,6 +76,7 @@ export async function fetchCloudQuotaForAccount(params: {
   providerContext: CloudProviderContext | null;
   fetchImpl: typeof globalThis.fetch;
   signal?: AbortSignal;
+  liveVerifiedTier?: string | null;
   onTokenRefreshed: (account: Account, previousRefresh: string) => Promise<void>;
 }): Promise<Account> {
   const { account, providerContext, fetchImpl, signal } = params;
@@ -169,7 +176,13 @@ export async function fetchCloudQuotaForAccount(params: {
       return `HTTP ${response.status}`;
     };
     let projectId = account.token.project_id || null;
-    const savedSubscriptionTier: string | null = account.quota?.subscription_tier || null;
+    const liveVerifiedTier = typeof params.liveVerifiedTier === 'string' ? params.liveVerifiedTier.trim() : '';
+    const hasLiveVerifiedPaidTier = isPaidSubscriptionTier(liveVerifiedTier);
+    const rawSavedSubscriptionTier: string | null = account.quota?.subscription_tier || null;
+    const savedSubscriptionTier: string | null =
+      hasLiveVerifiedPaidTier && (!rawSavedSubscriptionTier || isFreeSubscriptionTier(rawSavedSubscriptionTier))
+        ? liveVerifiedTier
+        : rawSavedSubscriptionTier;
     let observedSubscriptionTier: string | null = null;
     let subscriptionTier: string | null = savedSubscriptionTier;
     let tierObserved = false;
@@ -432,6 +445,7 @@ export async function fetchCloudQuotaForAccount(params: {
       }
     }
     const production = (endpoint: string) => providerContext ? new URL(endpoint).origin===providerContext.origin : endpointPriority(endpoint) === 0;
+    const productionLoadSucceeded = loadResults.some(result => result.ok && production(result.endpoint));
     const productionSucceeded = summaryResults.some(result => result.ok && production(result.endpoint)
       && (normalizeCloudGroups(result.data ?? {}, nowSec).length > 0 || hasStandaloneOwnQuota))
       && modelResults.some(result => result.ok && production(result.endpoint)
@@ -475,7 +489,7 @@ export async function fetchCloudQuotaForAccount(params: {
     const resolvedSubscriptionTier = mergeSubscriptionTier(
       tierObserved ? observedSubscriptionTier : '',
       savedSubscriptionTier,
-      { allowFreeDowngrade: complete && tierObserved }
+      { allowFreeDowngrade: complete && tierObserved && productionLoadSucceeded && !hasLiveVerifiedPaidTier }
     ) ?? null;
 
     account.quota = {

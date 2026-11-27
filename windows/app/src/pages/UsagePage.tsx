@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart2, Download, FileText, RotateCw, Server, Tag, Users } from 'lucide-react';
+import { ArrowRight, BarChart2, Download, FileText, RotateCw, Server, Tag, Users } from 'lucide-react';
+import { DatePicker } from '../components/DatePicker';
 import { DonutChart, getDonutPalette, type DonutSlice } from '../components/DonutChart';
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { WeeklyQuotaUsageCard } from '../components/WeeklyQuotaUsageCard';
 import { useApp } from '../context/AppContext';
+import { countInclusiveDays } from '../lib/date';
 import {
   bucketDailyTrends,
   defaultCustomDateRange,
@@ -95,11 +97,22 @@ export function UsagePage() {
   const [hoveredPt, setHoveredPt] = useState<TrendBarPoint | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
+  const [openDatePicker, setOpenDatePicker] = useState<'start' | 'end' | null>(null);
   const fetchSeqRef = useRef(0);
   const loadedWeeklyKeyRef = useRef<string>('');
 
   const isCustomInvalid =
     period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+  const customRangeDays = useMemo(
+    () => (period === 'custom' ? countInclusiveDays(customStartDate, customEndDate) : null),
+    [period, customStartDate, customEndDate],
+  );
+
+  useEffect(() => {
+    if (period !== 'custom') {
+      setOpenDatePicker(null);
+    }
+  }, [period]);
   const isScoped = period === 'custom' || environmentId !== 'all' || accountId !== 'all';
   const currentQueryKey = `${period}|${environmentId}|${accountId}|${period === 'custom' ? `${customStartDate}:${customEndDate}` : ''}`;
 
@@ -697,35 +710,62 @@ export function UsagePage() {
         <div
           className="gb-subcard"
           style={{
-            padding: '8px 13px',
+            padding: '7px 12px',
             display: 'flex',
             alignItems: 'center',
-            gap: 10,
+            gap: 7,
             flexWrap: 'wrap',
           }}
         >
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            <span>{t('usage.custom.start_date')}</span>
-            <input
-              type="date"
-              className="gb-input tabular"
-              style={{ height: 26, fontSize: 11.5, padding: '0 8px' }}
-              value={customStartDate}
-              onChange={(e) => setCustomStartDate(e.target.value)}
-            />
-          </label>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            <span>{t('usage.custom.end_date')}</span>
-            <input
-              type="date"
-              className="gb-input tabular"
-              style={{ height: 26, fontSize: 11.5, padding: '0 8px' }}
-              value={customEndDate}
-              onChange={(e) => setCustomEndDate(e.target.value)}
-            />
-          </label>
+          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+            {t('usage.custom.start_date')}
+          </span>
+          <DatePicker
+            value={customStartDate}
+            onChange={setCustomStartDate}
+            role="rangeStart"
+            rangeStart={customStartDate}
+            rangeEnd={customEndDate}
+            invalid={isCustomInvalid}
+            locale={locale}
+            t={t}
+            ariaLabel={t('usage.custom.start_date')}
+            open={openDatePicker === 'start'}
+            onOpenChange={(next) => setOpenDatePicker(next ? 'start' : null)}
+            testId="win-usage-start-picker"
+          />
+          <ArrowRight
+            size={12}
+            strokeWidth={2}
+            style={{ color: 'var(--text-secondary)', opacity: 0.65, margin: '0 3px', flexShrink: 0 }}
+            aria-hidden="true"
+          />
+          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+            {t('usage.custom.end_date')}
+          </span>
+          <DatePicker
+            value={customEndDate}
+            onChange={setCustomEndDate}
+            role="rangeEnd"
+            rangeStart={customStartDate}
+            rangeEnd={customEndDate}
+            invalid={isCustomInvalid}
+            locale={locale}
+            t={t}
+            ariaLabel={t('usage.custom.end_date')}
+            open={openDatePicker === 'end'}
+            onOpenChange={(next) => setOpenDatePicker(next ? 'end' : null)}
+            testId="win-usage-end-picker"
+          />
+          {!isCustomInvalid && customRangeDays !== null && (
+            <span className="gb-pill gb-pill-blue tabular" style={{ marginLeft: 3 }}>
+              {customRangeDays === 1
+                ? t('usage.custom.single_day')
+                : t('usage.custom.days_count', { days: customRangeDays })}
+            </span>
+          )}
           {isCustomInvalid && (
-            <span style={{ fontSize: 11.5, color: 'var(--warning)', fontWeight: 500 }}>
+            <span style={{ fontSize: 11.5, color: 'var(--warning)', fontWeight: 500, marginLeft: 3 }}>
               {t('usage.custom.invalid_range')}
             </span>
           )}

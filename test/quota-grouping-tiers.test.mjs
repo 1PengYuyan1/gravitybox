@@ -1759,6 +1759,207 @@ test('P2-8, P2-9 & P2-17: Live 探针缺独立 other 桶计入 missingFamilies�
   }
 });
 
+test('Ultra 防误降级与防闪降：mergeSubscriptionTier 原始免费串拦截、残缺云端刷新保留 ULTRA、展示融合防 5 秒窗口透出 FREE', async t => {
+  const {
+    isFreeSubscriptionTier,
+    isPaidSubscriptionTier,
+    mergeSubscriptionTier,
+  } = await import('../dist/account-probe.js');
+  const {
+    fuseAccountQuotaAcrossEnvironments,
+    mergeLiveQuotaWithSaved,
+    normalizeSubscriptionTier,
+  } = await import('../dist/ipc-projections.js');
+  const { buildDashboardAggregate } = await import('../dist/main.js');
+
+  const rawFreeVariants = [
+    'FREE',
+    'free-tier',
+    'g1-free-tier',
+    'free_tier',
+    'starter_tier',
+    'SUBSCRIPTION_TIER_FREE',
+    'Antigravity Starter Quota',
+    'Gemini Code Assist Free',
+  ];
+
+  // 1) isFreeSubscriptionTier / isPaidSubscriptionTier / mergeSubscriptionTier 单元契约
+  assert.equal(isPaidSubscriptionTier('ULTRA'), true);
+  assert.equal(isPaidSubscriptionTier('g1-ultra-lite-tier'), true);
+  assert.equal(isPaidSubscriptionTier('Google AI Ultra'), true);
+  for (const rawFree of rawFreeVariants) {
+    assert.equal(isFreeSubscriptionTier(rawFree), true, `${rawFree} 应归类为 FREE`);
+    assert.equal(isPaidSubscriptionTier(rawFree), false, `${rawFree} 不应归类为付费档`);
+    assert.equal(
+      mergeSubscriptionTier(rawFree, 'ULTRA', { allowFreeDowngrade: false }),
+      'ULTRA',
+      `allowFreeDowngrade=false 时必须拦截 ${rawFree} 并保留 ULTRA`
+    );
+    assert.equal(
+      mergeSubscriptionTier(rawFree, 'Google AI Ultra', { allowFreeDowngrade: false }),
+      'Google AI Ultra',
+      `allowFreeDowngrade=false 时必须拦截 ${rawFree} 并保留 Google AI Ultra`
+    );
+    assert.equal(
+      mergeSubscriptionTier(rawFree, 'ULTRA', { allowFreeDowngrade: true }),
+      rawFree,
+      `allowFreeDowngrade=true 时仍允许真实降级 (${rawFree})`
+    );
+  }
+
+  // 2) 残缺云端刷新（例如生产 loadCodeAssist 失败且仅 fallback 端点返回，或缺失分组导致 complete=false）
+  //    遇到 free_tier / Antigravity Starter Quota 时，必须保留已保存的 ULTRA
+  const { manager, acc } = await createTempManager(t);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowMs = nowSec * 1000;
+  const reset5h = new Date(nowMs + 3600 * 1000).toISOString();
+  const reset7d = new Date(nowMs + 5 * 86400 * 1000).toISOString();
+  acc.quota = {
+    subscription_tier: 'ULTRA',
+    source: 'live',
+    last_updated: nowSec - 300,
+    is_forbidden: false,
+    model_forwarding_rules: {},
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [
+          { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec - 300 },
+          { bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.8, remaining_fraction_known: true, reset_time: reset7d, observed_at: nowSec - 300 },
+        ],
+      },
+    ],
+    models: [
+      { name: 'gemini-3.8-flash', model_id: 'gemini-3.8-flash', family: 'gemini', percentage: 90, percentage_known: true, reset_time: reset5h },
+    ],
+  };
+  await manager.saveAccount(acc);
+
+  const partialRefreshed = await manager.refreshQuota(acc.id, async (url) => {
+    const u = String(url);
+    if (u.includes('cloudcode-pa.googleapis.com') && !u.includes('daily-cloudcode-pa')) {
+      return new Response('Service Unavailable', { status: 503 });
+    }
+    if (u.includes('loadCodeAssist')) {
+      return Response.json({ currentTier: { id: 'free_tier', name: 'Antigravity Starter Quota' } });
+    }
+    if (u.includes('fetchAvailableModels')) {
+      return Response.json({
+        models: { 'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.88, resetTime: reset5h } } },
+      });
+    }
+    return Response.json({
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.88, resetTime: reset5h },
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.78, resetTime: reset7d },
+          ],
+        },
+      ],
+    });
+  });
+  assert.equal(partialRefreshed.quota?.refresh_state?.complete, false);
+  assert.equal(partialRefreshed.quota?.subscription_tier, 'ULTRA', '残缺云端刷新不得把 ULTRA 误降为 FREE');
+
+  // 即使 models + summary 在生产端点成功，只要生产 loadCodeAssist 失败，也不得降级 ULTRA
+  const partialLoadRefreshed = await manager.refreshQuota(acc.id, async (url) => {
+    const u = String(url);
+    if (u.includes('cloudcode-pa.googleapis.com') && !u.includes('daily-cloudcode-pa') && u.includes('loadCodeAssist')) {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    if (u.includes('loadCodeAssist')) {
+      return Response.json({ currentTier: { id: 'free_tier', name: 'Antigravity Starter Quota' } });
+    }
+    if (u.includes('fetchAvailableModels')) {
+      return Response.json({
+        models: { 'gemini-3.8-flash': { displayName: 'Gemini 3.8 Flash', quotaInfo: { remainingFraction: 0.88, resetTime: reset5h } } },
+      });
+    }
+    return Response.json({
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.88, resetTime: reset5h },
+            { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.78, resetTime: reset7d },
+          ],
+        },
+      ],
+    });
+  });
+  assert.equal(partialLoadRefreshed.quota?.subscription_tier, 'ULTRA', '生产 loadCodeAssist 失败时不得仅凭备用端点降级 ULTRA');
+
+  // 3) fuseAccountQuotaAcrossEnvironments 与 mergeLiveQuotaWithSaved 防 5 秒缓存窗口闪现 FREE
+  const savedCloudPolluted = {
+    models: [{ name: 'gemini-3.8-flash', percentage: 90, percentage_known: true, reset_time: reset5h }],
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec }],
+      },
+    ],
+    last_updated: nowSec,
+    is_forbidden: false,
+    subscription_tier: 'Antigravity Starter Quota',
+    model_forwarding_rules: {},
+    source: 'cloud',
+    refresh_state: { complete: true },
+  };
+  const slightlyOlderLiveUltra = {
+    models: [{ name: 'gemini-3.8-flash', percentage: 91, percentage_known: true, reset_time: reset5h }],
+    quota_groups: [
+      {
+        display_name: 'Gemini Models',
+        family: 'gemini',
+        buckets: [{ bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.91, remaining_fraction_known: true, reset_time: reset5h, observed_at: nowSec - 3 }],
+      },
+    ],
+    last_updated: nowSec - 3,
+    is_forbidden: false,
+    subscription_tier: 'ULTRA',
+    model_forwarding_rules: {},
+    source: 'live',
+    refresh_state: { complete: true },
+  };
+  const fused = fuseAccountQuotaAcrossEnvironments({
+    email: acc.email,
+    savedQuota: savedCloudPolluted,
+    liveLocalQuota: slightlyOlderLiveUltra,
+    remoteSessions: [],
+    nowMs,
+  });
+  assert.equal(fused.quota?.subscription_tier, 'ULTRA', '本机 live 为 ULTRA 而云端 saved 略新且为 Starter 时展示层不得透出 FREE');
+
+  const incompleteLiveFree = {
+    ...slightlyOlderLiveUltra,
+    subscription_tier: 'Antigravity Starter Quota',
+    refresh_state: { complete: false },
+  };
+  const mergedIncomplete = mergeLiveQuotaWithSaved(
+    { ...slightlyOlderLiveUltra, subscription_tier: 'ULTRA' },
+    incompleteLiveFree,
+    nowMs
+  );
+  assert.equal(mergedIncomplete?.subscription_tier, 'ULTRA', 'liveComplete=false 时 mergeLiveQuotaWithSaved 不得覆写 ULTRA');
+
+  // 4) buildDashboardAggregate 无账号 / quotaOverview 为 null 时回落待确认，不得返回 FREE
+  const emptyAgg = await buildDashboardAggregate({
+    listAccounts: async () => ({ active_account_id: null, active_account: null, accounts: [], revision: 'empty' }),
+    getAutoSwitchConfig: async () => ({ enabled: false }),
+    probeLiveLanguageServer: async () => null,
+    getAccount: async () => null,
+    getAccountQuotaOverview: () => null,
+    getUsageSummary: async () => { throw new Error('isolated'); },
+    getPricingTable: async () => ({}),
+  });
+  assert.equal(emptyAgg.accounts?.activeTier, normalizeSubscriptionTier(''), '无账号/无概览时应返回待确认而非硬编码 FREE');
+});
+
+
 
 
 

@@ -349,7 +349,7 @@ export function isEnterpriseVertexUserStatus(userStatus: any): boolean {
   );
 }
 
-function classifySubscriptionTierCandidate(raw: unknown): string {
+export function classifySubscriptionTierCandidate(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const text = raw.trim();
   if (!text) return '';
@@ -361,6 +361,15 @@ function classifySubscriptionTierCandidate(raw: unknown): string {
   if (/\b(?:pro|ai\s+premium)\b/i.test(normalized)) return 'PRO';
   if (/\b(?:free|starter|trial)\b/i.test(normalized)) return 'FREE';
   return '';
+}
+
+export function isFreeSubscriptionTier(raw: unknown): boolean {
+  return classifySubscriptionTierCandidate(raw) === 'FREE';
+}
+
+export function isPaidSubscriptionTier(raw: unknown): boolean {
+  const tier = classifySubscriptionTierCandidate(raw);
+  return tier === 'ULTRA' || tier === 'ENTERPRISE' || tier === 'TEAM' || tier === 'PLUS' || tier === 'PRO';
 }
 
 /**
@@ -446,7 +455,7 @@ export function mergeSubscriptionTier(
   if (!fresh) return saved || freshTier;
   const allowFreeDowngrade =
     typeof options === 'boolean' ? options : options?.allowFreeDowngrade !== false;
-  if (/^(?:FREE|STARTER|TRIAL)$/i.test(fresh) && !allowFreeDowngrade) {
+  if (isFreeSubscriptionTier(fresh) && !allowFreeDowngrade) {
     return saved || 'FREE';
   }
   return fresh;

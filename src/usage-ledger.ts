@@ -25,6 +25,8 @@ export type LedgerRangeEvent = Pick<
     | 'cache_write_tokens'
     | 'total_tokens'
     | 'timestamp_seconds'
+    | 'ttft_seconds'
+    | 'streaming_duration_seconds'
     | 'account_id'
     | 'account_email'
     | 'account_confidence'

@@ -316,10 +316,10 @@ export async function buildDashboardAggregate(deps: DashboardAggregateDeps): Pro
         }
 
         const quotaOverview = sourceAcc ? deps.getAccountQuotaOverview(sourceAcc, { nowMs: dashboardNowMs }) : null;
-        // 有账号但套餐缺失/空串时回落到“待确认”；完全无账号时才保留 FREE 的既有语义。
+        // 套餐缺失或无账号时统一回落到“待确认”，避免瞬态空值误显示为 FREE。
         const activeTier = (!isLiveVerified && liveAccountEmail && !currentAccountId)
           ? resolveUnsavedLiveSubscriptionTier(liveLs, quotaOverview)
-          : (quotaOverview ? normalizeSubscriptionTier(quotaOverview.subscriptionTier) : 'FREE');
+          : (quotaOverview ? normalizeSubscriptionTier(quotaOverview.subscriptionTier) : normalizeSubscriptionTier(''));
 
         const resetTimeStr = formatResetTime(quotaOverview?.resetTime);
 
@@ -1024,6 +1024,7 @@ async function run() {
   let periodicPricingSyncTimer: ReturnType<typeof setInterval> | undefined;
   let startupQuotaRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let periodicQuotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  let periodicWeeklyHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let periodicRemoteSyncTimer: ReturnType<typeof setInterval> | undefined;
   try {
   // Preserve the original config once before migrating the retired channel.
@@ -1714,6 +1715,7 @@ async function run() {
     if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
     if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
     if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (periodicWeeklyHeartbeatTimer) clearInterval(periodicWeeklyHeartbeatTimer);
     if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
     for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
     weeklyHintDebounceTimers.clear();
@@ -1800,7 +1802,7 @@ async function run() {
         (async () => {
           let activeAccountEmail = '';
           let activeFiveHourQuota: number | null = null;
-          let activeSubscriptionTier = 'FREE';
+          let activeSubscriptionTier = normalizeSubscriptionTier('');
           let liveAccountEmail: string | null = null;
           let accountsRevision = '';
           const statusNowMs = Date.now();
@@ -2946,6 +2948,66 @@ async function run() {
   startupPricingSyncTimer.unref();
   periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
   periodicPricingSyncTimer.unref();
+  const WEEKLY_LIVE_HEARTBEAT_DEFAULT_MS = 180_000;
+  const SSH_WEEKLY_HEARTBEAT_MS = 300_000;
+  const probeOverdueRemoteSessions = async (overdueRemoteKeys: string[]): Promise<void> => {
+    if (overdueRemoteKeys.length === 0 || stopping) return;
+    const idx = await accountsManager.loadIndex().catch(() => null);
+    const matchAccountId = (email: string): string | null => {
+      if (!idx || !email) return null;
+      const targetEmail = email.toLowerCase();
+      return idx.accounts.find(a => a.email.toLowerCase() === targetEmail)?.id ?? null;
+    };
+    const getQuotaOverview = (quota: QuotaData, tsMs: number) =>
+      accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs });
+    const refreshed = await Promise.all(
+      overdueRemoteKeys.map(rk =>
+        controller.probeRemoteSessions({
+          force: true,
+          remoteKey: rk,
+          matchAccountId,
+          getQuotaOverview,
+        }).catch(() => [])
+      )
+    );
+    for (const list of refreshed) {
+      for (const s of list) {
+        if (s.quota?.models?.length) registerObservedModelsFromSource(s.quota.models);
+        if (s.state === 'connected' && s.quota && s.email) {
+          recordWeeklySnapshotSafe({
+            email: s.email,
+            quota: s.quota,
+            source: 'ssh',
+            observedAtSec: s.quota.last_updated ?? (s.observedAt ? Math.floor(s.observedAt / 1000) : null),
+            tier: s.tier || s.quota.subscription_tier,
+          });
+        }
+      }
+    }
+    syncRemoteTargetStateAndMaybeTriggerSync();
+    if (!stopping) onStatus(controller.snapshot());
+  };
+  let weeklyHeartbeatInFlight = false;
+  const runWeeklyLiveHeartbeat = () => {
+    if (stopping || fixture || weeklyHeartbeatInFlight || process.env.GRAVITYBOX_DISABLE_WEEKLY_HEARTBEAT === '1') return;
+    weeklyHeartbeatInFlight = true;
+    void (async () => {
+      try {
+        await probeLiveCached().catch(() => null);
+        if (stopping) return;
+        const nowMs = Date.now();
+        const overdueRemoteKeys = controller
+          .getRemoteSessionsSnapshot(nowMs)
+          .filter(s => s.state === 'connected' && (!s.observedAt || nowMs - s.observedAt >= SSH_WEEKLY_HEARTBEAT_MS))
+          .map(s => s.remoteKey);
+        if (overdueRemoteKeys.length > 0) {
+          await probeOverdueRemoteSessions(overdueRemoteKeys).catch(() => {});
+        }
+      } catch {}
+    })().finally(() => {
+      weeklyHeartbeatInFlight = false;
+    });
+  };
   let autoQuotaRefreshCheckInFlight = false;
   let lastAutoQuotaRefreshStartAt = 0;
   let lastAutoQuotaRefreshIntervalMinutes = 0;
@@ -2973,40 +3035,7 @@ async function run() {
           .filter(s => !s.observedAt || nowMs - s.observedAt >= sshRefreshIntervalMs)
           .map(s => s.remoteKey);
         if (overdueRemoteKeys.length > 0 && !stopping) {
-          const idx = await accountsManager.loadIndex().catch(() => null);
-          const matchAccountId = (email: string): string | null => {
-            if (!idx || !email) return null;
-            const targetEmail = email.toLowerCase();
-            return idx.accounts.find(a => a.email.toLowerCase() === targetEmail)?.id ?? null;
-          };
-          const getQuotaOverview = (quota: QuotaData, tsMs: number) =>
-            accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs });
-          const refreshed = await Promise.all(
-            overdueRemoteKeys.map(rk =>
-              controller.probeRemoteSessions({
-                force: true,
-                remoteKey: rk,
-                matchAccountId,
-                getQuotaOverview,
-              }).catch(() => [])
-            )
-          );
-          for (const list of refreshed) {
-            for (const s of list) {
-              if (s.quota?.models?.length) registerObservedModelsFromSource(s.quota.models);
-              if (s.state === 'connected' && s.quota && s.email) {
-                recordWeeklySnapshotSafe({
-                  email: s.email,
-                  quota: s.quota,
-                  source: 'ssh',
-                  observedAtSec: s.quota.last_updated ?? (s.observedAt ? Math.floor(s.observedAt / 1000) : null),
-                  tier: s.tier || s.quota.subscription_tier,
-                });
-              }
-            }
-          }
-          syncRemoteTargetStateAndMaybeTriggerSync();
-          if (!stopping) onStatus(controller.snapshot());
+          await probeOverdueRemoteSessions(overdueRemoteKeys);
         }
 
         if (autoIntervalDue && tasks.list().some(t => t.state === 'running')) return;
@@ -3071,6 +3100,13 @@ async function run() {
   startupQuotaRefreshTimer.unref();
   periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
   periodicQuotaRefreshTimer.unref();
+  const rawHeartbeatMs = Number(process.env.GRAVITYBOX_WEEKLY_HEARTBEAT_INTERVAL_MS);
+  const weeklyHeartbeatIntervalMs =
+    Number.isFinite(rawHeartbeatMs) && rawHeartbeatMs >= 100
+      ? Math.floor(rawHeartbeatMs)
+      : WEEKLY_LIVE_HEARTBEAT_DEFAULT_MS;
+  periodicWeeklyHeartbeatTimer = setInterval(() => runWeeklyLiveHeartbeat(), weeklyHeartbeatIntervalMs);
+  periodicWeeklyHeartbeatTimer.unref();
   periodicRemoteSyncTimer = setInterval(() => {
     if (stopping || fixture) return;
     syncRemoteTargetStateAndMaybeTriggerSync();
@@ -3156,6 +3192,7 @@ async function run() {
     if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
     if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
     if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (periodicWeeklyHeartbeatTimer) clearInterval(periodicWeeklyHeartbeatTimer);
     if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
     for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
     weeklyHintDebounceTimers.clear();

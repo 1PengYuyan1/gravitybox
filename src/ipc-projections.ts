@@ -1,5 +1,7 @@
 import {
   computeAccountRevision,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   mergeSubscriptionTier,
   type AccountsManager,
   type Account,
@@ -534,7 +536,7 @@ export function mergeLiveQuotaWithSaved(
     quota_groups: mergedGroups,
     models: (hasLiveGroups || hasKnownLiveModels || !hasSavedModels) ? liveQuota.models : savedQuota.models,
     subscription_tier: mergeSubscriptionTier(liveQuota.subscription_tier, savedQuota.subscription_tier, {
-      allowFreeDowngrade: hasLiveGroups || liveComplete || !savedQuota.subscription_tier,
+      allowFreeDowngrade: (liveComplete && hasLiveGroups) || !savedQuota.subscription_tier,
     }),
   };
   if (mergedStaleGroups?.length) merged.stale_groups = mergedStaleGroups;
@@ -642,7 +644,17 @@ export function fuseAccountQuotaAcrossEnvironments(params: {
     bestObservedMs = localLiveObservedMs > 0 ? localLiveObservedMs : ((bestQuota?.last_updated ?? 0) * 1000);
     bestSourceEnvId = 'local';
   } else if (savedQuota) {
-    bestQuota = savedQuota;
+    bestQuota =
+      liveLocalQuota
+      && liveLocalUsable
+      && savedQuota.source === 'cloud'
+      && isFreeSubscriptionTier(savedQuota.subscription_tier)
+      && isPaidSubscriptionTier(liveLocalQuota.subscription_tier)
+        ? {
+            ...savedQuota,
+            subscription_tier: liveLocalQuota.subscription_tier,
+          }
+        : savedQuota;
     bestObservedMs = savedObservedMs;
     bestSourceEnvId = 'local';
   }

@@ -42,6 +42,8 @@ import {
   cloudOriginFromCommand,
   cloudProviderContextFromCommand,
   extractTopicDataString,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   localRpcFetch,
   mergeSubscriptionTier,
   probeLiveLanguageServerOnce,
@@ -128,6 +130,8 @@ export {
   CloudQuotaAuthorityError,
   cloudOriginFromCommand,
   cloudProviderContextFromCommand,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   localRpcFetch,
   mergeSubscriptionTier,
   validCachedCloudProviderContext,
@@ -2573,7 +2577,10 @@ export class AccountsManager {
     const persistLiveResult = async (): Promise<Account> => {
       const fresh = lsStatus!.quota;
       const old = account.quota;
-      const allowFreeDowngrade = lsStatus!.accountType !== 'enterprise_vertex' && !liveSummaryFailed;
+      const allowFreeDowngrade =
+        lsStatus!.accountType !== 'enterprise_vertex'
+        && !liveSummaryFailed
+        && lsStatus!.quota.refresh_state?.complete === true;
       const resolvedTier = mergeSubscriptionTier(fresh.subscription_tier, old?.subscription_tier, {
         allowFreeDowngrade,
       });
@@ -2660,6 +2667,7 @@ export class AccountsManager {
           providerContext,
           fetchImpl,
           signal,
+          liveVerifiedTier: lsStatus?.tier || lsStatus?.quota?.subscription_tier || null,
           onTokenRefreshed: handleTokenRefreshed,
         });
         await this.saveRefreshedAccount(account, refreshTracker?.expectedRefresh ?? account.token.refresh_token, signal);

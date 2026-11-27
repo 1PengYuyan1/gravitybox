@@ -39,6 +39,8 @@ export function isVerifiedVersion(version?: string): boolean {
 
 export const normalizeText = (text: string): string => text.replace(/\s+/g, ' ').trim();
 export const foldDictionaryKey = (text: string): string => normalizeText(text).toLowerCase().replace(/[\u2018\u2019]/g, "'");
+export const SINGLE_LOWER_IDENTIFIER_RE = /^[a-z][a-z0-9_-]*$/;
+export const allowsFoldedDictionaryLookup = (text: string): boolean => !SINGLE_LOWER_IDENTIFIER_RE.test(normalizeText(text));
 
 function fetchLoopbackBytes(
   url: string,
@@ -362,7 +364,7 @@ export function findMissingStrings(extracted: { text: string; kinds?: string[] }
     if (item.kinds?.includes('template') || item.kinds?.includes('fragment')) continue;
     const key = normalizeText(item.text);
     if (Object.hasOwn(entries, key)) continue;
-    if (foldedMap.has(foldDictionaryKey(key))) continue;
+    if (allowsFoldedDictionaryLookup(key) && foldedMap.has(foldDictionaryKey(key))) continue;
     missing.push(key);
   }
   return [...new Set(missing)].sort((a, b) => a.localeCompare(b));

@@ -2091,7 +2091,7 @@ final class DashboardPage: NSObject {
         } else if let acc = accountsDict, !accountsFailed {
             let email = acc["activeEmail"] as? String ?? ""
             let name = acc["activeName"] as? String ?? ""
-            let tier = acc["activeTier"] as? String ?? "FREE"
+            let tier = acc["activeTier"] as? String ?? ""
 
             let quotaContract = QuotaPresentation.contract(acc)
 

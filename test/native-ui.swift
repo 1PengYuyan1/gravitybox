@@ -7788,18 +7788,34 @@ import Cocoa
             v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
             v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
             pump()
-            check(!v130Usage.customDateErrorLabel.isHidden && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must show inline error, disable export, and block usage_summary IPC")
+            check(!v130Usage.customDateErrorLabel.isHidden && v130Usage.customDateSummaryBadge.isHidden && v130Usage.startDatePicker.isInvalid && v130Usage.endDatePicker.isInvalid && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must show inline error, hide summary badge, mark pickers invalid, disable export, and block usage_summary IPC")
 
             v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
             v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
             v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
             waitUntil(step: 0.01, description: "v130 single-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 24 }
-            check(v130Usage.customDateErrorLabel.isHidden && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must render 24 hourly bars")
+            check(v130Usage.customDateErrorLabel.isHidden && !v130Usage.customDateSummaryBadge.isHidden && v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.single_day") && !v130Usage.startDatePicker.isInvalid && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must show single-day badge and render 24 hourly bars")
 
             v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
             v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
             v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
             waitUntil(step: 0.01, description: "v130 multi-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 6 }
+            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 6]) && v130Usage.startDatePicker.formattedDateString() == "2026-11-20" && v130Usage.endDatePicker.formattedDateString() == "2026-11-25", "v1.3.0 D5: DesignDatePicker formattedDateString and 6-day summary badge must stay aligned")
+
+            // 测试右侧一体式微调步进与小日历 Popover 选日闭环
+            v130Usage.endDatePicker.stepDay(by: 1)
+            waitUntil(step: 0.01, description: "v130 stepper increment fetch") { !v130Usage.loading && v130Usage.customEndDate == "2026-11-26" }
+            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 7]), "v1.3.0 D5: stepDay(+1) must advance endDate and update 7-day badge")
+            v130Usage.endDatePicker.openPopover()
+            check(v130Usage.endDatePicker.activePopover != nil && v130Usage.endDatePicker.calendarController != nil, "v1.3.0 D5: openPopover must initialize DesignCalendarPopoverViewController")
+            v130Usage.startDatePicker.openPopover()
+            check(v130Usage.endDatePicker.activePopover == nil && v130Usage.startDatePicker.activePopover != nil, "v1.3.0 D5: Opening start calendar popover must dismiss end calendar popover")
+            v130Usage.startDatePicker.calendarController?.gridView.selectDate(UsagePage.parseIsoDay("2026-11-21")!)
+            waitUntil(step: 0.01, description: "v130 calendar grid pick") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-21" }
+            check(v130Usage.startDatePicker.activePopover == nil && v130Usage.customStartDate == "2026-11-21", "v1.3.0 D5: Selecting date inside calendar grid must update value and auto-dismiss popover")
+            v130Usage.startDatePicker.stepDay(by: -1)
+            v130Usage.endDatePicker.stepDay(by: -1)
+            waitUntil(step: 0.01, description: "v130 restore 20..25 range") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-20" && v130Usage.customEndDate == "2026-11-25" }
 
             v130Usage.showLog()
             pump()
@@ -7808,7 +7824,7 @@ import Cocoa
                 fatalError("Unreachable")
             }
             func countDatePickers(in root: NSView) -> Int {
-                (root is NSDatePicker ? 1 : 0) + root.subviews.reduce(0) { $0 + countDatePickers(in: $1) }
+                ((root is NSDatePicker || root is DesignDatePicker) ? 1 : 0) + root.subviews.reduce(0) { $0 + countDatePickers(in: $1) }
             }
             check(v130Log.usingCustomRange && !v130Log.customRangeBadge.isHidden && v130Log.customRangeBadge.title == "2026-11-20 – 2026-11-25", "v1.3.0 D5: UsageLogController must inherit read-only custom range badge")
             check(v130Log.sheet.contentView.map(countDatePickers(in:)) == 0, "v1.3.0 D5: UsageLogController must not embed duplicate NSDatePicker controls")
@@ -7863,6 +7879,19 @@ import Cocoa
             }
             let endPickerFrame = v130EnUsage.endDatePicker.convert(v130EnUsage.endDatePicker.bounds, to: v130EnUsage.customDateRow)
             check(endPickerFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateRow pickers must fit within 880pt window width")
+            let summaryBadgeFrame = v130EnUsage.customDateSummaryBadge.convert(v130EnUsage.customDateSummaryBadge.bounds, to: v130EnUsage.customDateRow)
+            check(v130EnUsage.customDateSummaryBadge.isHidden || summaryBadgeFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateSummaryBadge must fit within 880pt window width")
+            v130EnUsage.startDatePicker.openPopover()
+            if let calVC = v130EnUsage.startDatePicker.calendarController {
+                calVC.view.layoutSubtreeIfNeeded()
+                let calLeaks = allTextValues(calVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+                check(calLeaks.isEmpty, "v1.3.0 English DesignCalendarPopoverViewController must contain zero Chinese characters: \(calLeaks)")
+                check(calVC.monthTitleLabel.stringValue.range(of: "[A-Za-z]+ \\d{4}", options: .regularExpression) != nil, "v1.3.0 English calendar month title must match 'MMMM yyyy' (got '\(calVC.monthTitleLabel.stringValue)')")
+                calVC.todayPressed()
+                check(v130EnUsage.startDatePicker.activePopover == nil && v130EnUsage.customStartDate == UsagePage.isoDayString(from: Date()), "v1.3.0 Clicking Today in calendar popover must select today and dismiss")
+            } else {
+                check(false, "v1.3.0 English startDatePicker.openPopover must build calendarController")
+            }
             let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
             check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom & expanded weekly card) must contain zero Chinese characters: \(v130EnLeaks)")
         }

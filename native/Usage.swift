@@ -480,10 +480,12 @@ final class UsagePage: NSObject {
     let accountPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
     let contextBarRow: NSStackView
     let customDateRow = DesignCardBox()
-    let startDateLabel = text(L10n.t("usage.custom.start_date"), size: 11.5, color: .secondaryLabelColor)
-    let startDatePicker = NSDatePicker()
-    let endDateLabel = text(L10n.t("usage.custom.end_date"), size: 11.5, color: .secondaryLabelColor)
-    let endDatePicker = NSDatePicker()
+    let startDateLabel = text(L10n.t("usage.custom.start_date"), size: 11.5, weight: .medium, color: Design.secondary)
+    let startDatePicker = DesignDatePicker()
+    let customRangeArrowView = symbol("arrow.right", size: 10, color: Design.secondary.withAlphaComponent(0.65))
+    let endDateLabel = text(L10n.t("usage.custom.end_date"), size: 11.5, weight: .medium, color: Design.secondary)
+    let endDatePicker = DesignDatePicker()
+    let customDateSummaryBadge = pillBadge("", color: Design.blue)
     let customDateErrorLabel = text("", size: 11, color: accessibleWarningColor(), wrap: false)
     let historicalEnvNoticeBox = DesignCardBox()
     let historicalEnvNoticeLabel = text("", size: 11.5, color: .secondaryLabelColor, wrap: true)
@@ -666,21 +668,21 @@ final class UsagePage: NSObject {
         startDateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         endDateLabel.setContentHuggingPriority(.required, for: .horizontal)
         endDateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        customRangeArrowView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+        customRangeArrowView.setContentHuggingPriority(.required, for: .horizontal)
+        customRangeArrowView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        customDateSummaryBadge.label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        customDateSummaryBadge.setContentHuggingPriority(.required, for: .horizontal)
+        customDateSummaryBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         for picker in [startDatePicker, endDatePicker] {
-            picker.datePickerStyle = .textFieldAndStepper
-            picker.datePickerElements = .yearMonthDay
-            picker.controlSize = .small
-            picker.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
             picker.locale = Locale(identifier: "en_US_POSIX")
             picker.calendar = Calendar(identifier: .gregorian)
             picker.timeZone = .current
-            picker.isBezeled = true
-            picker.isBordered = true
-            picker.drawsBackground = true
-            picker.translatesAutoresizingMaskIntoConstraints = false
-            picker.widthAnchor.constraint(greaterThanOrEqualToConstant: 108).isActive = true
-            picker.heightAnchor.constraint(equalToConstant: 24).isActive = true
         }
+        startDatePicker.pickerRole = .rangeStart
+        endDatePicker.pickerRole = .rangeEnd
+        startDatePicker.identifier = NSUserInterfaceItemIdentifier("usage-custom-start-picker")
+        endDatePicker.identifier = NSUserInterfaceItemIdentifier("usage-custom-end-picker")
         startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
         endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
         startDatePicker.setAccessibilityLabel(L10n.t("usage.custom.start_date"))
@@ -691,7 +693,13 @@ final class UsagePage: NSObject {
         customDateErrorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         customDateErrorLabel.isHidden = true
 
-        let customDateInner = horizontal([startDateLabel, startDatePicker, endDateLabel, endDatePicker, customDateErrorLabel, flexibleSpace()], spacing: 8)
+        let customDateInner = horizontal(
+            [startDateLabel, startDatePicker, customRangeArrowView, endDateLabel, endDatePicker, customDateSummaryBadge, customDateErrorLabel, flexibleSpace()],
+            spacing: 7
+        )
+        customDateInner.setCustomSpacing(10, after: startDatePicker)
+        customDateInner.setCustomSpacing(10, after: customRangeArrowView)
+        customDateInner.setCustomSpacing(10, after: endDatePicker)
         customDateInner.alignment = .centerY
         customDateInner.detachesHiddenViews = true
         customDateRow.boxType = .custom
@@ -950,6 +958,12 @@ final class UsagePage: NSObject {
         startDatePicker.action = #selector(customDatePickerChanged(_:))
         endDatePicker.target = self
         endDatePicker.action = #selector(customDatePickerChanged(_:))
+        startDatePicker.onWillOpenPopover = { [weak self] in
+            self?.endDatePicker.dismissPopover()
+        }
+        endDatePicker.onWillOpenPopover = { [weak self] in
+            self?.startDatePicker.dismissPopover()
+        }
         effortModeSegment.target = self
         effortModeSegment.action = #selector(effortModeChanged(_:))
         weeklyReconciliationCard.setOuterFilterAccount(selectedAccountId)
@@ -1199,10 +1213,49 @@ final class UsagePage: NSObject {
         !customStartDate.isEmpty && !customEndDate.isEmpty && customStartDate <= customEndDate
     }
 
+    private func customRangeDayCount() -> Int? {
+        guard isCustomDateRangeValid(),
+              let start = Self.parseIsoDay(customStartDate),
+              let end = Self.parseIsoDay(customEndDate) else { return nil }
+        let cal = Calendar(identifier: .gregorian)
+        let startDay = cal.startOfDay(for: start)
+        let endDay = cal.startOfDay(for: end)
+        let diff = cal.dateComponents([.day], from: startDay, to: endDay).day ?? 0
+        return max(1, diff + 1)
+    }
+
+    private func syncCustomDatePickersVisualState() {
+        let startD = Self.parseIsoDay(customStartDate)
+        let endD = Self.parseIsoDay(customEndDate)
+        let invalid = !isCustomDateRangeValid()
+        startDatePicker.pickerRole = .rangeStart
+        endDatePicker.pickerRole = .rangeEnd
+        startDatePicker.rangeStartDate = startD
+        startDatePicker.rangeEndDate = endD
+        endDatePicker.rangeStartDate = startD
+        endDatePicker.rangeEndDate = endD
+        startDatePicker.isInvalid = invalid
+        endDatePicker.isInvalid = invalid
+
+        if let days = customRangeDayCount() {
+            customDateSummaryBadge.title = days == 1
+                ? L10n.t("usage.custom.single_day")
+                : L10n.t("usage.custom.days_count", ["days": days])
+            customDateSummaryBadge.isHidden = false
+        } else {
+            customDateSummaryBadge.title = ""
+            customDateSummaryBadge.isHidden = true
+        }
+    }
+
     private func syncCustomDateControls() {
         let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
         let isCustom = periods[segIdx] == "custom"
         customDateRow.isHidden = !isCustom
+        if !isCustom {
+            startDatePicker.dismissPopover()
+            endDatePicker.dismissPopover()
+        }
         syncCustomDateRangeError()
     }
 
@@ -1238,6 +1291,7 @@ final class UsagePage: NSObject {
     }
 
     private func syncCustomDateRangeError() {
+        syncCustomDatePickersVisualState()
         let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
         guard periods[segIdx] == "custom" else {
             customDateErrorLabel.stringValue = ""
@@ -1365,7 +1419,7 @@ final class UsagePage: NSObject {
         scheduleFilterFetch()
     }
 
-    @objc func customDatePickerChanged(_ sender: NSDatePicker) {
+    @objc func customDatePickerChanged(_ sender: DesignDatePicker) {
         customStartDate = Self.isoDayString(from: startDatePicker.dateValue)
         customEndDate = Self.isoDayString(from: endDatePicker.dateValue)
         app.usageCustomStartDate = customStartDate
