@@ -206,8 +206,11 @@ test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档 与 accoun
       assert.equal(customValid.customRange?.endDate, '2026-11-26');
       assert.equal(Array.isArray(customValid.byModelEffort), true);
       assert.equal(typeof customValid.hasThinkingEffortVariants, 'boolean');
+      assert.equal('avgOutputTps' in customValid.summary, true);
       assert.equal('medianOutputTps' in customValid.summary, true);
       assert.equal('speedSampleCount' in customValid.summary, true);
+      assert.equal('speedOutputTokens' in customValid.summary, true);
+      assert.equal('speedDurationSeconds' in customValid.summary, true);
 
       const customInvalidRaw = (await exchange(dir, {
         command: 'usage_summary',

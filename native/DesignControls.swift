@@ -1551,9 +1551,9 @@ final class DesignSegmentedControl: NSControl {
         let thumbRadius: CGFloat = compact ? 5.5 : 6
         let outerRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: outerRadius, yRadius: outerRadius)
-        (isDark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.045)).setFill()
+        (isDark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.058)).setFill()
         outerPath.fill()
-        (isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.06)).setStroke()
+        (isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.075)).setStroke()
         outerPath.lineWidth = 0.5
         outerPath.stroke()
 
@@ -1565,17 +1565,17 @@ final class DesignSegmentedControl: NSControl {
         let thumbShadow = NSShadow()
         thumbShadow.shadowColor = isDark
             ? NSColor.black.withAlphaComponent(0.38)
-            : NSColor.black.withAlphaComponent(0.10)
+            : NSColor.black.withAlphaComponent(0.14)
         thumbShadow.shadowOffset = NSSize(width: 0, height: -1.0)
         thumbShadow.shadowBlurRadius = 2.5
         thumbShadow.set()
 
-        let fill = isDark ? NSColor.white.withAlphaComponent(0.13) : NSColor.white.withAlphaComponent(0.95)
+        let fill = isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.99)
         fill.setFill()
         thumbPath.fill()
         NSGraphicsContext.restoreGraphicsState()
 
-        (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.07)).setStroke()
+        (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.12)).setStroke()
         thumbPath.lineWidth = 0.6
         thumbPath.stroke()
         Design.drawSpecularBevel(in: thumbRect, cornerRadius: thumbRadius, isDark: isDark)

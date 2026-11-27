@@ -4,14 +4,12 @@ final class UsageCacheTrack: NSView {
     private(set) var percent: Double?
     private var displayedPercent: Double = 0
     private let motion = DesignMotion()
-    private let trackHeight: CGFloat = 6
-    private let scaleHeight: CGFloat = 13
+    private let trackHeight: CGFloat = 7
 
     init() {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        // G06: 6pt 轨道 + 13pt 底部的 0%/100% 基准说明，总高 22pt，压缩缓存卡底部大块空带。
-        heightAnchor.constraint(equalToConstant: trackHeight + scaleHeight + 3).isActive = true
+        heightAnchor.constraint(equalToConstant: trackHeight).isActive = true
         setAccessibilityElement(true)
         setAccessibilityRole(.progressIndicator)
         setAccessibilityLabel(L10n.t("usage.section.cache_hit_rate"))
@@ -52,9 +50,10 @@ final class UsageCacheTrack: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // 轨道贴顶部，底部 13pt 留给 0%/100% 基准说明。
-        let trackRect = NSRect(x: 0, y: bounds.height - trackHeight, width: bounds.width, height: trackHeight)
-        let path = NSBezierPath(roundedRect: trackRect, xRadius: 3, yRadius: 3)
+        let trackY = (bounds.height - trackHeight) / 2
+        let trackRect = NSRect(x: 0, y: trackY, width: bounds.width, height: trackHeight)
+        let radius = trackHeight / 2
+        let path = NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius)
         Design.track.setFill()
         path.fill()
 
@@ -63,7 +62,7 @@ final class UsageCacheTrack: NSView {
             path.addClip()
             let fillW = bounds.width * CGFloat(displayedPercent) / 100
             let fillRect = NSRect(x: 0, y: trackRect.minY, width: fillW, height: trackHeight)
-            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 3, yRadius: 3)
+            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius)
             if let grad = NSGradient(starting: Design.blue.withAlphaComponent(0.75), ending: Design.blue) {
                 grad.draw(in: fillPath, angle: 0)
             } else {
@@ -72,17 +71,5 @@ final class UsageCacheTrack: NSView {
             }
             NSGraphicsContext.restoreGraphicsState()
         }
-
-        // 0/100 两端标签（移除 0% 与 100% 处的两条竖线刻度）。
-        let scaleColor = Design.secondary
-        let labelAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
-            .foregroundColor: scaleColor
-        ]
-        let zero = "0%" as NSString
-        zero.draw(at: NSPoint(x: 0, y: trackRect.minY - scaleHeight - 1), withAttributes: labelAttrs)
-        let hundred = "100%" as NSString
-        let hundredSize = hundred.size(withAttributes: labelAttrs)
-        hundred.draw(at: NSPoint(x: max(0, bounds.width - hundredSize.width), y: trackRect.minY - scaleHeight - 1), withAttributes: labelAttrs)
     }
 }

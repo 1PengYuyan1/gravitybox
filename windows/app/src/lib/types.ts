@@ -240,10 +240,16 @@ export interface ModelUsageRaw {
   pricingKey?: string;
   pricingStatus?: string;
   pricingProvenance?: Record<string, unknown> | null;
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
   medianOutputTps?: number | null;
   median_output_tps?: number | null;
   speedSampleCount?: number;
   speed_sample_count?: number;
+  speedOutputTokens?: number;
+  speed_output_tokens?: number;
+  speedDurationSeconds?: number;
+  speed_duration_seconds?: number;
 }
 
 export interface UsagePeriodSummaryData {
@@ -255,10 +261,16 @@ export interface UsagePeriodSummaryData {
   requestCount?: number;
   estimatedUsd?: number;
   cacheHitRate?: number;
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
   medianOutputTps?: number | null;
   median_output_tps?: number | null;
   speedSampleCount?: number;
   speed_sample_count?: number;
+  speedOutputTokens?: number;
+  speed_output_tokens?: number;
+  speedDurationSeconds?: number;
+  speed_duration_seconds?: number;
   hasThinkingEffortVariants?: boolean;
   has_thinking_effort_variants?: boolean;
   databasesScanned?: number;
@@ -363,10 +375,16 @@ export interface UsageSummaryReply {
   by_model_effort?: ModelUsageRaw[];
   hasThinkingEffortVariants?: boolean;
   has_thinking_effort_variants?: boolean;
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
   medianOutputTps?: number | null;
   median_output_tps?: number | null;
   speedSampleCount?: number;
   speed_sample_count?: number;
+  speedOutputTokens?: number;
+  speed_output_tokens?: number;
+  speedDurationSeconds?: number;
+  speed_duration_seconds?: number;
   customRange?: {
     startDate: string;
     endDate: string;

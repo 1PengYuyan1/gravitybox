@@ -233,7 +233,7 @@ import Cocoa
         }
         check(conservedPrompt + conservedCached + conservedCandidates == conservedTokens, "P1-24: conserved totals breakdown must equal conserved totalTokens")
         check(conservedHourlyTokens == conservedTokens, "P1-24: todayHourly sum (\(conservedHourlyTokens)) must equal conserved totalTokens (\(conservedTokens))")
-        let totals:[String:Any] = ["totalTokens":conservedTokens,"promptTokens":conservedPrompt,"cachedTokens":conservedCached,"candidatesTokens":conservedCandidates,"requestCount":conservedRequests,"estimatedUsd":conservedUsd,"pricedModels":models.count,"unpricedModels":0,"databasesScanned":343,"databasesDiscovered":343,"availability":"complete","scanScopeDescription":"全部 343 个会话数据库","lastScannedAt":Date().timeIntervalSince1970]
+        let totals:[String:Any] = ["totalTokens":conservedTokens,"promptTokens":conservedPrompt,"cachedTokens":conservedCached,"candidatesTokens":conservedCandidates,"requestCount":conservedRequests,"estimatedUsd":conservedUsd,"avgOutputTps":148.6,"medianOutputTps":148.6,"speedSampleCount":124,"speedOutputTokens":44580,"speedDurationSeconds":300,"pricedModels":models.count,"unpricedModels":0,"databasesScanned":343,"databasesDiscovered":343,"availability":"complete","scanScopeDescription":"全部 343 个会话数据库","lastScannedAt":Date().timeIntervalSince1970]
         assistant.bridge.fixtureReply = { payload in
             switch payload["command"] as? String {
             case "status": return ["ok":true,"status":fixtureStatus,"tasks":[],"taskRevision":0]
@@ -1118,13 +1118,99 @@ import Cocoa
                 return nil
             }
             if let reqCard = findRequestCard(usage.view) {
-                let bottomTarget: NSView = usage.speedDetail.superview ?? usage.speedDetail
+                let bottomTarget: NSView = findViewById(reqCard, "speed-subcard") ?? usage.speedDetail.superview ?? usage.speedDetail
                 let bottomFrame = reqCard.convert(bottomTarget.bounds, from: bottomTarget)
                 let bottomGap = reqCard.isFlipped ? (reqCard.bounds.height - bottomFrame.maxY) : bottomFrame.minY
                 check(usage.donutLegendStack.arrangedSubviews.count == 5, "6 priced models must render 5 legend rows (got \(usage.donutLegendStack.arrangedSubviews.count))")
                 check(bottomGap <= 34, "requests-cache-card must distribute slack symmetrically instead of leaving large bottom gap below output speed row (bottomGap=\(bottomGap))")
+                check(usage.cacheTrack.bounds.height <= 8.5, "UsageCacheTrack height must omit 0%/100% scale labels (got \(usage.cacheTrack.bounds.height))")
+                if let reqSub = findViewById(reqCard, "requests-subcard"), let spdSub = findViewById(reqCard, "speed-subcard") {
+                    let rf = reqCard.convert(reqSub.bounds, from: reqSub)
+                    let sf = reqCard.convert(spdSub.bounds, from: spdSub)
+                    check(rf.maxX <= sf.minX + 0.5 && sf.maxX <= reqCard.bounds.width + 0.5, "requests-subcard and speed-subcard must sit side-by-side without overlap or overflow")
+                    check(abs(rf.width - sf.width) <= 1.0 && abs(rf.height - sf.height) <= 1.0, "requests-subcard and speed-subcard must share equal width and height")
+                } else {
+                    check(false, "requests-subcard and speed-subcard must exist inside requests-cache-card")
+                }
             } else {
                 check(false, "requests-cache-card must exist in UsagePage")
+            }
+
+            // High-scale all-time scenario (8.22B tokens, 54,741 requests, 20,681 speed samples, $2,057.03, 175 days)
+            let cal = Calendar(identifier: .gregorian)
+            let dayFmt = DateFormatter()
+            dayFmt.locale = Locale(identifier: "en_US_POSIX")
+            dayFmt.dateFormat = "yyyy-MM-dd"
+            let spanStart = dayFmt.date(from: "2026-06-05")!
+            let longDaily: [[String: Any]] = (0..<175).map { idx in
+                let d = cal.date(byAdding: .day, value: idx, to: spanStart)!
+                return ["date": dayFmt.string(from: d), "total_tokens": (idx == 170 ? 851_000_000 : 12_000_000 + (idx % 5) * 4_000_000)]
+            }
+            let highScaleModels: [[String: Any]] = [
+                ["model": "gemini-4-hydrogen-high", "totalTokens": 3_100_000_000, "promptTokens": 240_000_000, "cachedTokens": 2_840_000_000, "candidatesTokens": 20_000_000, "requestCount": 18_200, "estimatedUsd": 792.40, "priced": true],
+                ["model": "gemini-4-neon-high", "totalTokens": 2_200_000_000, "promptTokens": 180_000_000, "cachedTokens": 2_004_000_000, "candidatesTokens": 16_000_000, "requestCount": 14_100, "estimatedUsd": 486.10, "priced": true],
+                ["model": "gemini-4-carbon", "totalTokens": 1_300_000_000, "promptTokens": 100_000_000, "cachedTokens": 1_190_000_000, "candidatesTokens": 10_000_000, "requestCount": 10_200, "estimatedUsd": 342.80, "priced": true],
+                ["model": "claude-opus-5-5", "totalTokens": 900_000_000, "promptTokens": 60_000_000, "cachedTokens": 834_000_000, "candidatesTokens": 6_000_000, "requestCount": 6_800, "estimatedUsd": 228.96, "priced": true],
+                ["model": "claude-sonnet-4-6", "totalTokens": 420_000_000, "promptTokens": 30_000_000, "cachedTokens": 387_000_000, "candidatesTokens": 3_000_000, "requestCount": 3_200, "estimatedUsd": 124.50, "priced": true],
+                ["model": "gpt-5-turbo", "totalTokens": 300_000_000, "promptTokens": 24_000_000, "cachedTokens": 274_800_000, "candidatesTokens": 1_200_000, "requestCount": 2_241, "estimatedUsd": 82.27, "priced": true]
+            ]
+            usage.periodSegment.selectedSegment = 3
+            usage.applyUsagePayload([
+                "ok": true,
+                "period": "all",
+                "snapshotId": "high-scale-175d-snap",
+                "summary": [
+                    "availability": "complete",
+                    "totalTokens": 8_220_000_000,
+                    "promptTokens": 634_000_000,
+                    "cachedTokens": 7_530_000_000,
+                    "candidatesTokens": 56_200_000,
+                    "requestCount": 54_741,
+                    "estimatedUsd": 2057.03,
+                    "avgOutputTps": 182.9,
+                    "medianOutputTps": 182.9,
+                    "speedSampleCount": 20_681,
+                    "speedOutputTokens": 56_200_000,
+                    "speedDurationSeconds": 307_271,
+                    "pricedModels": 6,
+                    "unpricedModels": 0,
+                    "databasesScanned": 343,
+                    "databasesDiscovered": 343
+                ],
+                "byModel": highScaleModels,
+                "todayHourly": [],
+                "dailyTrends": longDaily
+            ], period: "all", segIdx: 3, requestKey: "high-scale-175d-test")
+            window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 880, height: 580)), display: true)
+            window.contentView?.layoutSubtreeIfNeeded(); pump()
+
+            check(usage.speedDetail.stringValue.contains("20.7K"), "High-scale speedDetail must compact 20,681 -> 20.7K (got '\(usage.speedDetail.stringValue)')")
+            check(usage.requestsMetric.stringValue.contains("54,741"), "5-digit requestCount must stay exact under 100K threshold (got '\(usage.requestsMetric.stringValue)')")
+            let reqSubcard = findViewById(usage.view, "requests-subcard")
+            let spdSubcard = findViewById(usage.view, "speed-subcard")
+            check(reqSubcard?.toolTip == nil && (reqSubcard?.accessibilityHelp() ?? "").contains("54,741"), "requests-subcard must expose exact 54,741 count via accessibilityHelp without toolTip")
+            check(spdSubcard?.toolTip == nil && (spdSubcard?.accessibilityHelp() ?? "").contains("20,681"), "speed-subcard must expose exact 20,681 samples via accessibilityHelp without toolTip")
+            let otherLegendRow = usage.donutLegendStack.arrangedSubviews.last
+            check(otherLegendRow?.toolTip == nil && (otherLegendRow?.accessibilityHelp() ?? "").contains("claude-sonnet-4-6"), "Donut Other Models legend row must expose folded models via accessibilityHelp without toolTip")
+            check(usage.trendChart.points.count >= 24 && usage.trendChart.points.count <= 27, "175-day all-time trend must aggregate into weekly points (got \(usage.trendChart.points.count))")
+            check(usage.trendChart.points.contains { $0.tooltipLabel.contains("~") }, "Weekly trend points must carry date-range tooltipLabel")
+
+            if let scroll = usage.view as? NSScrollView,
+               let doc = scroll.documentView,
+               let cacheTitle = findViewById(usage.view, "usage-cache-title"),
+               let firstLegend = usage.donutLegendStack.arrangedSubviews.first,
+               let breakdownCard = findViewById(usage.view, "model-breakdown-card") {
+                let cf = doc.convert(cacheTitle.bounds, from: cacheTitle)
+                let lf = doc.convert(firstLegend.bounds, from: firstLegend)
+                check(abs(cf.minY - lf.minY) <= 10.0, "Middle card first-line baseline must align closely (cacheMinY=\(cf.minY), legendMinY=\(lf.minY))")
+                let bf = doc.convert(breakdownCard.bounds, from: breakdownCard)
+                let visibleH = scroll.contentView.bounds.height
+                check(bf.minY < visibleH - 6.0, "880x580 UsagePage must peek model-breakdown-card header at bottom fold (minY=\(bf.minY), visibleH=\(visibleH))")
+            } else {
+                check(false, "UsagePage scroll/baseline/breakdown identifiers must exist")
+            }
+            if let content = window.contentView {
+                try? capture(content, output.appendingPathComponent("verify-light-usage-high-scale.png"))
             }
         }
         // Verify rapid page switching does not leave blank view host or drop views
@@ -4563,6 +4649,7 @@ import Cocoa
                 case mismatchEnv
             }
             var m2Mode: M2FixtureMode = .pureLocal
+            var m2IncludeEffortVariants = false
             var summaryRequests: [[String: Any]] = []
             var eventRequests: [[String: Any]] = []
             var eventMismatchEnv: String? = nil
@@ -4650,6 +4737,11 @@ import Cocoa
                                 "databasesScanned": 5, "databasesDiscovered": 5
                             ],
                             "byModel": isSshOnly ? m2SshModels : m2Models,
+                            "byModelEffort": m2IncludeEffortVariants ? [
+                                ["model": "gemini-3.8-flash-n", "thinkingEffort": "high", "totalTokens": isSshOnly ? 2200 : 6200, "promptTokens": 2400, "candidatesTokens": 600, "cachedTokens": 3200, "requestCount": 6, "estimatedUsd": 0.27, "priced": true],
+                                ["model": "gemini-3.8-flash-n", "thinkingEffort": "low", "totalTokens": isSshOnly ? 1400 : 3800, "promptTokens": 1600, "candidatesTokens": 400, "cachedTokens": 1800, "requestCount": 4, "estimatedUsd": 0.15, "priced": true]
+                            ] : [],
+                            "hasThinkingEffortVariants": m2IncludeEffortVariants,
                             "dailyTrends": [],
                             "todayHourly": []
                         ]
@@ -4780,8 +4872,9 @@ import Cocoa
                 m2Window.orderOut(nil)
             }
 
-            // 1. 纯本机单账号（无 SSH 环境）：首张卡正上方 28pt 无框上下文栏自动隐藏，顶部恢复 [刷新] 与 [导出...] 纯文字按钮且零 tooltip
-            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true, "M2: Pure-local single-account UsagePage must hide contextBarRow, environmentPill, shareNoteLabel, and accountPopup")
+            // 1. 纯本机单账号（无 SSH 环境、无思考变体）：吸顶上下文栏自动隐藏并收起至 52pt，顶部恢复 [刷新] 与 [导出...] 纯文字按钮且零 tooltip
+            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Pure-local single-account UsagePage must hide contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment")
+            check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Pure-local UsagePage sticky header height must stay 52pt")
             check(
                 !m2Usage.refreshButton.iconOnly
                     && m2Usage.refreshButton.title == L10n.t("common.refresh")
@@ -4813,7 +4906,7 @@ import Cocoa
             pureLocalLog.closeSheet()
             waitForSheetDetach(on: m2Window, description: "M2 pure-local UsageLogController to detach")
 
-            // 2. 注入混合本机 + ssh:demo（离线 demo-ssh-host）报表：首张卡正上方 28pt 无框上下文行显露、EnvironmentContextPill + 占比轻文本与 accountPopup 分列左右、tokensDetail 去重、去 SSH 前缀
+            // 2. 注入混合本机 + ssh:demo（离线 demo-ssh-host）报表：吸顶 86pt（28pt 上下文栏驻留 StickyHeaderScrollView.headerHost）、EnvironmentContextPill + 占比轻文本与 accountPopup 分列左右、tokensDetail 去重、去 SSH 前缀
             m2Mode = .mixedSsh
             m2Usage.fetch(force: true)
             pump()
@@ -4821,12 +4914,16 @@ import Cocoa
 
             check(!m2Usage.contextBarRow.isHidden && !m2Usage.environmentPill.isHidden && !m2Usage.shareNoteLabel.isHidden && !m2Usage.accountPopup.isHidden, "M2: Mixed SSH UsagePage must reveal contextBarRow, environmentPill, shareNoteLabel, and accountPopup")
             check(abs(m2Usage.contextBarRow.frame.height - 28.0) <= 0.5, "M2: UsagePage contextBarRow height must be 28pt (got \(m2Usage.contextBarRow.frame.height))")
-            if let rootStack = m2Usage.contextBarRow.superview as? NSStackView,
-               let barIdx = rootStack.arrangedSubviews.firstIndex(where: { $0 === m2Usage.contextBarRow }),
-               let cardIdx = rootStack.arrangedSubviews.firstIndex(where: { $0 is DesignCardBox }) {
-                check(barIdx < cardIdx, "M2: UsagePage contextBarRow must sit directly above the first card (barIdx=\(barIdx), cardIdx=\(cardIdx))")
+            if let stickyScroll = m2Usage.view as? StickyHeaderScrollView,
+               let docStack = stickyScroll.documentView?.subviews.first as? NSStackView,
+               let firstCard = docStack.arrangedSubviews.first(where: { $0 is DesignCardBox }) {
+                check(m2Usage.contextBarRow.superview === stickyScroll.headerHost, "M2: UsagePage contextBarRow must be hosted inside StickyHeaderScrollView.headerHost")
+                check(abs(stickyScroll.headerHost.frame.height - 86.0) <= 0.5, "M2: UsagePage sticky header height must expand to 86pt when contextBarRow is visible (got \(stickyScroll.headerHost.frame.height))")
+                let barFrame = m2Usage.contextBarRow.convert(m2Usage.contextBarRow.bounds, to: stickyScroll)
+                let cardFrame = firstCard.convert(firstCard.bounds, to: stickyScroll)
+                check(barFrame.maxY <= cardFrame.minY + 0.5, "M2: UsagePage sticky contextBarRow must sit above the first card (barMaxY=\(barFrame.maxY), cardMinY=\(cardFrame.minY))")
             } else {
-                check(false, "M2: UsagePage contextBarRow must be placed above DesignCardBox in root stack")
+                check(false, "M2: UsagePage view must be StickyHeaderScrollView containing first DesignCardBox")
             }
             check(m2Usage.accountPopup.superview?.identifier?.rawValue == "usage-context-bar", "M2: Mixed SSH UsagePage must host accountPopup inside usage-context-bar")
             check(m2Usage.environmentPill.style == .headerPill && m2Usage.environmentPill.pillHeight == 26 && m2Usage.environmentPill.triggerButton.toolTip == nil && m2Usage.environmentPill.triggerButton.acceptsFirstMouse(for: nil), "M2: UsagePage environmentPill must use .headerPill 26pt self-drawn triggerButton with nil toolTip and acceptsFirstMouse")
@@ -4879,25 +4976,40 @@ import Cocoa
                         let shareFrame = page.shareNoteLabel.convert(page.shareNoteLabel.bounds, to: contextBar)
                         check(pillFrame.maxX <= shareFrame.minX + 0.5 && shareFrame.maxX <= accFrame.minX + 0.5, "\(label): shareNoteLabel must sit cleanly between environmentPill and accountPopup")
                     }
+                    if !page.effortModeSegment.isHidden {
+                        let effortFrame = page.effortModeSegment.convert(page.effortModeSegment.bounds, to: contextBar)
+                        check(page.effortModeSegment.superview?.identifier?.rawValue == "usage-context-bar", "\(label): effortModeSegment must live inside usage-context-bar")
+                        check(effortFrame.width > 60 && abs(effortFrame.midY - contextBar.bounds.midY) <= 4.0, "\(label): effortModeSegment must stay centered in contextBar (rect=\(effortFrame))")
+                        if !page.accountPopup.isHidden {
+                            check(accFrame.maxX <= effortFrame.minX + 0.5, "\(label): accountPopup must not collide with effortModeSegment (\(accFrame.maxX) vs \(effortFrame.minX))")
+                        }
+                        if !page.environmentPill.isHidden {
+                            check(pillFrame.maxX <= effortFrame.minX + 0.5, "\(label): environmentPill must not collide with effortModeSegment (\(pillFrame.maxX) vs \(effortFrame.minX))")
+                        }
+                        check(effortFrame.maxX <= contextBar.bounds.width + 0.5, "\(label): effortModeSegment must not overflow usage-context-bar (\(effortFrame.maxX) vs \(contextBar.bounds.width))")
+                    }
                     check(accFrame.maxX <= contextBar.bounds.width + 0.5, "\(label): accountPopup must not overflow usage-context-bar (\(accFrame.maxX) vs \(contextBar.bounds.width))")
                     check(accFrame.width <= 210.5, "\(label): accountPopup width must stay within 210pt (got \(accFrame.width))")
                 }
             }
 
-            // 880pt 最小窗口宽度（扣除最大 210pt 侧边栏 -> 内容区 670pt）下验证中文单行顶栏与上下文栏零挤压/零重叠/零溢出
+            // 880pt 最小窗口宽度（扣除最大 210pt 侧边栏 -> 内容区 670pt）下验证中文单行顶栏与 4 元素上下文栏零挤压/零重叠/零溢出
+            m2IncludeEffortVariants = true
             m2Window.setContentSize(NSSize(width: 670, height: 580))
+            m2Usage.fetch(force: true)
+            waitUntil(step: 0.01, description: "M2 zh-Hans 4-element fetch") { !m2Usage.loading && !m2Usage.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
             pump()
-            assertCompactSingleLineHeaderLayout(m2Usage, "M2 zh-Hans 880pt-min header")
+            assertCompactSingleLineHeaderLayout(m2Usage, "M2 zh-Hans 880pt-min header (4-element)")
 
-            // 验证英文模式下 UsagePage 筛选栏与环境占比零中文泄漏，且在 880pt 最小窗口下保持单行顶栏零溢出
+            // 验证英文模式下 UsagePage 筛选栏、4 元素上下文栏与环境占比零中文泄漏，且在 880pt 最小窗口下保持单行顶栏零溢出
             L10n.shared.setLanguage("en", notify: false)
             let m2UsageEn = UsagePage(app: m2Host)
             m2Window.contentView = m2UsageEn.view
             m2UsageEn.fetch(force: true)
-            waitUntil(step: 0.01, description: "M2 English UsagePage fetch") { !m2UsageEn.loading }
+            waitUntil(step: 0.01, description: "M2 English UsagePage fetch") { !m2UsageEn.loading && !m2UsageEn.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
-            assertCompactSingleLineHeaderLayout(m2UsageEn, "M2 English 880pt-min header (all)")
+            assertCompactSingleLineHeaderLayout(m2UsageEn, "M2 English 880pt-min header (all + 4-element)")
             check(m2UsageEn.shareNoteLabel.stringValue.contains("Local 64%") && m2UsageEn.shareNoteLabel.stringValue.contains("SSH 36%"), "M2: English UsagePage shareNoteLabel must show Local 64% · SSH 36% (got \(m2UsageEn.shareNoteLabel.stringValue))")
             check(!m2UsageEn.tokensDetail.stringValue.contains("Local 64%") && !m2UsageEn.tokensDetail.stringValue.contains("SSH 36%"), "M2: English mixed UsagePage tokensDetail must deduplicate share note (got \(m2UsageEn.tokensDetail.stringValue))")
             let m2EnLeaks = allTextValues(m2UsageEn.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
@@ -4906,6 +5018,7 @@ import Cocoa
             m2Window.setContentSize(NSSize(width: 960, height: 640))
             m2Window.contentView?.layoutSubtreeIfNeeded()
             L10n.shared.setLanguage("zh-Hans", notify: false)
+            m2IncludeEffortVariants = false
 
             // 3. 通过 EnvironmentContextPill 切换到 ssh:demo（高亮态 + 隐藏全部占比）、切回 all、以及 accountPopup 切换与 MenuPanel all+all 缓存零污染
             let allCacheBeforeFilter = m2Host.cachedUsageReportsByPeriod["today"]?["snapshotId"] as? String
@@ -4947,15 +5060,17 @@ import Cocoa
             check(summaryRequests.last?["environmentId"] as? String == "ssh:demo" && summaryRequests.last?["accountId"] as? String == "acc-remote", "M2: Orthogonal account switch must send both environmentId and accountId")
             check(m2Usage.exportButton.isEnabled, "M2: Matching filtered report must keep exportButton enabled")
 
-            // 880pt 最小窗口宽度（英文选中超长环境与超长账号）单行顶栏与底栏零挤压/零溢出验证
+            // 880pt 最小窗口宽度（英文选中超长环境、超长账号与 4 元素并发）单行顶栏与吸顶上下文栏零挤压/零溢出验证
+            m2IncludeEffortVariants = true
             L10n.shared.setLanguage("en", notify: false)
             let m2UsageEnLong = UsagePage(app: m2Host)
             m2Window.contentView = m2UsageEnLong.view
             m2Window.setContentSize(NSSize(width: 670, height: 580))
             m2UsageEnLong.fetch(force: true)
-            waitUntil(step: 0.01, description: "M2 English long-selected UsagePage fetch") { !m2UsageEnLong.loading }
+            waitUntil(step: 0.01, description: "M2 English long-selected UsagePage fetch") { !m2UsageEnLong.loading && !m2UsageEnLong.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
-            assertCompactSingleLineHeaderLayout(m2UsageEnLong, "M2 English 880pt-min header (selected long items)")
+            assertCompactSingleLineHeaderLayout(m2UsageEnLong, "M2 English 880pt-min header (selected long items + effort)")
+            m2IncludeEffortVariants = false
             m2Window.contentView = m2Usage.view
             m2Window.setContentSize(NSSize(width: 960, height: 640))
             m2Window.contentView?.layoutSubtreeIfNeeded()
@@ -5079,7 +5194,8 @@ import Cocoa
             }
             m2Usage.applyExternalFilter(environmentId: "all")
             waitUntil(step: 0.01, description: "M2 return to pure-local report") { !m2Usage.loading && m2Usage.contextBarRow.isHidden }
-            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true, "M2: Returning to pure-local single-account report must hide contextBarRow, environmentPill, shareNoteLabel, and accountPopup again")
+            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Returning to pure-local single-account report must hide contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment again")
+            check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Returning to pure-local report must collapse sticky header back to 52pt")
         }
 
         // UsagePage & UsageLogController: Token card bottom context chips (<=2 SSH inline, >=3 SSH [+N 台] overflow), fitsSelectedTitleOnly accountPopup, unattributed option & zero-record notice
@@ -7824,22 +7940,62 @@ import Cocoa
                 v130Win.orderOut(nil)
             }
 
-            // D3 & D4 (无变体、无速率样本): 自动隐藏开关，输出速率优雅显示 "--"
-            check(v130Usage.effortModeSegment.isHidden && v130Usage.speedMetric.stringValue == "--", "v1.3.0 D3/D4: Plain report must hide effortModeSegment and show '--' speed")
+            // D3 & D4 (无变体、无速率样本): 自动隐藏开关（v130Host 含双账号，故 contextBarRow 保留 86pt 承载 accountPopup），输出速率优雅显示 "—"
+            check(v130Usage.effortModeSegment.isHidden && !v130Usage.accountPopup.isHidden && !v130Usage.contextBarRow.isHidden && v130Usage.speedMetric.stringValue == "—", "v1.3.0 D3/D4: Plain report must hide effortModeSegment while keeping accountPopup visible and show '—' speed (got '\(v130Usage.speedMetric.stringValue)')")
+            check(abs(((v130Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Multi-account plain report keeps 86pt sticky header for accountPopup")
 
-            // D3 & D4 (含思考变体与速率): 显示速率与切换开关，切换细分不发 IPC，同步重绘环图与列表
+            // 单账号场景：无思考变体时 contextBarRow 自动收起至 52pt；仅含思考变体时自动展开至 86pt（仅右侧显示切换器）
+            let savedV130Accounts = v130Host.cachedAccounts
+            v130Host.cachedAccounts = [savedV130Accounts[0]]
+            let v130SingleUsage = UsagePage(app: v130Host)
+            v130Win.contentView = v130SingleUsage.view
+            waitUntil(step: 0.01, description: "v130SingleUsage plain load") { !v130SingleUsage.loading }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            check(v130SingleUsage.effortModeSegment.isHidden && v130SingleUsage.accountPopup.isHidden && v130SingleUsage.contextBarRow.isHidden, "v1.3.0 D3: Single-account plain report must hide contextBarRow and effortModeSegment")
+            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.0 D3: Single-account plain report must collapse sticky header to 52pt")
+            v130RichMode = true
+            v130SingleUsage.fetch(force: true)
+            waitUntil(step: 0.01, description: "v130SingleUsage rich load") { !v130SingleUsage.loading && !v130SingleUsage.effortModeSegment.isHidden }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            check(!v130SingleUsage.contextBarRow.isHidden && v130SingleUsage.accountPopup.isHidden && v130SingleUsage.environmentPill.isHidden && !v130SingleUsage.effortModeSegment.isHidden, "v1.3.0 D3: Single-account rich report must reveal contextBarRow solely for right-aligned effortModeSegment")
+            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Single-account rich report must expand sticky header to 86pt")
+            v130Host.cachedAccounts = savedV130Accounts
+            v130Win.contentView = v130Usage.view
+
+            // D3 & D4 (含思考变体与速率): 上下文栏吸顶展开至 86pt、右侧显示「按模型 | 按思考档」且零原生 tooltip、切换细分不发 IPC，同步重绘环图与列表并更新条目计数
             v130RichMode = true
             v130Usage.fetch(force: true)
             waitUntil(step: 0.01, description: "v130Usage rich mode fetch") { !v130Usage.loading && v130Usage.speedMetric.stringValue == "58.6 tok/s" }
-            check(!v130Usage.effortModeSegment.isHidden && v130Usage.donutChart.slices.count == 1, "v1.3.0 D3: Folded rich mode shows effort toggle and 1 donut slice")
+            let v130Sticky = v130Usage.view as? StickyHeaderScrollView
+            check(!v130Usage.effortModeSegment.isHidden && !v130Usage.contextBarRow.isHidden && v130Usage.effortModeSegment.superview === v130Usage.contextBarRow && v130Usage.contextBarRow.superview === v130Sticky?.headerHost, "v1.3.0 D3: Effort toggle must sit inside sticky contextBarRow hosted in StickyHeaderScrollView.headerHost")
+            check(abs((v130Sticky?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Rich mode with effort variants must expand sticky header to 86pt (got \(v130Sticky?.headerHost.frame.height ?? -1))")
+            check(v130Usage.effortModeSegment.labels == ["按模型", "按思考档"] && v130Usage.effortModeSegment.toolTip == nil && !(v130Usage.effortModeSegment.accessibilityHelp() ?? "").isEmpty, "v1.3.0 D3: Effort segment must display simplified Chinese labels, nil toolTip, and non-empty accessibilityHelp")
+            check(v130Usage.modelsCountLabel.stringValue == "1 个模型", "v1.3.0 D3: Folded mode must show model count '1 个模型' (got '\(v130Usage.modelsCountLabel.stringValue)')")
+            check(v130Usage.donutChart.slices.count == 1, "v1.3.0 D3: Folded rich mode shows 1 donut slice")
             let summaryCountBeforeSplit = v130SummaryReqs.count
             v130Usage.effortModeSegment.selectedSegment = 1
             v130Usage.effortModeChanged(v130Usage.effortModeSegment)
             pump()
             check(v130SummaryReqs.count == summaryCountBeforeSplit, "v1.3.0 D3: Effort toggle must redraw synchronously without extra usage_summary IPC")
+            check(v130Usage.modelsCountLabel.stringValue == "2 项", "v1.3.0 D3: Split mode must show entry count '2 项' (got '\(v130Usage.modelsCountLabel.stringValue)')")
             check(v130Usage.donutChart.slices.count == 2 && v130Usage.donutChart.slices.contains { $0.model.contains("(High)") } && v130Usage.donutChart.slices.contains { $0.model.contains("(XHigh)") }, "v1.3.0 D3: Effort split must expand donut slices with untranslated effort names")
             let splitModelRows = v130Usage.modelsBreakdownStack.arrangedSubviews.compactMap { $0 as? ModelUsageRow }
             check(splitModelRows.count == 2 && splitModelRows.allSatisfy { !$0.effortBadge.isHidden && !$0.speedLabel.isHidden }, "v1.3.0 D3/D4: Effort split rows must render untranslated effort badge and speed")
+            if let v130Sticky {
+                v130Win.setContentSize(NSSize(width: 960, height: 420))
+                v130Sticky.layoutSubtreeIfNeeded()
+                let yBeforeScroll = v130Usage.effortModeSegment.convert(v130Usage.effortModeSegment.bounds, to: v130Win.contentView).origin.y
+                v130Sticky.contentView.scroll(to: NSPoint(x: 0, y: 120))
+                v130Sticky.reflectScrolledClipView(v130Sticky.contentView)
+                v130Sticky.layoutSubtreeIfNeeded()
+                pump()
+                let yAfterScroll = v130Usage.effortModeSegment.convert(v130Usage.effortModeSegment.bounds, to: v130Win.contentView).origin.y
+                check(v130Sticky.contentView.bounds.origin.y > 10 && abs(yAfterScroll - yBeforeScroll) <= 0.5 && !v130Sticky.headerDivider.isHidden, "v1.3.0 D3: Sticky effortModeSegment Y must stay pinned on scroll and reveal headerDivider (scrollY=\(v130Sticky.contentView.bounds.origin.y), before=\(yBeforeScroll), after=\(yAfterScroll))")
+                v130Sticky.contentView.scroll(to: .zero)
+                v130Sticky.reflectScrolledClipView(v130Sticky.contentView)
+                v130Win.setContentSize(NSSize(width: 960, height: 680))
+                v130Sticky.layoutSubtreeIfNeeded()
+            }
 
             // D5: 自定义日期默认 7 天、非法区间拦截、单日小时柱状图、多日每日柱状图、详情弹窗只读继承
             let expectedDef = UsagePage.defaultCustomDateRange()
@@ -7921,6 +8077,8 @@ import Cocoa
             v130EnUsage.periodChanged(v130EnUsage.periodSegment)
             waitUntil(step: 0.01, description: "v130EnUsage custom fetch") { !v130EnUsage.loading }
             v130Win.contentView?.layoutSubtreeIfNeeded()
+            check(v130EnUsage.effortModeSegment.labels == ["By Model", "By Effort"], "v1.3.0 D3: English effort segment must show By Model | By Effort (got \(v130EnUsage.effortModeSegment.labels))")
+            check(v130EnUsage.modelsCountLabel.stringValue == "2 entries", "v1.3.0 D3: English split mode must show '2 entries' (got '\(v130EnUsage.modelsCountLabel.stringValue)')")
             if let hdr = findViewById(v130EnUsage.view, "usage-page-header") as? NSStackView,
                let titleV = hdr.arrangedSubviews.first(where: { $0.identifier?.rawValue == "page-title" }) {
                 let tF = titleV.convert(titleV.bounds, to: hdr)
@@ -7948,6 +8106,16 @@ import Cocoa
             }
             let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
             check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom) must contain zero Chinese characters: \(v130EnLeaks)")
+            if let enReqCard = findViewById(v130EnUsage.view, "requests-cache-card"),
+               let enReqSub = findViewById(enReqCard, "requests-subcard"),
+               let enSpdSub = findViewById(enReqCard, "speed-subcard") {
+                let rf = enReqCard.convert(enReqSub.bounds, from: enReqSub)
+                let sf = enReqCard.convert(enSpdSub.bounds, from: enSpdSub)
+                check(rf.maxX <= sf.minX + 0.5 && sf.maxX <= enReqCard.bounds.width + 0.5, "v1.3.0 English narrow UsagePage subcards must stay side-by-side inside card")
+                check(abs(rf.width - sf.width) <= 1.0 && abs(rf.height - sf.height) <= 1.0, "v1.3.0 English narrow UsagePage subcards must have equal size")
+            } else {
+                check(false, "v1.3.0 English UsagePage must contain requests-cache-card and subcards")
+            }
         }
 
         // 战区 2B 全量修复回归验证（隐私遮挡 PE-05、SSH 融合与徽标、策略弹窗、维护/关于/代理/图表）

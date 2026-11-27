@@ -14,7 +14,7 @@ import {
   normalizeThinkingEffort,
   type ThinkingEffortLevel,
 } from './model-identity.js';
-import { RecentSpeedTracker } from './usage-speed.js';
+import { WeightedSpeedTracker } from './usage-speed.js';
 import {
   normalizeEventEnvironment,
   resolveDatabaseModelFullName,
@@ -185,12 +185,12 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     count: number;
     cost: number;
     unpricedTokens: number;
-    speedTracker: RecentSpeedTracker;
+    speedTracker: WeightedSpeedTracker;
   };
   type PeriodBucket = {
     modelMap: Map<string, ModelStatsBucket>;
     effortModelMap: Map<string, ModelStatsBucket>;
-    speedTracker: RecentSpeedTracker;
+    speedTracker: WeightedSpeedTracker;
     totalIn: number;
     totalOut: number;
     totalCached: number;
@@ -208,7 +208,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
   const makePeriodBucket = (): PeriodBucket => ({
     modelMap: new Map(),
     effortModelMap: new Map(),
-    speedTracker: new RecentSpeedTracker(),
+    speedTracker: new WeightedSpeedTracker(),
     totalIn: 0,
     totalOut: 0,
     totalCached: 0,
@@ -244,7 +244,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
         count: 0,
         cost: 0,
         unpricedTokens: 0,
-        speedTracker: new RecentSpeedTracker(),
+        speedTracker: new WeightedSpeedTracker(),
       };
       map.set(bucketKey, entry);
     }
@@ -605,8 +605,11 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
           pricingKey: canonicalKey || mName,
           pricingStatus: currentPrice ? priceStatus(currentPrice, now * 1000) : 'historical',
           pricingProvenance: currentPrice?.provenance ?? null,
+          avg_output_tps: speed.avg_output_tps,
           median_output_tps: speed.median_output_tps,
           speed_sample_count: speed.speed_sample_count,
+          speed_output_tokens: speed.speed_output_tokens,
+          speed_duration_seconds: speed.speed_duration_seconds,
         });
       } else {
         if (countPricingStatus) unpricedCount++;
@@ -622,8 +625,11 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
           estimated_usd: 0,
           priced: false,
           unpriced_tokens: stats.unpricedTokens,
+          avg_output_tps: speed.avg_output_tps,
           median_output_tps: speed.median_output_tps,
           speed_sample_count: speed.speed_sample_count,
+          speed_output_tokens: speed.speed_output_tokens,
+          speed_duration_seconds: speed.speed_duration_seconds,
         });
       }
     }
@@ -649,12 +655,18 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
         ...(bucket.totalWrite > 0 ? { cache_write_tokens: bucket.totalWrite } : {}),
         total_tokens: bucket.totalAll,
         request_count: bucket.totalCount,
+        avg_output_tps: periodSpeed.avg_output_tps,
         median_output_tps: periodSpeed.median_output_tps,
         speed_sample_count: periodSpeed.speed_sample_count,
+        speed_output_tokens: periodSpeed.speed_output_tokens,
+        speed_duration_seconds: periodSpeed.speed_duration_seconds,
       },
       estimated_usd: Math.round(bucket.periodUsd * 1e8) / 1e8,
+      avg_output_tps: periodSpeed.avg_output_tps,
       median_output_tps: periodSpeed.median_output_tps,
       speed_sample_count: periodSpeed.speed_sample_count,
+      speed_output_tokens: periodSpeed.speed_output_tokens,
+      speed_duration_seconds: periodSpeed.speed_duration_seconds,
       by_model: byModel,
       by_model_effort: byModelEffort,
       priced_models: pricedCount,

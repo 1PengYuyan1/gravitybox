@@ -505,9 +505,11 @@ final class UsagePage: NSObject {
     let requestDetailsButton = button(L10n.t("usage.request_details_btn"), target: nil, action: #selector(showLog))
     let cacheRateDetail = text("", size: 11, color: .secondaryLabelColor, wrap: true)
     let requestsMetric = metricValue()
-    let requestsDetail = text("", size: 11, color: .secondaryLabelColor, wrap: true)
+    let requestsDetail = text("", size: 10.5, color: Design.secondary, wrap: false)
     let speedMetric = metricValue()
-    let speedDetail = text(L10n.t("usage.speed.no_samples"), size: 11, color: .secondaryLabelColor, wrap: true)
+    let speedDetail = text(L10n.t("usage.speed.no_samples"), size: 10.5, color: Design.secondary, wrap: false)
+    private var requestsSubcardBox: DesignCardBox?
+    private var speedSubcardBox: DesignCardBox?
 
     // 中部可视化图表
     let trendTitleLabel = text(L10n.t("usage.trend_title.today"), size: 13.5, weight: .semibold)
@@ -524,8 +526,8 @@ final class UsagePage: NSObject {
         action: nil,
         compact: true,
         equalWidthSegments: false,
-        segmentHorizontalPadding: 14,
-        minSegmentWidth: 56
+        segmentHorizontalPadding: 12,
+        minSegmentWidth: 48
     )
     let modelsBreakdownStack = NSStackView()
     let modelsCountLabel = text("", size: 11.5, color: .secondaryLabelColor)
@@ -732,7 +734,19 @@ final class UsagePage: NSObject {
         accountPopup.setContentHuggingPriority(.required, for: .horizontal)
         accountPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        contextBarRow = horizontal([environmentPill, shareNoteLabel, flexibleSpace(), accountPopup], spacing: 8)
+        effortModeSegment.selectedSegment = isEffortSplitMode ? 1 : 0
+        effortModeSegment.controlSize = .small
+        effortModeSegment.setAccessibilityLabel(L10n.t("usage.model_view.a11y"))
+        effortModeSegment.toolTip = nil
+        effortModeSegment.setAccessibilityHelp(L10n.t("usage.model_view.tooltip"))
+        effortModeSegment.identifier = NSUserInterfaceItemIdentifier("usage-effort-mode-segment")
+        effortModeSegment.setContentHuggingPriority(.required, for: .horizontal)
+        effortModeSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
+        effortModeSegment.translatesAutoresizingMaskIntoConstraints = false
+        effortModeSegment.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        effortModeSegment.isHidden = true
+
+        contextBarRow = horizontal([environmentPill, shareNoteLabel, flexibleSpace(), accountPopup, effortModeSegment], spacing: 8)
         contextBarRow.alignment = .centerY
         contextBarRow.detachesHiddenViews = true
         contextBarRow.identifier = NSUserInterfaceItemIdentifier("usage-context-bar")
@@ -786,12 +800,10 @@ final class UsagePage: NSObject {
         headerRow.identifier = NSUserInterfaceItemIdentifier("usage-page-header")
         headerRow.setCustomSpacing(0, after: headerSpacer)
 
-        let root = vertical([headerRow], spacing: Design.Spacing.roomy)
+        let root = vertical([headerRow], spacing: Design.Spacing.standard)
         root.detachesHiddenViews = true
-        root.addArrangedSubview(contextBarRow)
-        root.setCustomSpacing(10, after: contextBarRow)
         root.addArrangedSubview(customDateRow)
-        root.setCustomSpacing(10, after: customDateRow)
+        root.setCustomSpacing(8, after: customDateRow)
         root.addArrangedSubview(historicalEnvNoticeBox)
         totalTokensMetric.font = .monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
         trendHoverDetailLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
@@ -802,12 +814,13 @@ final class UsagePage: NSObject {
         let trendTitleStack = vertical([trendTitleLabel, trendHoverDetailLabel], spacing: 3)
         trendTitleStack.alignment = .trailing
         trendTitleStack.detachesHiddenViews = true
-        let trendHeader = horizontal([vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 6), flexibleSpace(), trendTitleStack])
+        let trendHeader = horizontal([vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 4), flexibleSpace(), trendTitleStack])
 
-        let trend = vertical([trendHeader, trendChart], spacing: 12)
+        trendChart.setFixedHeight(86)
+        let trend = vertical([trendHeader, trendChart], spacing: 8)
         trend.detachesHiddenViews = true
         fillWidth(trendHeader, in: trend); fillWidth(trendChart, in: trend)
-        root.addArrangedSubview(group([trend]))
+        root.addArrangedSubview(group([trend], inset: 14))
         costTitle.font = .systemFont(ofSize: 13, weight: .semibold)
         costTitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         costStatusBadge.label.font = .systemFont(ofSize: 10, weight: .semibold)
@@ -850,74 +863,108 @@ final class UsagePage: NSObject {
         donutContent.detachesHiddenViews = true
         for row in donutContent.arrangedSubviews { fillWidth(row, in: donutContent) }
 
-        requestsMetric.font = .monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
-        cacheRateMetric.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
-        speedMetric.font = .monospacedDigitSystemFont(ofSize: 20, weight: .semibold)
-        speedMetric.stringValue = "--"
+        cacheRateMetric.font = .monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
+        Self.applyRequestsMetricValue(requestsMetric, requests: nil)
+        Self.applySpeedMetricValue(speedMetric, tps: nil)
         requestDetailsButton.controlSize = .small
         let requestHeading = horizontal([text(L10n.t("usage.section.requests_cache"), size: 13, weight: .semibold), flexibleSpace(), requestDetailsButton], spacing: 8)
         requestHeading.alignment = .centerY
         requestHeading.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        let requestLeft = vertical([text(L10n.t("usage.section.total_requests"), size: 11.5, weight: .medium, color: .labelColor), requestsDetail], spacing: 3)
-        let requestStats = horizontal([requestLeft, flexibleSpace(), requestsMetric], spacing: 10)
-        requestStats.alignment = .centerY
-        let cacheLeft = vertical([text(L10n.t("usage.section.cache_hit_rate"), size: 11.5, weight: .medium, color: .labelColor), cacheRateDetail], spacing: 2)
+
+        let cacheTitle = text(L10n.t("usage.section.cache_hit_rate"), size: 12, weight: .semibold, color: .labelColor)
+        cacheTitle.identifier = NSUserInterfaceItemIdentifier("usage-cache-title")
+        let cacheLeft = vertical([cacheTitle, cacheRateDetail], spacing: 3)
         let cacheHeading = horizontal([cacheLeft, flexibleSpace(), cacheRateMetric], spacing: 10)
         cacheHeading.alignment = .centerY
-        let cacheStats = vertical([cacheHeading, cacheTrack], spacing: 8)
+        let cacheStats = vertical([cacheHeading, cacheTrack], spacing: 9)
         fillWidth(cacheHeading, in: cacheStats); fillWidth(cacheTrack, in: cacheStats)
-        let speedLeft = vertical([text(L10n.t("usage.section.output_speed"), size: 11.5, weight: .medium, color: .labelColor), speedDetail], spacing: 2)
-        let speedStats = horizontal([speedLeft, flexibleSpace(), speedMetric], spacing: 10)
-        speedStats.alignment = .centerY
 
-        // 当左侧费用卡因 5 行图例变高时，将额外纵向空间对称平分给「请求总数」「缓存命中率」与「输出速率」三个区块的上下留白，消除底部大块空白
-        func makeBalancedSlot(for content: NSView) -> (host: NSView, padGuide: NSLayoutGuide) {
-            let host = NSView()
-            host.translatesAutoresizingMaskIntoConstraints = false
-            host.setContentHuggingPriority(NSLayoutConstraint.Priority(200), for: .vertical)
-            let topPad = NSLayoutGuide()
-            let bottomPad = NSLayoutGuide()
-            host.addLayoutGuide(topPad)
-            host.addLayoutGuide(bottomPad)
-            host.addSubview(content)
-            content.translatesAutoresizingMaskIntoConstraints = false
-            let zeroPad = topPad.heightAnchor.constraint(equalToConstant: 0)
-            zeroPad.priority = NSLayoutConstraint.Priority(210)
+        // 当左侧费用卡因 5 行图例变高时，保留右侧首行与左侧图例首行同一 12pt 起跑线，把额外纵向空间放在进度条与下方双列子卡之间
+        let cacheFlexGap = NSView()
+        cacheFlexGap.translatesAutoresizingMaskIntoConstraints = false
+        cacheFlexGap.setContentHuggingPriority(NSLayoutConstraint.Priority(200), for: .vertical)
+        cacheFlexGap.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(200), for: .vertical)
+        let collapseFlexGap = cacheFlexGap.heightAnchor.constraint(equalToConstant: 0)
+        collapseFlexGap.priority = NSLayoutConstraint.Priority(210)
+        collapseFlexGap.isActive = true
+
+        func makeEfficiencySubcard(id: String, title: String, metric: NSTextField, detail: NSTextField) -> DesignCardBox {
+            let titleLabel = text(title, size: 11, weight: .medium, color: Design.secondary)
+            titleLabel.cell?.wraps = false
+            titleLabel.maximumNumberOfLines = 1
+            titleLabel.lineBreakMode = .byTruncatingTail
+            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            metric.cell?.wraps = false
+            metric.maximumNumberOfLines = 1
+            metric.lineBreakMode = .byTruncatingTail
+            metric.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            detail.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            detail.textColor = Design.secondary
+            detail.cell?.wraps = false
+            detail.maximumNumberOfLines = 1
+            detail.lineBreakMode = .byTruncatingTail
+            detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+            let stack = vertical([titleLabel, metric, detail], spacing: 4)
+            stack.setCustomSpacing(5, after: metric)
+            fillWidth(titleLabel, in: stack)
+            fillWidth(metric, in: stack)
+            fillWidth(detail, in: stack)
+
+            let box = DesignCardBox()
+            box.identifier = NSUserInterfaceItemIdentifier(id)
+            box.boxType = .custom
+            box.cornerRadius = 10
+            box.borderWidth = 0.5
+            box.borderColor = Design.border
+            box.fillColor = Design.dynamicAlpha(Design.color(0x000000, 0xFFFFFF), 0.025, 0.035)
+            box.enablesHoverHighlight = false
+            box.contentViewMargins = .zero
+            box.translatesAutoresizingMaskIntoConstraints = false
+            box.setContentHuggingPriority(.required, for: .vertical)
+            box.addSubview(stack)
+            stack.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
-                topPad.topAnchor.constraint(equalTo: host.topAnchor),
-                content.topAnchor.constraint(equalTo: topPad.bottomAnchor),
-                bottomPad.topAnchor.constraint(equalTo: content.bottomAnchor),
-                bottomPad.bottomAnchor.constraint(equalTo: host.bottomAnchor),
-                topPad.heightAnchor.constraint(equalTo: bottomPad.heightAnchor),
-                content.leadingAnchor.constraint(equalTo: host.leadingAnchor),
-                content.trailingAnchor.constraint(equalTo: host.trailingAnchor),
-                zeroPad
+                stack.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 11),
+                stack.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -11),
+                stack.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
+                stack.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10)
             ])
-            return (host, topPad)
+            return box
         }
-        let requestSlot = makeBalancedSlot(for: requestStats)
-        let cacheSlot = makeBalancedSlot(for: cacheStats)
-        let speedSlot = makeBalancedSlot(for: speedStats)
 
-        let requestContent = vertical([requestHeading, divider(), requestSlot.host, divider(), cacheSlot.host, divider(), speedSlot.host], spacing: 12)
+        let requestsSubcard = makeEfficiencySubcard(
+            id: "requests-subcard",
+            title: L10n.t("usage.section.total_requests"),
+            metric: requestsMetric,
+            detail: requestsDetail
+        )
+        let speedSubcard = makeEfficiencySubcard(
+            id: "speed-subcard",
+            title: L10n.t("usage.section.output_speed"),
+            metric: speedMetric,
+            detail: speedDetail
+        )
+        let subcardsRow = horizontal([requestsSubcard, speedSubcard], spacing: 10)
+        subcardsRow.distribution = .fillEqually
+        subcardsRow.alignment = .top
+        subcardsRow.setContentHuggingPriority(.required, for: .vertical)
+        requestsSubcard.heightAnchor.constraint(equalTo: speedSubcard.heightAnchor).isActive = true
+
+        let requestContent = vertical([requestHeading, divider(), cacheStats, cacheFlexGap, subcardsRow], spacing: 12)
+        requestContent.setCustomSpacing(0, after: cacheStats)
+        requestContent.detachesHiddenViews = true
         for row in requestContent.arrangedSubviews { fillWidth(row, in: requestContent) }
-        requestSlot.padGuide.heightAnchor.constraint(equalTo: cacheSlot.padGuide.heightAnchor).isActive = true
-        speedSlot.padGuide.heightAnchor.constraint(equalTo: requestSlot.padGuide.heightAnchor).isActive = true
         let costCard = group([donutContent], inset: 15); let requestCard = group([requestContent], inset: 15); requestCard.identifier = NSUserInterfaceItemIdentifier("requests-cache-card")
         let middle = horizontal([costCard, requestCard], spacing: 12); middle.distribution = .fill; middle.alignment = .top
         costCard.heightAnchor.constraint(equalTo: requestCard.heightAnchor).isActive = true
         costCard.widthAnchor.constraint(equalTo: requestCard.widthAnchor, multiplier: 1.12).isActive = true
         root.addArrangedSubview(middle)
-        effortModeSegment.selectedSegment = isEffortSplitMode ? 1 : 0
-        effortModeSegment.controlSize = .small
-        effortModeSegment.setAccessibilityLabel(L10n.t("usage.model_view.a11y"))
-        effortModeSegment.identifier = NSUserInterfaceItemIdentifier("usage-effort-mode-segment")
-        effortModeSegment.translatesAutoresizingMaskIntoConstraints = false
-        effortModeSegment.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        effortModeSegment.isHidden = true
         modelsBreakdownStack.orientation = .vertical; modelsBreakdownStack.alignment = .leading; modelsBreakdownStack.spacing = 14
         modelsBreakdownStack.identifier = NSUserInterfaceItemIdentifier("model-usage-list")
-        let breakdownHeader = horizontal([text(L10n.t("usage.section.model_breakdown"), size: 13, weight: .semibold), effortModeSegment, flexibleSpace(), modelsCountLabel], spacing: 8)
+        let breakdownHeader = horizontal([text(L10n.t("usage.section.model_breakdown"), size: 13, weight: .semibold), flexibleSpace(), modelsCountLabel], spacing: 8)
         breakdownHeader.alignment = .centerY
         breakdownHeader.detachesHiddenViews = true
         let breakdown = vertical([breakdownHeader, modelsBreakdownStack], spacing: 16)
@@ -939,10 +986,15 @@ final class UsagePage: NSObject {
             footerRow.bottomAnchor.constraint(equalTo: footerBox.bottomAnchor, constant: -10)
         ])
         footerBox.isHidden = true
-        root.addArrangedSubview(group([breakdown])); root.addArrangedSubview(footerBox)
+        let breakdownCard = group([breakdown])
+        breakdownCard.identifier = NSUserInterfaceItemIdentifier("model-breakdown-card")
+        root.addArrangedSubview(breakdownCard); root.addArrangedSubview(footerBox)
 
-        view = scrollPage(root)
+        view = scrollPage(root, stickySubHeader: contextBarRow)
         super.init()
+
+        self.requestsSubcardBox = requestsSubcard
+        self.speedSubcardBox = speedSubcard
 
         trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[initialPeriodSeg])
         trendChart.onHoverPoint = { [weak self] point in
@@ -1173,8 +1225,14 @@ final class UsagePage: NSObject {
         )
         let showEnvPill = !environmentPill.isHidden
         let showAccountPopup = realAccountIds.count > 1 || selectedAccountId != "all"
+        let showEffortToggle = hasThinkingEffortVariants
         accountPopup.isHidden = !showAccountPopup
-        contextBarRow.isHidden = (!showEnvPill && !showAccountPopup)
+        effortModeSegment.isHidden = !showEffortToggle
+        let shouldHide = !showEnvPill && !showAccountPopup && !showEffortToggle
+        if contextBarRow.isHidden != shouldHide {
+            contextBarRow.isHidden = shouldHide
+            (view as? StickyHeaderScrollView)?.refreshHeaderHeight()
+        }
     }
 
     private static func trendTitleForPeriod(_ period: String) -> String {
@@ -1198,6 +1256,56 @@ final class UsagePage: NSObject {
             }
         }
         return nil
+    }
+
+    private static func applyRequestsMetricValue(_ label: NSTextField, requests: Int?) {
+        let mainFont = NSFont.monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
+        let unitFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        guard let requests else {
+            label.font = mainFont
+            label.textColor = Design.primary
+            label.stringValue = "—"
+            return
+        }
+        let countStr = InterfaceText.formatCompactCount(requests, compactThreshold: 100_000)
+        let full = L10n.t("usage.requests.value", ["count": countStr])
+        let attr = NSMutableAttributedString(string: full, attributes: [
+            .font: mainFont,
+            .foregroundColor: Design.primary
+        ])
+        if let countRange = full.range(of: countStr) {
+            let nsCount = NSRange(countRange, in: full)
+            if nsCount.location > 0 {
+                attr.addAttributes([.font: unitFont, .foregroundColor: Design.secondary], range: NSRange(location: 0, length: nsCount.location))
+            }
+            let suffixStart = nsCount.location + nsCount.length
+            let fullLength = (full as NSString).length
+            if suffixStart < fullLength {
+                attr.addAttributes([.font: unitFont, .foregroundColor: Design.secondary], range: NSRange(location: suffixStart, length: fullLength - suffixStart))
+            }
+        }
+        label.attributedStringValue = attr
+    }
+
+    private static func applySpeedMetricValue(_ label: NSTextField, tps: Double?) {
+        let mainFont = NSFont.monospacedDigitSystemFont(ofSize: 18, weight: .semibold)
+        let unitFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        guard let tps, tps.isFinite, tps > 0 else {
+            label.font = mainFont
+            label.textColor = Design.primary
+            label.stringValue = "—"
+            return
+        }
+        let numStr = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), tps)
+        let attr = NSMutableAttributedString(string: numStr, attributes: [
+            .font: mainFont,
+            .foregroundColor: Design.primary
+        ])
+        attr.append(NSAttributedString(string: " tok/s", attributes: [
+            .font: unitFont,
+            .foregroundColor: Design.secondary
+        ]))
+        label.attributedStringValue = attr
     }
 
     private func isCustomDateRangeValid() -> Bool {
@@ -1661,8 +1769,11 @@ final class UsagePage: NSObject {
             renderedSnapshotKey = ""
             historicalEnvNoticeBox.isHidden = true
         }
-        for label in [totalTokensMetric, usdMetric, cacheRateMetric, requestsMetric] { label.stringValue = "—" }
-        speedMetric.stringValue = "--"
+        for label in [totalTokensMetric, usdMetric, cacheRateMetric] { label.stringValue = "—" }
+        Self.applyRequestsMetricValue(requestsMetric, requests: nil)
+        Self.applySpeedMetricValue(speedMetric, tps: nil)
+        requestsSubcardBox?.setAccessibilityHelp(nil)
+        speedSubcardBox?.setAccessibilityHelp(nil)
         speedDetail.stringValue = L10n.t("usage.speed.no_samples")
         costStatusBadge.isHidden = true
         tokensDetail.stringValue = L10n.t("usage.unavailable.tokens")
@@ -1673,7 +1784,7 @@ final class UsagePage: NSObject {
         cacheRateDetail.stringValue = L10n.t("usage.unavailable.cache")
         cacheTrack.update(percent: .nan)
         modelRows = []; effortModelRows = []; hasThinkingEffortVariants = false
-        effortModeSegment.isHidden = true
+        syncContextBarVisibility()
         trendChart.points = []; syncTrendHoverDetail(nil); donutChart.slices = []
         donutChart.isHidden = true
         donutLegendStack.arrangedSubviews.forEach { donutLegendStack.removeArrangedSubview($0); $0.removeFromSuperview() }
@@ -1724,12 +1835,13 @@ final class UsagePage: NSObject {
         let total = intVal(summary, "totalTokens")
         let isUnavailable = (summary["availability"] as? String) == "unavailable"
         let envFingerprint = UsageFilterSupport.breakdownFingerprint(breakdown, environments: envs)
-        let rawTpsKey = (Self.optionalPositiveDoubleVal(summary, keys: ["medianOutputTps", "median_output_tps"])
-            ?? Self.optionalPositiveDoubleVal(value, keys: ["medianOutputTps", "median_output_tps"])).map { String(format: "%.1f", $0) } ?? "nil"
+        let rawTpsKey = (Self.optionalPositiveDoubleVal(summary, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])
+            ?? Self.optionalPositiveDoubleVal(value, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])).map { String(format: "%.1f", $0) } ?? "nil"
         let speedCountKey = intVal(summary, "speedSampleCount", fallback: intVal(summary, "speed_sample_count", fallback: intVal(value, "speedSampleCount", fallback: intVal(value, "speed_sample_count"))))
+        let speedOutKey = intVal(summary, "speedOutputTokens", fallback: intVal(summary, "speed_output_tokens", fallback: intVal(value, "speedOutputTokens", fallback: intVal(value, "speed_output_tokens"))))
         let customRangeKey = period == "custom" ? ":\(customStartDate)..\(customEndDate)" : ""
         let rawHasEffortFlag = (value["hasThinkingEffortVariants"] as? Bool) ?? (value["has_thinking_effort_variants"] as? Bool)
-        let snapshotKey = "\(value["snapshotId"] ?? ""):\(period)\(customRangeKey):\(expectedEnv):\(expectedAcc):\(summary["availability"] ?? ""):\(summary["failedDatabasesCount"] ?? 0):\(summary["skippedLargeRecords"] ?? 0):\(summary["unknownTimeRecords"] ?? 0):\(total):\(rawTpsKey):\(speedCountKey):\(rawHasEffortFlag ?? false):\(envFingerprint)"
+        let snapshotKey = "\(value["snapshotId"] ?? ""):\(period)\(customRangeKey):\(expectedEnv):\(expectedAcc):\(summary["availability"] ?? ""):\(summary["failedDatabasesCount"] ?? 0):\(summary["skippedLargeRecords"] ?? 0):\(summary["unknownTimeRecords"] ?? 0):\(total):\(rawTpsKey):\(speedCountKey):\(speedOutKey):\(rawHasEffortFlag ?? false):\(envFingerprint)"
         if !snapshotKey.hasPrefix(":") && snapshotKey == self.renderedSnapshotKey {
             self.syncExportButtonState(for: period, environmentId: expectedEnv, accountId: expectedAcc)
             return
@@ -1767,8 +1879,8 @@ final class UsagePage: NSObject {
         }
         self.hasThinkingEffortVariants = rawHasEffortFlag ?? detectedVariants
         self.effortModelRows = rawEffortRows.isEmpty ? rows : ModelUsageFold.sortByUsage(rawEffortRows)
-        self.effortModeSegment.isHidden = !self.hasThinkingEffortVariants
         self.effortModeSegment.selectedSegment = self.isEffortSplitMode ? 1 : 0
+        self.syncContextBarVisibility()
         let pricedCount = (summary["pricedModels"] as? Int) ?? (summary["priced_models"] as? Int) ?? (value["pricedModels"] as? Int) ?? 0
         let unpricedCount = (summary["unpricedModels"] as? Int) ?? (summary["unpriced_models"] as? Int) ?? (value["unpricedModels"] as? Int) ?? 0
         let costSummary = UsageMetricsPresentation.evaluateCost(
@@ -1794,25 +1906,51 @@ final class UsagePage: NSObject {
         self.cacheTrack.update(percent: cacheDenom > 0 ? cacheHit : 0)
         self.cacheRateDetail.stringValue = L10n.t("usage.cache.read_detail", ["count": self.formatCompactTokens(cached)])
 
-        self.requestsMetric.stringValue = L10n.t("usage.requests.value", ["count": InterfaceText.formatInteger(requests)])
+        Self.applyRequestsMetricValue(self.requestsMetric, requests: requests)
         let avgIn = requests > 0 ? total / requests : 0
         self.requestsDetail.stringValue = requests > 0 ? L10n.t("usage.requests.avg_per_call", ["count": self.formatCompactTokens(avgIn)]) : L10n.t("usage.requests.none")
+        self.requestsSubcardBox?.setAccessibilityHelp(
+            requests > 0
+                ? L10n.t("usage.requests.subcard_tooltip", [
+                    "count": InterfaceText.formatInteger(requests),
+                    "avg": self.formatCompactTokens(avgIn)
+                ])
+                : nil
+        )
 
-        let medianTps = Self.optionalPositiveDoubleVal(summary, keys: ["medianOutputTps", "median_output_tps"])
-            ?? Self.optionalPositiveDoubleVal(value, keys: ["medianOutputTps", "median_output_tps"])
+        let avgTps = Self.optionalPositiveDoubleVal(summary, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])
+            ?? Self.optionalPositiveDoubleVal(value, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])
         let speedSamples = intVal(
             summary,
             "speedSampleCount",
             fallback: intVal(summary, "speed_sample_count", fallback: intVal(value, "speedSampleCount", fallback: intVal(value, "speed_sample_count")))
         )
-        if let speedText = UsageMetricsPresentation.formatOutputTps(medianTps) {
-            self.speedMetric.stringValue = speedText
+        let speedOutputTokens = intVal(
+            summary,
+            "speedOutputTokens",
+            fallback: intVal(summary, "speed_output_tokens", fallback: intVal(value, "speedOutputTokens", fallback: intVal(value, "speed_output_tokens")))
+        )
+        Self.applySpeedMetricValue(self.speedMetric, tps: avgTps)
+        if UsageMetricsPresentation.formatOutputTps(avgTps) != nil {
             self.speedDetail.stringValue = speedSamples > 0
-                ? L10n.t("usage.speed.median_desc", ["count": InterfaceText.formatInteger(speedSamples)])
+                ? L10n.t("usage.speed.weighted_desc", ["count": InterfaceText.formatCompactCount(speedSamples, compactThreshold: 10_000)])
                 : ""
+            if speedSamples > 0 {
+                let exactCount = InterfaceText.formatInteger(speedSamples)
+                self.speedSubcardBox?.setAccessibilityHelp(
+                    speedOutputTokens > 0
+                        ? L10n.t("usage.speed.subcard_tooltip_tokens", [
+                            "count": exactCount,
+                            "tokens": self.formatCompactTokens(speedOutputTokens)
+                        ])
+                        : L10n.t("usage.speed.subcard_tooltip", ["count": exactCount])
+                )
+            } else {
+                self.speedSubcardBox?.setAccessibilityHelp(nil)
+            }
         } else {
-            self.speedMetric.stringValue = "--"
             self.speedDetail.stringValue = L10n.t("usage.speed.no_samples")
+            self.speedSubcardBox?.setAccessibilityHelp(nil)
         }
 
         self.updateReadStatus(summary, foldedUnpricedCount: effectiveUnpricedCount)
@@ -1911,7 +2049,7 @@ final class UsagePage: NSObject {
             let backendFlag = (value["hasThinkingEffortVariants"] as? Bool) ?? (value["has_thinking_effort_variants"] as? Bool)
             self.hasThinkingEffortVariants = backendFlag ?? detected
             self.effortModelRows = rawEffort.isEmpty ? self.modelRows : ModelUsageFold.sortByUsage(rawEffort)
-            self.effortModeSegment.isHidden = !self.hasThinkingEffortVariants
+            self.syncContextBarVisibility()
         }
         let showEffortSplit = hasThinkingEffortVariants && isEffortSplitMode
         let activeRows = showEffortSplit ? effortModelRows : modelRows
@@ -1935,25 +2073,14 @@ final class UsagePage: NSObject {
                 trendChart.points = UsageTrendChartView.hourlyPoints(hourly, isToday: isToday, datePrefix: resolvedStart.isEmpty ? nil : resolvedStart)
             } else {
                 let daily = (value["dailyTrends"] as? [[String: Any]]) ?? (summary["daily_trends"] as? [[String: Any]]) ?? []
-                trendChart.points = daily.map { d in
-                    let dateStr = (d["date"] as? String) ?? ""
-                    let shortDate = dateStr.count >= 10 ? String(dateStr.suffix(5)) : dateStr
-                    let t = (d["total_tokens"] as? Int) ?? (d["totalTokens"] as? Int) ?? 0
-                    return .init(label: shortDate, tokens: t)
-                }
+                trendChart.points = UsageTrendChartView.dailyPoints(daily)
             }
         } else {
             let daily = (value["dailyTrends"] as? [[String: Any]]) ?? (summary["daily_trends"] as? [[String: Any]]) ?? []
-            // segIdx == 1: 7天; segIdx == 2: 30天; segIdx == 3: 全部 (展示完整 30 天或更长历史，杜绝被截成14天)
+            // segIdx == 1: 7天; segIdx == 2: 30天; segIdx == 3: 全部 (展示完整 30 天或更长历史，长跨度由 dailyPoints 自动周/月聚合)
             let count = segIdx == 1 ? 7 : (segIdx == 2 ? 30 : max(30, daily.count))
-            let slice = daily.suffix(count)
-            let pts: [UsageTrendChartView.Point] = slice.map { d in
-                let dateStr = (d["date"] as? String) ?? ""
-                let shortDate = dateStr.count >= 10 ? String(dateStr.suffix(5)) : dateStr
-                let t = (d["total_tokens"] as? Int) ?? (d["totalTokens"] as? Int) ?? 0
-                return .init(label: shortDate, tokens: t)
-            }
-            trendChart.points = pts
+            let slice = Array(daily.suffix(count))
+            trendChart.points = UsageTrendChartView.dailyPoints(slice)
         }
         let maxPoint = trendChart.points.max(by: { $0.tokens < $1.tokens })
         syncTrendHoverDetail(nil)
@@ -1983,10 +2110,11 @@ final class UsagePage: NSObject {
         let effectiveTotalUsd = max(totalUsd, totalPricedUsd)
 
         let topCount = 4
-        var topSlices: [(name: String, usd: Double, tokens: Int, color: NSColor)] = []
+        var topSlices: [(name: String, usd: Double, tokens: Int, color: NSColor, accessibilityDetail: String?)] = []
         var otherUsd = 0.0
         var otherTokens = 0
         var otherCount = 0
+        var otherItems: [(name: String, usd: Double)] = []
 
         for (idx, item) in pricedModels.enumerated() {
             let baseName = InterfaceText.localizedModelLabel(item["model"] as? String)
@@ -1997,16 +2125,26 @@ final class UsagePage: NSObject {
             let mTokens = intVal(item, "totalTokens", fallback: intVal(item, "total_tokens"))
             if idx < topCount || pricedModels.count <= 5 {
                 let color = palette[idx % palette.count]
-                topSlices.append((name: name, usd: mUsd, tokens: mTokens, color: color))
+                topSlices.append((name: name, usd: mUsd, tokens: mTokens, color: color, accessibilityDetail: nil))
             } else {
                 otherUsd += mUsd
                 otherTokens += mTokens
                 otherCount += 1
+                otherItems.append((name: name, usd: mUsd))
             }
         }
 
         if otherCount > 0 && otherUsd > 0 {
-            topSlices.append((name: L10n.t("usage.donut.other_models", ["count": otherCount]), usd: otherUsd, tokens: otherTokens, color: .systemGray))
+            let sep = L10n.shared.isEnglish ? ", " : "、"
+            let preview = otherItems.prefix(6).map { "\($0.name) (\(self.formatUsd($0.usd)))" }.joined(separator: sep)
+            let tip = otherItems.count > 6 ? "\(preview)…" : preview
+            topSlices.append((
+                name: L10n.t("usage.donut.other_models", ["count": otherCount]),
+                usd: otherUsd,
+                tokens: otherTokens,
+                color: Design.color(0x94A3B8, 0x64748B),
+                accessibilityDetail: tip
+            ))
         }
 
         for (_, slice) in topSlices.enumerated() {
@@ -2044,6 +2182,7 @@ final class UsagePage: NSObject {
             ])
             let row = horizontal([dotWrap, details], spacing: 7)
             row.alignment = .top
+            row.setAccessibilityHelp(slice.accessibilityDetail)
             details.translatesAutoresizingMaskIntoConstraints = false
             details.widthAnchor.constraint(equalTo: row.widthAnchor, constant: -15).isActive = true
             donutLegendStack.addArrangedSubview(row)
@@ -2069,7 +2208,15 @@ final class UsagePage: NSObject {
             modelsBreakdownStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
-        modelsCountLabel.stringValue = activeRows.isEmpty ? "" : L10n.t("usage.models.count", ["count": activeRows.count])
+        if activeRows.isEmpty {
+            modelsCountLabel.stringValue = ""
+        } else if showEffortSplit {
+            modelsCountLabel.stringValue = activeRows.count == 1
+                ? L10n.t("usage.models.entry_single")
+                : L10n.t("usage.models.entries_count", ["count": activeRows.count])
+        } else {
+            modelsCountLabel.stringValue = L10n.t("usage.models.count", ["count": activeRows.count])
+        }
 
         guard !activeRows.isEmpty else {
             let empty = vertical([symbol("chart.bar.doc.horizontal", size: 22, color: Design.secondary), text(L10n.t("usage.models.empty"), size: 13, color: Design.secondary)], spacing: 10)
@@ -2082,7 +2229,7 @@ final class UsagePage: NSObject {
             let name = InterfaceText.localizedModelLabel(item["model"] as? String)
             let rawModelId = (item["modelId"] as? String) ?? (item["model_id"] as? String)
             let effortRaw = showEffortSplit ? ((item["thinkingEffort"] as? String) ?? (item["thinking_effort"] as? String)) : nil
-            let itemTps = Self.optionalPositiveDoubleVal(item, keys: ["medianOutputTps", "median_output_tps", "outputTps", "output_tps"])
+            let itemTps = Self.optionalPositiveDoubleVal(item, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps", "outputTps", "output_tps"])
             let mTokens = intVal(item, "totalTokens", fallback: intVal(item, "total_tokens"))
             let mIn = intVal(item, "promptTokens", fallback: intVal(item, "input_tokens"))
             let mOut = intVal(item, "candidatesTokens", fallback: intVal(item, "output_tokens"))

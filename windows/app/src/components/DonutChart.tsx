@@ -1,4 +1,4 @@
-import { formatUsd } from '../lib/format';
+import { formatCompactUsd, formatUsd } from '../lib/format';
 
 export interface DonutSlice {
   label: string;
@@ -51,7 +51,7 @@ export function DonutChart({
   const gap = slices.length > 1 ? 2.5 : 0;
 
   return (
-    <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }}>
+    <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }} title={formatUsd(totalUsd)}>
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
         <circle
           cx={size / 2}
@@ -107,7 +107,7 @@ export function DonutChart({
             lineHeight: 1.15,
           }}
         >
-          {formatUsd(totalUsd)}
+          {formatCompactUsd(totalUsd)}
         </div>
         <div
           style={{

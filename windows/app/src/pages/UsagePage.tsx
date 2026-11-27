@@ -11,6 +11,7 @@ import {
   defaultCustomDateRange,
   foldThinkingVariants,
   formatAccountOptionLabel,
+  formatCompactCount,
   formatCompactTokens,
   formatInteger,
   formatLocalIsoDate,
@@ -87,7 +88,18 @@ export function UsagePage() {
   const [logOpen, setLogOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
   const [openDatePicker, setOpenDatePicker] = useState<'start' | 'end' | null>(null);
+  const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
   const fetchSeqRef = useRef(0);
+  const stickyHeaderRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const scroller = stickyHeaderRef.current?.closest('.gb-page-scroll') as HTMLElement | null;
+    if (!scroller) return;
+    const onScroll = () => setIsHeaderScrolled(scroller.scrollTop > 2);
+    onScroll();
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => scroller.removeEventListener('scroll', onScroll);
+  }, []);
 
   const isCustomInvalid =
     period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
@@ -220,9 +232,13 @@ export function UsagePage() {
   const cacheHitRate =
     summary.cacheHitRate ?? (cacheDenom > 0 ? (cachedTokens / cacheDenom) * 100 : 0);
 
-  const medianOutputTps =
+  const avgOutputTps =
+    summary.avgOutputTps ??
+    summary.avg_output_tps ??
     summary.medianOutputTps ??
     summary.median_output_tps ??
+    report?.avgOutputTps ??
+    report?.avg_output_tps ??
     report?.medianOutputTps ??
     report?.median_output_tps ??
     null;
@@ -234,7 +250,41 @@ export function UsagePage() {
         report?.speed_sample_count ??
         0,
     ) || 0;
-  const medianOutputTpsText = formatOutputTps(medianOutputTps);
+  const avgOutputTpsValue =
+    typeof avgOutputTps === 'number' && Number.isFinite(avgOutputTps) && avgOutputTps > 0
+      ? avgOutputTps.toFixed(1)
+      : null;
+  const speedOutputTokens =
+    Number(
+      summary.speedOutputTokens ??
+        summary.speed_output_tokens ??
+        report?.speedOutputTokens ??
+        report?.speed_output_tokens ??
+        0,
+    ) || 0;
+  const requestCountText = formatCompactCount(requestCount, locale, 100_000);
+  const requestFullText = t('usage.requests.value', { count: requestCountText });
+  const requestSuffix = requestFullText.startsWith(requestCountText)
+    ? requestFullText.slice(requestCountText.length)
+    : '';
+  const requestsSubcardTooltip =
+    !isUnavailable && requestCount > 0
+      ? t('usage.requests.subcard_tooltip', {
+          count: formatInteger(requestCount, locale),
+          avg: formatCompactTokens(Math.round(totalTokens / requestCount), locale, true),
+        })
+      : undefined;
+  const speedSubcardTooltip =
+    !isUnavailable && avgOutputTpsValue && speedSampleCount > 0
+      ? speedOutputTokens > 0
+        ? t('usage.speed.subcard_tooltip_tokens', {
+            count: formatInteger(speedSampleCount, locale),
+            tokens: formatCompactTokens(speedOutputTokens, locale, true),
+          })
+        : t('usage.speed.subcard_tooltip', {
+            count: formatInteger(speedSampleCount, locale),
+          })
+      : undefined;
 
   const foldedModelRows = useMemo(() => {
     const raw = report?.byModel ?? report?.models ?? [];
@@ -464,175 +514,200 @@ export function UsagePage() {
 
   return (
     <div className="gb-page-inner gb-fade-in">
-      {/* Page Header */}
-      <div className="gb-page-header" style={{ flexWrap: 'wrap' }}>
-        <h1 className="gb-page-title">{t('usage.title')}</h1>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div className="gb-segmented">
-            {PERIODS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                className={`gb-segmented-btn ${period === p ? 'active' : ''}`}
-                onClick={() => setPeriod(p)}
-              >
-                {t(`usage.period.${p}`)}
-              </button>
-            ))}
+      {/* Sticky Page Header & Context Bar */}
+      <div
+        ref={stickyHeaderRef}
+        className={`gb-usage-sticky-header${isHeaderScrolled ? ' is-scrolled' : ''}`}
+      >
+        <div className="gb-page-header" style={{ flexWrap: 'wrap', marginBottom: 0 }}>
+          <h1 className="gb-page-title">{t('usage.title')}</h1>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div className="gb-segmented">
+              {PERIODS.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  className={`gb-segmented-btn ${period === p ? 'active' : ''}`}
+                  onClick={() => setPeriod(p)}
+                >
+                  {t(`usage.period.${p}`)}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              disabled={!reachable || loading || isCustomInvalid}
+              onClick={() => {
+                if (isCustomInvalid) return;
+                const seq = ++fetchSeqRef.current;
+                if (!isScoped) {
+                  void fetchUsage(period, true);
+                } else {
+                  const targetKey = currentQueryKey;
+                  void fetchUsage(
+                    period,
+                    true,
+                    environmentId,
+                    accountId,
+                    period === 'custom' ? customStartDate : undefined,
+                    period === 'custom' ? customEndDate : undefined,
+                  ).then((res) => {
+                    if (fetchSeqRef.current === seq && res) {
+                      setScopedReport(res);
+                      setScopedQueryKey(targetKey);
+                    }
+                  });
+                }
+              }}
+            >
+              <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
+              <span>{t('common.refresh')}</span>
+            </button>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              disabled={!canExport}
+              onClick={handleExport}
+            >
+              <Download size={12} />
+              <span>{t('usage.export_btn')}</span>
+            </button>
           </div>
-          <button
-            type="button"
-            className="gb-btn gb-btn-sm"
-            disabled={!reachable || loading || isCustomInvalid}
-            onClick={() => {
-              if (isCustomInvalid) return;
-              const seq = ++fetchSeqRef.current;
-              if (!isScoped) {
-                void fetchUsage(period, true);
-              } else {
-                const targetKey = currentQueryKey;
-                void fetchUsage(
-                  period,
-                  true,
-                  environmentId,
-                  accountId,
-                  period === 'custom' ? customStartDate : undefined,
-                  period === 'custom' ? customEndDate : undefined,
-                ).then((res) => {
-                  if (fetchSeqRef.current === seq && res) {
-                    setScopedReport(res);
-                    setScopedQueryKey(targetKey);
-                  }
-                });
-              }
-            }}
-          >
-            <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
-            <span>{t('common.refresh')}</span>
-          </button>
-          <button
-            type="button"
-            className="gb-btn gb-btn-sm"
-            disabled={!canExport}
-            onClick={handleExport}
-          >
-            <Download size={12} />
-            <span>{t('usage.export_btn')}</span>
-          </button>
         </div>
-      </div>
 
-      {/* SSH Environment & Account Scope Filter Bar */}
-      {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0) && (
-        <div
-          className="gb-card"
-          style={{
-            padding: '9px 13px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            {normalizedSshHosts.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  <Server size={12} />
-                  <span>{t('usage.env.label')}</span>
-                </span>
-                <div className="gb-segmented" role="tablist" aria-label={t('usage.env.a11y')}>
-                  <button
-                    type="button"
-                    className={`gb-segmented-btn ${environmentId === 'all' ? 'active' : ''}`}
-                    onClick={() => setEnvironmentId('all')}
-                  >
-                    {t('usage.env.all_chip')}
-                  </button>
-                  <button
-                    type="button"
-                    className={`gb-segmented-btn ${environmentId === 'local' ? 'active' : ''}`}
-                    onClick={() => setEnvironmentId('local')}
-                  >
-                    {t('usage.env.local_label')}
-                  </button>
-                  {normalizedSshHosts.slice(0, 4).map((host) => (
-                    <button
-                      key={host.id}
-                      type="button"
-                      title={host.hostLabel}
-                      className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
-                      style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}
-                      onClick={() => setEnvironmentId(host.id)}
+        {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0 || hasThinkingEffortVariants) && (
+          <div className="gb-usage-context-bar">
+            {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                {normalizedSshHosts.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      <Server size={12} />
+                      <span>{t('usage.env.label')}</span>
+                    </span>
+                    <div className="gb-segmented" role="tablist" aria-label={t('usage.env.a11y')}>
+                      <button
+                        type="button"
+                        className={`gb-segmented-btn ${environmentId === 'all' ? 'active' : ''}`}
+                        onClick={() => setEnvironmentId('all')}
+                      >
+                        {t('usage.env.all_chip')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`gb-segmented-btn ${environmentId === 'local' ? 'active' : ''}`}
+                        onClick={() => setEnvironmentId('local')}
+                      >
+                        {t('usage.env.local_label')}
+                      </button>
+                      {normalizedSshHosts.slice(0, 4).map((host) => (
+                        <button
+                          key={host.id}
+                          type="button"
+                          title={host.hostLabel}
+                          className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
+                          style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                          onClick={() => setEnvironmentId(host.id)}
+                        >
+                          {host.state === 'offline_recent' || host.state === 'historical_only'
+                            ? t('usage.env.offline_suffix', { label: t('usage.env.ssh_label', { host: host.hostLabel }) })
+                            : t('usage.env.ssh_label', { host: host.hostLabel })}
+                        </button>
+                      ))}
+                    </div>
+                    {normalizedSshHosts.length > 4 && (
+                      <select
+                        className="gb-select"
+                        style={{ height: 26, fontSize: 11.5 }}
+                        aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 4 })}
+                        value={normalizedSshHosts.slice(4).some((h) => h.id === environmentId) ? environmentId : ''}
+                        onChange={(e) => {
+                          if (e.target.value) setEnvironmentId(e.target.value);
+                        }}
+                      >
+                        <option value="">
+                          {normalizedSshHosts.length - 4 === 1
+                            ? t('usage.env.more_hosts_one')
+                            : t('usage.env.more_hosts_many', { count: normalizedSshHosts.length - 4 })}
+                        </option>
+                        {normalizedSshHosts.slice(4).map((host) => (
+                          <option key={host.id} value={host.id}>
+                            {t('usage.env.ssh_label', { host: host.hostLabel })}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                )}
+                {availableAccountOptions.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      <Users size={12} />
+                    </span>
+                    <select
+                      className="gb-select"
+                      style={{ height: 26, fontSize: 11.5, maxWidth: 200 }}
+                      aria-label={t('usage.account.a11y')}
+                      value={accountId}
+                      onChange={(e) => setAccountId(e.target.value)}
                     >
-                      {host.state === 'offline_recent' || host.state === 'historical_only'
-                        ? t('usage.env.offline_suffix', { label: t('usage.env.ssh_label', { host: host.hostLabel }) })
-                        : t('usage.env.ssh_label', { host: host.hostLabel })}
-                    </button>
-                  ))}
-                </div>
-                {normalizedSshHosts.length > 4 && (
-                  <select
-                    className="gb-select"
-                    style={{ height: 26, fontSize: 11.5 }}
-                    aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 4 })}
-                    value={normalizedSshHosts.slice(4).some((h) => h.id === environmentId) ? environmentId : ''}
-                    onChange={(e) => {
-                      if (e.target.value) setEnvironmentId(e.target.value);
-                    }}
-                  >
-                    <option value="">
-                      {normalizedSshHosts.length - 4 === 1
-                        ? t('usage.env.more_hosts_one')
-                        : t('usage.env.more_hosts_many', { count: normalizedSshHosts.length - 4 })}
-                    </option>
-                    {normalizedSshHosts.slice(4).map((host) => (
-                      <option key={host.id} value={host.id}>
-                        {t('usage.env.ssh_label', { host: host.hostLabel })}
-                      </option>
-                    ))}
-                  </select>
+                      <option value="all">{t('usage.account.all')}</option>
+                      {availableAccountOptions.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.id === 'unattributed'
+                            ? t('usage.account.unattributed')
+                            : formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts))}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 )}
               </div>
             )}
-            {availableAccountOptions.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                  <Users size={12} />
-                </span>
-                <select
-                  className="gb-select"
-                  style={{ height: 26, fontSize: 11.5, maxWidth: 200 }}
-                  aria-label={t('usage.account.a11y')}
-                  value={accountId}
-                  onChange={(e) => setAccountId(e.target.value)}
-                >
-                  <option value="all">{t('usage.account.all')}</option>
-                  {availableAccountOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.id === 'unattributed'
-                        ? t('usage.account.unattributed')
-                        : formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts))}
-                    </option>
-                  ))}
-                </select>
+            {(normalizedSshHosts.length > 0 || hasThinkingEffortVariants) && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto', flexWrap: 'wrap' }}>
+                {normalizedSshHosts.length > 0 && (
+                  <button
+                    type="button"
+                    className="gb-btn gb-btn-ghost gb-btn-sm"
+                    disabled={!reachable || remoteSyncing}
+                    onClick={() => void refreshRemoteEnvironments(environmentId)}
+                  >
+                    <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
+                    <span>{locale === 'en' ? 'Sync SSH' : '同步 SSH'}</span>
+                  </button>
+                )}
+                {hasThinkingEffortVariants && (
+                  <div
+                    className="gb-segmented"
+                    role="tablist"
+                    aria-label={t('usage.model_view.a11y')}
+                    title={t('usage.model_view.tooltip')}
+                  >
+                    <button
+                      type="button"
+                      className={`gb-segmented-btn ${!effortSplit ? 'active' : ''}`}
+                      style={{ height: 21, padding: '0 9px', fontSize: 11.5 }}
+                      onClick={() => setEffortSplit(false)}
+                    >
+                      {t('usage.model_view.folded')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`gb-segmented-btn ${effortSplit ? 'active' : ''}`}
+                      style={{ height: 21, padding: '0 9px', fontSize: 11.5 }}
+                      onClick={() => setEffortSplit(true)}
+                    >
+                      {t('usage.model_view.by_effort')}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
-          {normalizedSshHosts.length > 0 && (
-            <button
-              type="button"
-              className="gb-btn gb-btn-ghost gb-btn-sm"
-              disabled={!reachable || remoteSyncing}
-              onClick={() => void refreshRemoteEnvironments(environmentId)}
-            >
-              <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
-              <span>{locale === 'en' ? 'Sync SSH' : '同步 SSH'}</span>
-            </button>
-          )}
-        </div>
-      )}
+        )}
+      </div>
 
       {period === 'custom' && (
         <div
@@ -944,7 +1019,7 @@ export function UsagePage() {
           )}
         </div>
 
-        {/* Right: Requests & Cache */}
+        {/* Right: Requests & Efficiency */}
         <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.requests_cache')}</span>
@@ -964,28 +1039,8 @@ export function UsagePage() {
 
           <div className="gb-divider" />
 
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-around', gap: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.total_requests')}</div>
-                <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {isUnavailable
-                    ? t('usage.unavailable.requests')
-                    : requestCount > 0
-                    ? t('usage.requests.avg_per_call', {
-                        count: formatCompactTokens(Math.round(totalTokens / requestCount), locale, true),
-                      })
-                    : t('usage.requests.none')}
-                </div>
-              </div>
-              <div className="tabular" style={{ fontSize: 22, fontWeight: 700 }}>
-                {isUnavailable ? '—' : t('usage.requests.value', { count: formatInteger(requestCount, locale) })}
-              </div>
-            </div>
-
-            <div className="gb-divider" />
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12 }}>
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'flex-start', gap: 9 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.cache_hit_rate')}</div>
@@ -997,57 +1052,86 @@ export function UsagePage() {
                         })}
                   </div>
                 </div>
-                <div className="tabular" style={{ fontSize: 21, fontWeight: 700 }}>
+                <div className="tabular" style={{ fontSize: 22, fontWeight: 700 }}>
                   {isUnavailable ? '—' : `${cacheHitRate.toFixed(1)}%`}
                 </div>
               </div>
 
-              <div>
-                <div style={{ height: 6.5, borderRadius: 999, background: 'var(--track)', overflow: 'hidden' }}>
-                  {!isUnavailable && (
-                    <div
-                      className="gb-quota-fill"
-                      style={{
-                        width: `${Math.max(0, Math.min(100, cacheHitRate))}%`,
-                        height: '100%',
-                        borderRadius: 999,
-                        background: 'var(--blue-bright)',
-                        transition: 'width 260ms ease',
-                      }}
-                    />
-                  )}
-                </div>
-                <div
-                  className="tabular"
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    fontSize: 10,
-                    color: 'var(--text-secondary)',
-                    marginTop: 3,
-                  }}
-                >
-                  <span>0%</span>
-                  <span>100%</span>
-                </div>
+              <div style={{ height: 7, borderRadius: 999, background: 'var(--track)', overflow: 'hidden' }}>
+                {!isUnavailable && (
+                  <div
+                    className="gb-quota-fill"
+                    style={{
+                      width: `${Math.max(0, Math.min(100, cacheHitRate))}%`,
+                      height: '100%',
+                      borderRadius: 999,
+                      background: 'var(--blue-bright)',
+                      transition: 'width 260ms ease',
+                    }}
+                  />
+                )}
               </div>
             </div>
 
-            <div className="gb-divider" />
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 10 }}>
+              <div
+                className="gb-subcard"
+                title={requestsSubcardTooltip}
+                style={{ padding: '10px 11px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {t('usage.section.total_requests')}
+                </div>
+                <div className="tabular" style={{ fontSize: 18, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {isUnavailable ? (
+                    '—'
+                  ) : (
+                    <>
+                      <span>{requestSuffix ? requestCountText : requestFullText}</span>
+                      {requestSuffix && (
+                        <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                          {requestSuffix}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+                <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)', marginTop: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {isUnavailable
+                    ? t('usage.unavailable.requests')
+                    : requestCount > 0
+                    ? t('usage.requests.avg_per_call', {
+                        count: formatCompactTokens(Math.round(totalTokens / requestCount), locale, true),
+                      })
+                    : t('usage.requests.none')}
+                </div>
+              </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('usage.section.output_speed')}</div>
-                <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {!isUnavailable && medianOutputTpsText
+              <div
+                className="gb-subcard"
+                title={speedSubcardTooltip}
+                style={{ padding: '10px 11px', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {t('usage.section.output_speed')}
+                </div>
+                <div className="tabular" style={{ fontSize: 18, fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {isUnavailable || !avgOutputTpsValue ? (
+                    '—'
+                  ) : (
+                    <>
+                      <span>{avgOutputTpsValue}</span>
+                      <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)' }}> tok/s</span>
+                    </>
+                  )}
+                </div>
+                <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)', marginTop: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {!isUnavailable && avgOutputTpsValue
                     ? speedSampleCount > 0
-                      ? t('usage.speed.median_desc', { count: formatInteger(speedSampleCount, locale) })
+                      ? t('usage.speed.weighted_desc', { count: formatCompactCount(speedSampleCount, locale, 10_000) })
                       : ''
                     : t('usage.speed.no_samples')}
                 </div>
-              </div>
-              <div className="tabular" style={{ fontSize: 21, fontWeight: 700, flexShrink: 0 }}>
-                {isUnavailable ? '--' : (medianOutputTpsText ?? '--')}
               </div>
             </div>
           </div>
@@ -1057,31 +1141,15 @@ export function UsagePage() {
       {/* Model Breakdown List */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.model_breakdown')}</span>
-            {hasThinkingEffortVariants && (
-              <div className="gb-segmented" role="tablist" aria-label={t('usage.model_view.a11y')}>
-                <button
-                  type="button"
-                  className={`gb-segmented-btn ${!effortSplit ? 'active' : ''}`}
-                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                  onClick={() => setEffortSplit(false)}
-                >
-                  {t('usage.model_view.folded')}
-                </button>
-                <button
-                  type="button"
-                  className={`gb-segmented-btn ${effortSplit ? 'active' : ''}`}
-                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                  onClick={() => setEffortSplit(true)}
-                >
-                  {t('usage.model_view.by_effort')}
-                </button>
-              </div>
-            )}
-          </div>
+          <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.model_breakdown')}</span>
           <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            {modelRows.length > 0 ? t('usage.models.count', { count: modelRows.length }) : ''}
+            {modelRows.length > 0
+              ? showEffortSplit
+                ? modelRows.length === 1
+                  ? t('usage.models.entry_single')
+                  : t('usage.models.entries_count', { count: modelRows.length })
+                : t('usage.models.count', { count: modelRows.length })
+              : ''}
           </span>
         </div>
 
@@ -1104,7 +1172,7 @@ export function UsagePage() {
             {modelRows.map((item, idx) => {
               const name = localizedModelLabel(item.model, locale);
               const effortLabel = showEffortSplit ? thinkingEffortDisplayLabel(item.thinkingEffort) : null;
-              const speedLabel = formatOutputTps(item.medianOutputTps);
+              const speedLabel = formatOutputTps(item.avgOutputTps ?? item.medianOutputTps);
               const sharePct =
                 totalTokens > 0 ? Math.min(100, Math.max(0, Math.round((item.totalTokens / totalTokens) * 100))) : 0;
               const shareText = item.totalTokens > 0 && sharePct === 0 ? '<1%' : `${sharePct}%`;

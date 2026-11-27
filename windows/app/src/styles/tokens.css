@@ -59,6 +59,7 @@
   --bar-grad-bottom: #1565e8;
   --quota-low: #c62828;
   --quota-warn: #b45309;
+  --sticky-header-bg: rgba(245, 246, 249, 0.86);
 }
 
 [data-theme="dark"] {
@@ -121,4 +122,5 @@
   --bar-grad-bottom: #3b82f6;
   --quota-low: #fb7185;
   --quota-warn: #fbbf24;
+  --sticky-header-bg: rgba(28, 28, 30, 0.86);
 }

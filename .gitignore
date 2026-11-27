@@ -38,6 +38,7 @@
 /assets/screenshots/hud-promo-*.png
 /assets/screenshots/douyin-*.png
 /assets/screenshots/posters-*/
+/assets/screenshots/hud-adaptive-theme-*/
 
 # Local assistant instructions
 /AGENTS.md

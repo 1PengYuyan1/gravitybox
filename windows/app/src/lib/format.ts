@@ -140,6 +140,18 @@ export function formatCompactTokens(count: number, locale: ResolvedLocale, forma
   return num + unit;
 }
 
+export function formatCompactCount(
+  count: number,
+  locale: ResolvedLocale,
+  compactThreshold = 10_000,
+): string {
+  const value = Math.max(0, Math.round(Number.isFinite(count) ? count : 0));
+  if (value < Math.max(1000, compactThreshold)) {
+    return formatInteger(value, locale);
+  }
+  return formatCompactTokens(value, locale);
+}
+
 export function formatUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '$0.00';
   if (value < 0.001) return '<$0.001';
@@ -148,6 +160,23 @@ export function formatUsd(value: number): string {
     return '$' + USD_LARGE_FORMATTER.format(value);
   }
   return `$${value.toFixed(2)}`;
+}
+
+export function formatCompactUsd(value: number): string {
+  if (!Number.isFinite(value) || value < 1000) {
+    return formatUsd(value);
+  }
+  const scale = Math.pow(10, Math.floor(Math.log10(value)) - 2);
+  const rounded = Math.round(value / scale) * scale;
+  const divisor = rounded >= 1e9 ? 1e9 : rounded >= 1e6 ? 1e6 : 1e3;
+  const unit = divisor === 1e9 ? 'B' : divisor === 1e6 ? 'M' : 'K';
+  const scaled = rounded / divisor;
+  const decimals = Math.max(0, 2 - Math.floor(Math.log10(scaled)));
+  let num = scaled.toFixed(decimals);
+  if (num.includes('.')) {
+    num = num.replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return `$${num}${unit}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -208,7 +237,7 @@ export function bucketDailyTrends(
       ? Number(d.estimatedUsd ?? d.estimated_usd ?? 0) || 0
       : Number(d.totalTokens ?? d.total_tokens ?? 0) || 0;
 
-  if (daily.length > 90) {
+  if (daily.length > 270) {
     const map = new Map<string, number>();
     const order: string[] = [];
     for (const d of daily) {
@@ -223,20 +252,39 @@ export function bucketDailyTrends(
     }));
   }
 
-  if (daily.length > 31) {
-    const buckets: TrendBarPoint[] = [];
-    for (let i = 0; i < daily.length; i += 7) {
-      const slice = daily.slice(i, i + 7);
-      const first = slice[0].date;
-      const last = slice[slice.length - 1].date;
-      const sum = slice.reduce((acc, item) => acc + valOf(item), 0);
-      buckets.push({
-        label: first.length >= 10 ? first.slice(5) : first,
-        tooltipLabel: first === last ? first : `${first} ~ ${last}`,
-        value: sum,
-      });
+  if (daily.length > 60) {
+    const buckets = new Map<string, { firstShort: string; lastShort: string; value: number }>();
+    const order: string[] = [];
+    const isoWeekKey = (dateStr: string): string => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+      if (!m) return dateStr;
+      const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+      const dayNum = dt.getUTCDay() || 7;
+      dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+      const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+      const weekNo = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+      return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+    };
+    for (const item of daily) {
+      const shortDate = item.date.length >= 10 ? item.date.slice(5) : item.date;
+      const key = isoWeekKey(item.date);
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.lastShort = shortDate;
+        existing.value += valOf(item);
+      } else {
+        order.push(key);
+        buckets.set(key, { firstShort: shortDate, lastShort: shortDate, value: valOf(item) });
+      }
     }
-    return buckets;
+    return order.map((k) => {
+      const b = buckets.get(k)!;
+      return {
+        label: b.firstShort,
+        tooltipLabel: b.firstShort === b.lastShort ? b.firstShort : `${b.firstShort} ~ ${b.lastShort}`,
+        value: b.value,
+      };
+    });
   }
 
   return daily.map((d) => ({
@@ -445,17 +493,28 @@ export interface FoldedModelUsage {
   priced: boolean;
   partiallyPriced: boolean;
   pricingStatus: string;
+  avgOutputTps?: number | null;
   medianOutputTps?: number | null;
   speedSampleCount?: number;
+  speedOutputTokens?: number;
+  speedDurationSeconds?: number;
 }
 
 function readOptionalPositiveTps(item: {
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
   medianOutputTps?: number | null;
   median_output_tps?: number | null;
   outputTps?: number | null;
   output_tps?: number | null;
 }): number | null {
-  const raw = item.medianOutputTps ?? item.median_output_tps ?? item.outputTps ?? item.output_tps;
+  const raw =
+    item.avgOutputTps ??
+    item.avg_output_tps ??
+    item.medianOutputTps ??
+    item.median_output_tps ??
+    item.outputTps ??
+    item.output_tps;
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
 }
 
@@ -539,8 +598,11 @@ export function normalizeEffortModelRows(rows: ModelUsageRaw[]): FoldedModelUsag
       priced: Boolean(itemPriced && !itemPartial && unpriced === 0),
       partiallyPriced: Boolean(itemPartial || ((itemPriced || usd > 0) && unpriced > 0)),
       pricingStatus: String(item.pricingStatus ?? ''),
+      avgOutputTps: readOptionalPositiveTps(item),
       medianOutputTps: readOptionalPositiveTps(item),
       speedSampleCount: Number(item.speedSampleCount ?? item.speed_sample_count ?? 0) || 0,
+      speedOutputTokens: Number(item.speedOutputTokens ?? item.speed_output_tokens ?? 0) || 0,
+      speedDurationSeconds: Number(item.speedDurationSeconds ?? item.speed_duration_seconds ?? 0) || 0,
     };
   });
   return sortModelsByUsage(out);
@@ -566,6 +628,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     medianOutputTps: number | null;
     bestSpeedSampleCount: number;
     speedSampleCount: number;
+    speedOutputTokens: number;
+    speedDurationSeconds: number;
   }>();
 
   for (const item of rows) {
@@ -588,6 +652,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     const rawId = String(item.modelId ?? item.model_id ?? raw);
     const tps = readOptionalPositiveTps(item);
     const sampleCount = Number(item.speedSampleCount ?? item.speed_sample_count ?? 0) || 0;
+    const speedTokens = Math.max(0, Number(item.speedOutputTokens ?? item.speed_output_tokens ?? 0) || 0);
+    const speedDuration = Math.max(0, Number(item.speedDurationSeconds ?? item.speed_duration_seconds ?? 0) || 0);
 
     const existing = map.get(key);
     if (existing) {
@@ -608,6 +674,10 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       if ((!existing.pricingStatus || existing.pricingStatus === 'unpriced') && status && status !== 'unpriced') {
         existing.pricingStatus = status;
       }
+      if (speedTokens > 0 && speedDuration > 0) {
+        existing.speedOutputTokens += speedTokens;
+        existing.speedDurationSeconds += speedDuration;
+      }
       if (tps !== null && (existing.medianOutputTps === null || sampleCount > existing.bestSpeedSampleCount)) {
         existing.medianOutputTps = tps;
         existing.bestSpeedSampleCount = sampleCount;
@@ -615,6 +685,7 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       existing.speedSampleCount += sampleCount;
     } else {
       order.push(key);
+      const hasWeightedParts = speedTokens > 0 && speedDuration > 0;
       map.set(key, {
         model: folded || raw,
         modelId: rawId || folded || raw,
@@ -633,6 +704,8 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
         medianOutputTps: tps,
         bestSpeedSampleCount: tps !== null ? sampleCount : -1,
         speedSampleCount: sampleCount,
+        speedOutputTokens: hasWeightedParts ? speedTokens : 0,
+        speedDurationSeconds: hasWeightedParts ? speedDuration : 0,
       });
     }
   }
@@ -641,6 +714,11 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     const b = map.get(k)!;
     const partiallyPriced = b.anyPriced && (!b.allPriced || b.unpriced > 0);
     const priced = b.allPriced && b.unpriced === 0;
+    const weightedTps =
+      b.speedOutputTokens > 0 && b.speedDurationSeconds > 0
+        ? Math.round((b.speedOutputTokens / b.speedDurationSeconds) * 10) / 10
+        : null;
+    const resolvedTps = weightedTps && weightedTps > 0 ? weightedTps : b.medianOutputTps;
     return {
       model: b.model,
       modelId: b.modelId,
@@ -655,8 +733,11 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       priced,
       partiallyPriced,
       pricingStatus: b.anyExpired ? 'expired' : b.pricingStatus,
-      medianOutputTps: b.medianOutputTps,
+      avgOutputTps: resolvedTps,
+      medianOutputTps: resolvedTps,
       speedSampleCount: b.speedSampleCount,
+      speedOutputTokens: b.speedOutputTokens,
+      speedDurationSeconds: b.speedDurationSeconds,
     };
   });
 }

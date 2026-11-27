@@ -197,6 +197,44 @@ struct NativeCoreFixesDriver {
             let foldedThree = ModelUsageFold.foldThinkingVariants(threeVariants)
             check(abs((foldedThree[0]["medianOutputTps"] as? Double ?? 0) - 60.0) < 0.01, "VC-P2-41: 3rd variant with highest single sampleCount must win")
             check((foldedThree[0]["speedSampleCount"] as? Int) == 15, "VC-P2-41: total speedSampleCount must sum to 15")
+
+            // Weighted throughput folding when raw speedOutputTokens & speedDurationSeconds are present
+            let weightedVariants: [[String: Any]] = [
+                ["model": "gemini-4-neon-low", "totalTokens": 500, "estimatedUsd": 0.1, "priced": true, "avgOutputTps": 50.0, "speedSampleCount": 2, "speedOutputTokens": 200, "speedDurationSeconds": 4.0],
+                ["model": "gemini-4-neon-high", "totalTokens": 1200, "estimatedUsd": 0.2, "priced": true, "avgOutputTps": 133.3, "speedSampleCount": 4, "speedOutputTokens": 800, "speedDurationSeconds": 6.0]
+            ]
+            let foldedWeighted = ModelUsageFold.foldThinkingVariants(weightedVariants)
+            check(abs((foldedWeighted[0]["avgOutputTps"] as? Double ?? 0) - 100.0) < 0.01, "foldThinkingVariants must combine weighted throughput (200+800)/(4+6) = 100.0")
+            check((foldedWeighted[0]["speedSampleCount"] as? Int) == 6, "foldThinkingVariants must sum weighted speedSampleCount to 6")
+
+            // Compact count & compact USD formatting
+            check(InterfaceText.formatCompactCount(999) == "999", "formatCompactCount keeps small numbers exact")
+            check(InterfaceText.formatCompactCount(9999) == "9,999", "formatCompactCount keeps 4-digit numbers below 10K threshold")
+            check(InterfaceText.formatCompactCount(20681) == "20.7K", "formatCompactCount compacts 20,681 -> 20.7K")
+            check(InterfaceText.formatCompactCount(54741, compactThreshold: 100_000) == "54,741", "formatCompactCount keeps 54,741 exact under 100K threshold")
+            check(InterfaceText.formatCompactCount(125400, compactThreshold: 100_000) == "125K", "formatCompactCount compacts 125,400 -> 125K")
+            check(InterfaceText.formatCompactUsd(23.78) == "$23.78", "formatCompactUsd preserves values under $1,000")
+            check(InterfaceText.formatCompactUsd(2057.03) == "$2.06K", "formatCompactUsd compacts 2,057.03 -> $2.06K")
+            check(InterfaceText.formatCompactUsd(12480.0) == "$12.5K", "formatCompactUsd compacts 12,480 -> $12.5K")
+
+            // Long-span dailyPoints weekly/monthly bucketing
+            let cal = Calendar(identifier: .gregorian)
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = "yyyy-MM-dd"
+            let baseDay = df.date(from: "2026-06-05")!
+            let makeDays: (Int) -> [[String: Any]] = { n in
+                (0..<n).map { i in
+                    let d = cal.date(byAdding: .day, value: i, to: baseDay)!
+                    return ["date": df.string(from: d), "total_tokens": 1000]
+                }
+            }
+            check(UsageTrendChartView.dailyPoints(makeDays(30)).count == 30, "30-day trend remains daily (30 bars)")
+            let weeklyPts = UsageTrendChartView.dailyPoints(makeDays(175))
+            check(weeklyPts.count >= 24 && weeklyPts.count <= 27, "175-day trend must aggregate into ISO weekly bars (got \\(weeklyPts.count))")
+            check(weeklyPts.contains { $0.tooltipLabel.contains("~") }, "Weekly trend tooltipLabel must describe date range with '~'")
+            let monthlyPts = UsageTrendChartView.dailyPoints(makeDays(320))
+            check(monthlyPts.count >= 10 && monthlyPts.count <= 12, "320-day trend must aggregate into monthly bars (got \\(monthlyPts.count))")
         }
 
         // 7. VC-P1-04 (PE-09) & VC-P1-05 (PE-10) & VC-P2-07: AppUpdateManager & UpdateInstaller

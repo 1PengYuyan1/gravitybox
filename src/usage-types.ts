@@ -34,8 +34,11 @@ export interface TokenUsageTotals {
   cache_write_tokens?: number;
   total_tokens: number;
   request_count: number;
+  avg_output_tps?: number | null;
   median_output_tps?: number | null;
   speed_sample_count?: number;
+  speed_output_tokens?: number;
+  speed_duration_seconds?: number;
 }
 
 export interface ModelTokenUsage {
@@ -52,8 +55,11 @@ export interface ModelTokenUsage {
   partiallyPriced?: boolean;
   unpriced_tokens?: number;
   pricingKey?: string; pricingStatus?: string; pricingProvenance?: ApiPricing["provenance"] | null;
+  avg_output_tps?: number | null;
   median_output_tps?: number | null;
   speed_sample_count?: number;
+  speed_output_tokens?: number;
+  speed_duration_seconds?: number;
 }
 
 export interface DailyTokenUsage {
@@ -160,8 +166,11 @@ export interface EnvironmentShareBreakdown {
 export interface TokenUsagePeriod {
   totals: TokenUsageTotals;
   estimated_usd: number;
+  avg_output_tps?: number | null;
   median_output_tps?: number | null;
   speed_sample_count?: number;
+  speed_output_tokens?: number;
+  speed_duration_seconds?: number;
   by_model: ModelTokenUsage[];
   by_model_effort?: ModelTokenUsage[];
   priced_models?: number;

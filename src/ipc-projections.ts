@@ -221,7 +221,17 @@ const EMPTY_CUSTOM_USAGE_PERIOD: TokenUsagePeriod = {
     cache_write_tokens: 0,
     total_tokens: 0,
     request_count: 0,
+    avg_output_tps: null,
+    median_output_tps: null,
+    speed_sample_count: 0,
+    speed_output_tokens: 0,
+    speed_duration_seconds: 0,
   },
+  avg_output_tps: null,
+  median_output_tps: null,
+  speed_sample_count: 0,
+  speed_output_tokens: 0,
+  speed_duration_seconds: 0,
   by_model: [],
   by_model_effort: [],
   estimated_usd: 0,
@@ -260,10 +270,16 @@ export function projectSingleUsagePeriod(
     pricingKey: m.pricingKey,
     pricingStatus: m.pricingStatus,
     pricingProvenance: localizePricingProvenance(m.pricingProvenance) ?? null,
-    medianOutputTps: m.median_output_tps ?? null,
-    median_output_tps: m.median_output_tps ?? null,
+    avgOutputTps: m.avg_output_tps ?? m.median_output_tps ?? null,
+    avg_output_tps: m.avg_output_tps ?? m.median_output_tps ?? null,
+    medianOutputTps: m.median_output_tps ?? m.avg_output_tps ?? null,
+    median_output_tps: m.median_output_tps ?? m.avg_output_tps ?? null,
     speedSampleCount: m.speed_sample_count ?? 0,
     speed_sample_count: m.speed_sample_count ?? 0,
+    speedOutputTokens: m.speed_output_tokens ?? 0,
+    speed_output_tokens: m.speed_output_tokens ?? 0,
+    speedDurationSeconds: m.speed_duration_seconds ?? 0,
+    speed_duration_seconds: m.speed_duration_seconds ?? 0,
     input_tokens: m.input_tokens,
     output_tokens: m.output_tokens,
     cached_tokens: m.cached_tokens,
@@ -275,8 +291,15 @@ export function projectSingleUsagePeriod(
   const byModel = p.by_model.map(projectModelRow);
   const byModelEffort = (p.by_model_effort ?? p.by_model).map(projectModelRow);
   const hasThinkingEffortVariants = byModelEffort.some((m) => Boolean(m.thinkingEffort));
-  const medianOutputTps = p.median_output_tps ?? p.totals.median_output_tps ?? null;
+  const avgOutputTps =
+    p.avg_output_tps ??
+    p.totals.avg_output_tps ??
+    p.median_output_tps ??
+    p.totals.median_output_tps ??
+    null;
   const speedSampleCount = p.speed_sample_count ?? p.totals.speed_sample_count ?? 0;
+  const speedOutputTokens = p.speed_output_tokens ?? p.totals.speed_output_tokens ?? 0;
+  const speedDurationSeconds = p.speed_duration_seconds ?? p.totals.speed_duration_seconds ?? 0;
   const cacheDenom = p.totals.input_tokens + p.totals.cached_tokens + (p.totals.cache_write_tokens ?? 0);
   const cacheHitRate = cacheDenom > 0 ? Math.round((p.totals.cached_tokens / cacheDenom) * 1000) / 10 : 0;
   const lastScannedAt = (usage.availability === 'cached'
@@ -304,10 +327,16 @@ export function projectSingleUsagePeriod(
     requestCount: p.totals.request_count,
     estimatedUsd: p.estimated_usd,
     cacheHitRate,
-    medianOutputTps,
-    median_output_tps: medianOutputTps,
+    avgOutputTps,
+    avg_output_tps: avgOutputTps,
+    medianOutputTps: avgOutputTps,
+    median_output_tps: avgOutputTps,
     speedSampleCount,
     speed_sample_count: speedSampleCount,
+    speedOutputTokens,
+    speed_output_tokens: speedOutputTokens,
+    speedDurationSeconds,
+    speed_duration_seconds: speedDurationSeconds,
     hasThinkingEffortVariants,
     has_thinking_effort_variants: hasThinkingEffortVariants,
     total_tokens: p.totals.total_tokens,

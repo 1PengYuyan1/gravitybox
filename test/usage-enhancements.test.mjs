@@ -20,8 +20,7 @@ import {
   MAX_CUSTOM_DATE_RANGE_DAYS,
   MIN_SPEED_DURATION_SECONDS,
   MIN_SPEED_OUTPUT_TOKENS,
-  OUTPUT_SPEED_WINDOW_SIZE,
-  RecentSpeedTracker,
+  WeightedSpeedTracker,
   computeEventOutputTps,
   parseLocalDateRange,
   roundOutputTps,
@@ -137,8 +136,7 @@ test('normalizeThinkingEffort & extractThinkingEffort support all 8 levels and p
   assert.equal(extractThinkingEffort('gemini-3.8-flash', 'Gemini 3.8 Flash'), undefined);
 });
 
-test('computeEventOutputTps & RecentSpeedTracker enforce D4 noise floor, 1-decimal rounding, and latest-10 median window', () => {
-  assert.equal(OUTPUT_SPEED_WINDOW_SIZE, 10);
+test('computeEventOutputTps & WeightedSpeedTracker enforce D4 noise floor, 1-decimal rounding, and full weighted throughput', () => {
   assert.equal(MIN_SPEED_DURATION_SECONDS, 0.1);
   assert.equal(MIN_SPEED_OUTPUT_TOKENS, 10);
 
@@ -155,37 +153,50 @@ test('computeEventOutputTps & RecentSpeedTracker enforce D4 noise floor, 1-decim
   assert.equal(computeEventOutputTps({ output_tokens: 100, streaming_duration_seconds: Number.NaN }), null);
   assert.equal(computeEventOutputTps({ output_tokens: 100 }), null);
 
-  const emptyTracker = new RecentSpeedTracker();
-  assert.deepEqual(emptyTracker.summary(), { median_output_tps: null, speed_sample_count: 0 });
+  const emptyTracker = new WeightedSpeedTracker();
+  assert.deepEqual(emptyTracker.summary(), {
+    avg_output_tps: null,
+    median_output_tps: null,
+    speed_sample_count: 0,
+    speed_output_tokens: 0,
+    speed_duration_seconds: 0,
+  });
 
-  // Odd count median
-  const oddTracker = new RecentSpeedTracker();
-  oddTracker.add({ output_tokens: 100, streaming_duration_seconds: 10, timestamp_seconds: 100 }); // 10
-  oddTracker.add({ output_tokens: 300, streaming_duration_seconds: 10, timestamp_seconds: 101 }); // 30
-  oddTracker.add({ output_tokens: 200, streaming_duration_seconds: 10, timestamp_seconds: 102 }); // 20
-  assert.deepEqual(oddTracker.summary(), { median_output_tps: 20, speed_sample_count: 3 });
-
-  // Window eviction retains latest 10 valid samples and rejects below noise floor
-  const tracker = new RecentSpeedTracker();
-  tracker.add({ output_tokens: 1000, streaming_duration_seconds: 1, timestamp_seconds: 10 });
-  tracker.add({ output_tokens: 1000, streaming_duration_seconds: 1, timestamp_seconds: 20 });
-  tracker.add({ output_tokens: 1000, streaming_duration_seconds: 1, timestamp_seconds: 25 });
+  // Rejects sub-threshold samples without polluting token/duration totals
+  const tracker = new WeightedSpeedTracker();
   assert.equal(tracker.add({ output_tokens: 9, streaming_duration_seconds: 2, timestamp_seconds: 999 }), false);
   assert.equal(tracker.add({ output_tokens: 50, streaming_duration_seconds: 0.05, timestamp_seconds: 999 }), false);
+  assert.equal(tracker.add({ output_tokens: 500, timestamp_seconds: 999 }), false);
 
-  tracker.add({ output_tokens: 9990, streaming_duration_seconds: 1, timestamp_seconds: 100 }); // older seq at ts=100 (evicted)
-  tracker.add({ output_tokens: 100, streaming_duration_seconds: 3, timestamp_seconds: 100 });  // 33.3333... (kept)
-  for (let i = 0; i < 9; i++) {
-    tracker.add({ output_tokens: (i + 1) * 10, streaming_duration_seconds: 1, timestamp_seconds: 200 + i });
-  }
-  assert.deepEqual(tracker.summary(), { median_output_tps: 45, speed_sample_count: 10 });
+  // Weighted throughput weights by streaming duration / output tokens: (100 + 1000) / (1 + 20) = 52.38 -> 52.4
+  assert.equal(tracker.add({ output_tokens: 100, streaming_duration_seconds: 1, timestamp_seconds: 10 }), true);
+  assert.equal(tracker.add({ output_tokens: 1000, streaming_duration_seconds: 20, timestamp_seconds: 20 }), true);
+  assert.deepEqual(tracker.summary(), {
+    avg_output_tps: 52.4,
+    median_output_tps: 52.4,
+    speed_sample_count: 2,
+    speed_output_tokens: 1100,
+    speed_duration_seconds: 21,
+  });
 
   // 1-decimal rounding check
-  const round1Tracker = new RecentSpeedTracker();
+  const round1Tracker = new WeightedSpeedTracker();
   round1Tracker.add({ output_tokens: 100, streaming_duration_seconds: 3, timestamp_seconds: 10 }); // 33.333...
-  assert.deepEqual(round1Tracker.summary(), { median_output_tps: 33.3, speed_sample_count: 1 });
-  round1Tracker.add({ output_tokens: 104, streaming_duration_seconds: 3, timestamp_seconds: 11 }); // 34.666... -> avg = 34.0
-  assert.deepEqual(round1Tracker.summary(), { median_output_tps: 34, speed_sample_count: 2 });
+  assert.deepEqual(round1Tracker.summary(), {
+    avg_output_tps: 33.3,
+    median_output_tps: 33.3,
+    speed_sample_count: 1,
+    speed_output_tokens: 100,
+    speed_duration_seconds: 3,
+  });
+  round1Tracker.add({ output_tokens: 104, streaming_duration_seconds: 3, timestamp_seconds: 11 }); // 204 / 6 = 34
+  assert.deepEqual(round1Tracker.summary(), {
+    avg_output_tps: 34,
+    median_output_tps: 34,
+    speed_sample_count: 2,
+    speed_output_tokens: 204,
+    speed_duration_seconds: 6,
+  });
 });
 
 test('GENERATION_PROJECTION, parseProtobufDurationSeconds, and scanDatabaseEvents extract TTFT, streaming duration, and effort', async t => {
@@ -509,7 +520,10 @@ test('by_model_effort, hasThinkingEffortVariants, speed medians, and custom date
       const hydrogenModel = report.all_time.by_model.find(m => m.model === 'gemini-4-hydrogen');
       assert.equal(hydrogenModel.total_tokens, 4400);
       assert.equal(hydrogenModel.speed_sample_count, 3);
-      assert.equal(hydrogenModel.median_output_tps, 50);
+      assert.equal(hydrogenModel.speed_output_tokens, 900);
+      assert.equal(hydrogenModel.speed_duration_seconds, 15);
+      assert.equal(hydrogenModel.avg_output_tps, 60);
+      assert.equal(hydrogenModel.median_output_tps, 60);
 
       assert.equal(report.all_time.by_model_effort.length, 4);
       assert.deepEqual(
@@ -521,18 +535,24 @@ test('by_model_effort, hasThinkingEffortVariants, speed medians, and custom date
           'gemini-4-hydrogen::',
         ]
       );
-      assert.equal(report.all_time.by_model_effort[0].median_output_tps, 100);
+      assert.equal(report.all_time.by_model_effort[0].avg_output_tps, 100);
       assert.equal(report.all_time.by_model_effort[1].priced, true);
       assert.equal(report.all_time.by_model_effort[1].pricingKey, 'gemini-4-hydrogen');
-      assert.equal(report.all_time.by_model_effort[1].median_output_tps, 50);
+      assert.equal(report.all_time.by_model_effort[1].avg_output_tps, 50);
 
       assert.equal(report.all_time.totals.speed_sample_count, 4);
-      assert.equal(report.all_time.totals.median_output_tps, 75);
+      assert.equal(report.all_time.totals.speed_output_tokens, 1200);
+      assert.equal(report.all_time.totals.speed_duration_seconds, 18);
+      assert.equal(report.all_time.totals.avg_output_tps, 66.7);
+      assert.equal(report.all_time.totals.median_output_tps, 66.7);
 
       assert.equal(report.custom.totals.total_tokens, 4400);
       assert.equal(report.custom.totals.request_count, 3);
-      assert.equal(report.custom.totals.median_output_tps, 50);
+      assert.equal(report.custom.totals.avg_output_tps, 60);
+      assert.equal(report.custom.totals.median_output_tps, 60);
       assert.equal(report.custom.totals.speed_sample_count, 3);
+      assert.equal(report.custom.totals.speed_output_tokens, 900);
+      assert.equal(report.custom.totals.speed_duration_seconds, 15);
       assert.deepEqual(
         report.custom_daily_trends.map(d => [d.date, d.total_tokens]),
         [
@@ -547,8 +567,11 @@ test('by_model_effort, hasThinkingEffortVariants, speed medians, and custom date
     const projectedMulti = projectUsagePeriodSummary(aggReport, 'custom', { includeAllPeriods: true });
     assert.equal(projectedMulti.period, 'custom');
     assert.equal(projectedMulti.summary.totalTokens, 4400);
-    assert.equal(projectedMulti.summary.medianOutputTps, 50);
+    assert.equal(projectedMulti.summary.avgOutputTps, 60);
+    assert.equal(projectedMulti.summary.medianOutputTps, 60);
     assert.equal(projectedMulti.summary.speedSampleCount, 3);
+    assert.equal(projectedMulti.summary.speedOutputTokens, 900);
+    assert.equal(projectedMulti.summary.speedDurationSeconds, 15);
     assert.equal(projectedMulti.hasThinkingEffortVariants, true);
     assert.equal(projectedMulti.has_thinking_effort_variants, true);
     assert.equal(projectedMulti.byModel.length, 1);
@@ -751,5 +774,118 @@ test('UsageStatsManager.getUsageEvents & main.ts IPC support custom period and e
       endDate: '2026-11-05',
     });
     assert.equal(invalidCustom.ok, false);
+  });
+});
+
+test('weighted throughput varies across today, 7d, 30d, and all_time even when today has >= 12 replies', async t => {
+  await withTempDir(t, async stateDir => {
+    const prices = {
+      'gemini-4-neon': { model: 'gemini-4-neon', input: 1, output: 4, cached: 0.1 },
+    };
+    const nowDate = new Date(2026, 10, 27, 15, 0, 0, 0);
+    const now = Math.floor(nowDate.getTime() / 1000);
+    const tsShiftDays = (daysAgo, hour) => {
+      const d = new Date(2026, 10, 27 - daysAgo, hour, 0, 0, 0);
+      return Math.floor(d.getTime() / 1000);
+    };
+    const mkKey = label => createHash('sha256').update(label).digest('hex');
+
+    const events = [];
+    // Today: 12 replies @ 200 tok/s -> 2400 / 12 = 200 tok/s
+    for (let i = 0; i < 12; i++) {
+      events.push({
+        event_key: mkKey(`today-${i}`),
+        source_id: 'src-period',
+        model: 'gemini-4-neon',
+        input_tokens: 500,
+        output_tokens: 200,
+        cached_tokens: 0,
+        total_tokens: 700,
+        timestamp_seconds: tsShiftDays(0, 9) + i * 60,
+        streaming_duration_seconds: 1,
+      });
+    }
+    // 3 days ago (in 7d): 2400 / 48s -> cumulative 4800 / 60s = 80 tok/s
+    events.push({
+      event_key: mkKey('day-minus-3'),
+      source_id: 'src-period',
+      model: 'gemini-4-neon',
+      input_tokens: 500,
+      output_tokens: 2400,
+      cached_tokens: 0,
+      total_tokens: 2900,
+      timestamp_seconds: tsShiftDays(3, 12),
+      streaming_duration_seconds: 48,
+    });
+    // 15 days ago (in 30d): 1200 / 40s -> cumulative 6000 / 100s = 60 tok/s
+    events.push({
+      event_key: mkKey('day-minus-15'),
+      source_id: 'src-period',
+      model: 'gemini-4-neon',
+      input_tokens: 500,
+      output_tokens: 1200,
+      cached_tokens: 0,
+      total_tokens: 1700,
+      timestamp_seconds: tsShiftDays(15, 12),
+      streaming_duration_seconds: 40,
+    });
+    // 45 days ago (all_time only): 1000 / 50s -> cumulative 7000 / 150s = 46.7 tok/s
+    events.push({
+      event_key: mkKey('day-minus-45'),
+      source_id: 'src-period',
+      model: 'gemini-4-neon',
+      input_tokens: 500,
+      output_tokens: 1000,
+      cached_tokens: 0,
+      total_tokens: 1500,
+      timestamp_seconds: tsShiftDays(45, 12),
+      streaming_duration_seconds: 50,
+    });
+
+    const reportFromBuilder = buildUsageSummaryReport({
+      allEvents: events,
+      effectiveEvents: events,
+      knownReceiptKeys: new Set(events.map(e => e.event_key)),
+      unattributedRequests: events.length,
+      unattributedTokens: events.reduce((s, e) => s + e.total_tokens, 0),
+      accountMap: new Map([['all', { id: 'all', label: 'All Accounts', type: 'all', total_tokens: 0, request_count: events.length }]]),
+      accountId: 'all',
+      accKey: 'all',
+      now,
+      rawPricing: prices,
+      pricing: prices,
+      calKey: '2026-11-27',
+      rateLocks: {},
+      resolvePricing: (table, name) => table[name] ?? null,
+      lockedCost: () => 0.05,
+      dbPathsCount: 1,
+      archivedDbCount: 0,
+      lastDiscoveredDatabaseCount: 1,
+      cachedDatabasesCount: 0,
+      liveEventsCount: events.length,
+      generationsScanned: events.length,
+      skippedLargeRecords: 0,
+      failedDatabasesCount: 0,
+      diagnostics: [],
+      ledgerCorrupt: false,
+      archivedUnavailable: false,
+      storageWarnings: new Set(),
+      pricingWarnings: [],
+    });
+
+    const ledger = new UsageLedger(stateDir);
+    await ledger.save(events, { billingPrices: prices });
+    const reportFromLedger = await ledger.aggregate({ prices, accounts: [], now });
+
+    for (const report of [reportFromBuilder, reportFromLedger]) {
+      assert.equal(report.today.avg_output_tps, 200);
+      assert.equal(report.today.speed_sample_count, 12);
+      assert.equal(report.last_7_days.avg_output_tps, 80);
+      assert.equal(report.last_7_days.speed_sample_count, 13);
+      assert.equal(report.last_30_days.avg_output_tps, 60);
+      assert.equal(report.last_30_days.speed_sample_count, 14);
+      assert.equal(report.all_time.avg_output_tps, 46.7);
+      assert.equal(report.all_time.speed_sample_count, 15);
+    }
   });
 });

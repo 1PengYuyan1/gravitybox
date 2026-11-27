@@ -24,7 +24,7 @@ import {
     THINKING_EFFORT_OR_LATEST_SUFFIX_RE,
     type ThinkingEffortLevel,
 } from './model-identity.js';
-import { computeEventOutputTps, RecentSpeedTracker, roundOutputTps } from './usage-speed.js';
+import { computeEventOutputTps, WeightedSpeedTracker, roundOutputTps } from './usage-speed.js';
 import { DEFAULT_API_PRICES, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
 import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
@@ -272,12 +272,18 @@ function period(): TokenUsagePeriod {
             cache_write_tokens: 0,
             total_tokens: 0,
             request_count: 0,
+            avg_output_tps: null,
             median_output_tps: null,
             speed_sample_count: 0,
+            speed_output_tokens: 0,
+            speed_duration_seconds: 0,
         },
         estimated_usd: 0,
+        avg_output_tps: null,
         median_output_tps: null,
         speed_sample_count: 0,
+        speed_output_tokens: 0,
+        speed_duration_seconds: 0,
         by_model: [],
         by_model_effort: [],
     };
@@ -482,11 +488,11 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         request_count: number;
         estimated_usd: number;
         unpriced_tokens: number;
-        speedTracker: RecentSpeedTracker;
+        speedTracker: WeightedSpeedTracker;
     }
     const models = periods.map(() => new Map<string, AggModelBucket>());
     const effortModels = periods.map(() => new Map<string, AggModelBucket>());
-    const periodSpeedTrackers = periods.map(() => new RecentSpeedTracker());
+    const periodSpeedTrackers = periods.map(() => new WeightedSpeedTracker());
     const daily = new Map<string, any>(), hourly = new Map<string, any>();
     const customDaily = customRange ? new Map<string, DailyTokenUsage>() : null;
     const customHourly = customRange?.isSingleDay ? new Map<string, HourlyTokenUsage>() : null;
@@ -706,7 +712,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                         request_count: 0,
                         estimated_usd: 0,
                         unpriced_tokens: 0,
-                        speedTracker: new RecentSpeedTracker(),
+                        speedTracker: new WeightedSpeedTracker(),
                     };
                     map.set(bucketKey, bucket);
                 }
@@ -839,8 +845,11 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                     pricingStatus: price ? priceStatus(price, now * 1000) : 'historical',
                     pricingProvenance: price?.provenance ?? null,
                 } : {}),
+                avg_output_tps: speed.avg_output_tps,
                 median_output_tps: speed.median_output_tps,
                 speed_sample_count: speed.speed_sample_count,
+                speed_output_tokens: speed.speed_output_tokens,
+                speed_duration_seconds: speed.speed_duration_seconds,
             };
         }).sort((a, b) =>
             b.total_tokens - a.total_tokens ||
@@ -852,10 +861,16 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         const result = periods[index]!;
         const envCounter = periodEnvCounters[index]!;
         const periodSpeed = periodSpeedTrackers[index]!.summary();
+        result.totals.avg_output_tps = periodSpeed.avg_output_tps;
         result.totals.median_output_tps = periodSpeed.median_output_tps;
         result.totals.speed_sample_count = periodSpeed.speed_sample_count;
+        result.totals.speed_output_tokens = periodSpeed.speed_output_tokens;
+        result.totals.speed_duration_seconds = periodSpeed.speed_duration_seconds;
+        result.avg_output_tps = periodSpeed.avg_output_tps;
         result.median_output_tps = periodSpeed.median_output_tps;
         result.speed_sample_count = periodSpeed.speed_sample_count;
+        result.speed_output_tokens = periodSpeed.speed_output_tokens;
+        result.speed_duration_seconds = periodSpeed.speed_duration_seconds;
         result.by_model = finalizeModelMap(models[index]!);
         result.by_model_effort = finalizeModelMap(effortModels[index]!);
         result.priced_models = result.by_model.filter(model => model.priced).length;

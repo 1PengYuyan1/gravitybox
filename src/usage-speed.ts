@@ -1,7 +1,6 @@
 import { bt } from './i18n.js';
 import type { CustomDateRange } from './usage-types.js';
 
-export const OUTPUT_SPEED_WINDOW_SIZE = 10;
 export const MAX_CUSTOM_DATE_RANGE_DAYS = 3660;
 export const MIN_SPEED_DURATION_SECONDS = 0.1;
 export const MIN_SPEED_OUTPUT_TOKENS = 10;
@@ -13,8 +12,12 @@ export interface OutputSpeedSampleInput {
 }
 
 export interface OutputSpeedSummary {
+  avg_output_tps: number | null;
+  /** 兼容旧字段别名，值与 `avg_output_tps` 完全一致 */
   median_output_tps: number | null;
   speed_sample_count: number;
+  speed_output_tokens: number;
+  speed_duration_seconds: number;
 }
 
 /** Round output speed consistently to 1 decimal place per Apple HIG precision guidelines. */
@@ -47,79 +50,41 @@ export function computeEventOutputTps(
   return Number.isFinite(tps) && tps > 0 ? tps : null;
 }
 
-interface TrackedSpeedSample {
-  tps: number;
-  timestamp_seconds: number;
-  seq: number;
-}
-
 /**
- * Retains the latest `limit` (default 10) valid TPS samples ordered by
- * `(timestamp_seconds DESC, seq DESC)` and computes their 1-decimal rounded median.
+ * Accumulates output tokens and streaming duration across all valid samples in a period/model
+ * (`output_tokens >= 10` and `streaming_duration_seconds >= 0.1s`) to compute weighted throughput.
  */
-export class RecentSpeedTracker {
-  private readonly limit: number;
-  private readonly samples: TrackedSpeedSample[] = [];
-  private nextSeq = 0;
+export class WeightedSpeedTracker {
+  private totalOutputTokens = 0;
+  private totalStreamingSeconds = 0;
+  private sampleCount = 0;
 
-  constructor(limit = OUTPUT_SPEED_WINDOW_SIZE) {
-    this.limit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : OUTPUT_SPEED_WINDOW_SIZE;
-  }
-
-  add(ev: OutputSpeedSampleInput, explicitSeq?: number): boolean {
-    if (this.limit <= 0) return false;
-    const tps = computeEventOutputTps(ev);
-    if (tps === null) return false;
-    const rawTs = ev.timestamp_seconds ?? 0;
-    if (typeof rawTs !== 'number' || !Number.isFinite(rawTs) || rawTs < 0) return false;
-    const seq =
-      typeof explicitSeq === 'number' && Number.isSafeInteger(explicitSeq) && explicitSeq >= 0
-        ? explicitSeq
-        : this.nextSeq++;
-    if (seq >= this.nextSeq) {
-      this.nextSeq = seq + 1;
-    }
-
-    const candidate: TrackedSpeedSample = { tps, timestamp_seconds: rawTs, seq };
-    if (this.samples.length < this.limit) {
-      this.samples.push(candidate);
-      return true;
-    }
-
-    let minIdx = 0;
-    for (let i = 1; i < this.samples.length; i++) {
-      const cur = this.samples[i]!;
-      const min = this.samples[minIdx]!;
-      if (
-        cur.timestamp_seconds < min.timestamp_seconds ||
-        (cur.timestamp_seconds === min.timestamp_seconds && cur.seq < min.seq)
-      ) {
-        minIdx = i;
-      }
-    }
-    const oldest = this.samples[minIdx]!;
-    if (
-      candidate.timestamp_seconds > oldest.timestamp_seconds ||
-      (candidate.timestamp_seconds === oldest.timestamp_seconds && candidate.seq > oldest.seq)
-    ) {
-      this.samples[minIdx] = candidate;
-      return true;
-    }
-    return false;
+  add(ev: OutputSpeedSampleInput): boolean {
+    if (computeEventOutputTps(ev) === null) return false;
+    this.totalOutputTokens += ev.output_tokens;
+    this.totalStreamingSeconds += ev.streaming_duration_seconds!;
+    this.sampleCount += 1;
+    return true;
   }
 
   summary(): OutputSpeedSummary {
-    const count = this.samples.length;
-    if (count === 0) {
-      return { median_output_tps: null, speed_sample_count: 0 };
+    if (this.sampleCount === 0 || this.totalStreamingSeconds <= 0) {
+      return {
+        avg_output_tps: null,
+        median_output_tps: null,
+        speed_sample_count: 0,
+        speed_output_tokens: 0,
+        speed_duration_seconds: 0,
+      };
     }
-    const sorted = this.samples.map((s) => s.tps).sort((a, b) => a - b);
-    const mid = Math.floor(count / 2);
-    const rawMedian =
-      count % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+    const raw = this.totalOutputTokens / this.totalStreamingSeconds;
+    const tps = Number.isFinite(raw) && raw > 0 ? roundOutputTps(raw) : null;
     return {
-      median_output_tps: roundOutputTps(rawMedian),
-      speed_sample_count: count,
+      avg_output_tps: tps,
+      median_output_tps: tps,
+      speed_sample_count: this.sampleCount,
+      speed_output_tokens: this.totalOutputTokens,
+      speed_duration_seconds: Math.round(this.totalStreamingSeconds * 1e6) / 1e6,
     };
   }
 }
