@@ -26,11 +26,6 @@ import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
 import { buildRemoteEnvironmentId } from './remote-usage-sync.js';
 import type { RemoteSessionState } from './controller.js';
-import type { WeeklyOtherClientHint } from './weekly-quota-attribution.js';
-
-export type ProjectedEnvironmentNode = EnvironmentNode & {
-  weeklyOtherClientHint?: WeeklyOtherClientHint | null;
-};
 
 /** 套餐枚举统一收口；空值/未知值一律回落到“待确认”，空串不得穿透 IPC。 */
 export function normalizeSubscriptionTier(value: unknown): string {
@@ -212,7 +207,7 @@ export function projectAccountForIpcNormalized(
 }
 
 export interface UsageProjectionEnvironmentsSnapshot {
-  environments: ProjectedEnvironmentNode[];
+  environments: EnvironmentNode[];
   environmentsRevision: number;
   remoteSyncRevision?: number;
   focusedEnvironmentId: string;
@@ -728,12 +723,11 @@ export interface EnvironmentRegistryBuildInput {
     live: { tier?: string | null; accountType?: 'consumer' | 'enterprise_vertex' | 'unknown' | null },
     overview: QuotaOverview | null | undefined
   ) => string;
-  getWeeklyOtherClientHint?: (email: string) => WeeklyOtherClientHint | null;
   localLabel?: string;
 }
 
 export interface EnvironmentRegistrySnapshot {
-  environments: ProjectedEnvironmentNode[];
+  environments: EnvironmentNode[];
   environmentsRevision: number;
   remoteSyncRevision: number;
   focusedEnvironmentId: string;
@@ -889,7 +883,7 @@ export class EnvironmentRegistry {
       }
     }
 
-    const sshNodes: ProjectedEnvironmentNode[] = [];
+    const sshNodes: EnvironmentNode[] = [];
     const remoteSessionsPayload: Array<{ sortPriority: number; lastFocusedAt: number; payload: Record<string, unknown> }> = [];
 
     for (const grp of groupedByEnvId.values()) {
@@ -897,10 +891,6 @@ export class EnvironmentRegistry {
       const matchedId = s.email && input.matchAccountId
         ? input.matchAccountId(s.email)
         : s.matchedLocalAccountId;
-      const rawHint = s.email && input.getWeeklyOtherClientHint
-        ? input.getWeeklyOtherClientHint(s.email)
-        : null;
-      const weeklyOtherClientHint = rawHint?.hasConfirmedOther ? rawHint : null;
       const overview = s.quota
         ? ((s.quotaOverview as QuotaOverview | null) ?? input.getQuotaOverview?.(s.quota, nowMs) ?? null)
         : null;
@@ -960,7 +950,6 @@ export class EnvironmentRegistry {
         lastQuotaObservedAt,
         lastUsageSyncedAt,
         lastError: s.lastError || '',
-        ...(weeklyOtherClientHint ? { weeklyOtherClientHint } : {}),
       });
 
       remoteSessionsPayload.push({
@@ -996,7 +985,6 @@ export class EnvironmentRegistry {
           staleGroups: overview?.staleGroups ?? [],
           stale_groups: overview?.staleGroups ?? [],
           models: overview?.models ?? [],
-          ...(weeklyOtherClientHint ? { weeklyOtherClientHint } : {}),
           ...contract,
         },
       });
@@ -1077,12 +1065,7 @@ export class EnvironmentRegistry {
       input.receiptSyncTimes?.get('local') ??
       null;
 
-    const rawLocalHint = localEmail && input.getWeeklyOtherClientHint
-      ? input.getWeeklyOtherClientHint(localEmail)
-      : null;
-    const localWeeklyHint = rawLocalHint?.hasConfirmedOther ? rawLocalHint : null;
-
-    const localNode: ProjectedEnvironmentNode = {
+    const localNode: EnvironmentNode = {
       environmentId: 'local',
       kind: 'local',
       hostLabel: localDisplayLabel,
@@ -1099,7 +1082,6 @@ export class EnvironmentRegistry {
       lastQuotaObservedAt: localLastQuotaObservedAt,
       lastUsageSyncedAt: localLastUsageSyncedAt && localLastUsageSyncedAt > 0 ? localLastUsageSyncedAt : null,
       lastError: localLastError,
-      ...(localWeeklyHint ? { weeklyOtherClientHint: localWeeklyHint } : {}),
     };
 
     sshNodes.sort((a, b) => {
@@ -1146,9 +1128,6 @@ export class EnvironmentRegistry {
         quotaLastUpdated: (n.quota as Record<string, unknown> | null)?.last_updated ?? null,
         fiveHour: (n.quota as Record<string, unknown> | null)?.fiveHourRemaining ?? null,
         weekly: (n.quota as Record<string, unknown> | null)?.weeklyRemaining ?? null,
-        weeklyHint: n.weeklyOtherClientHint?.hasConfirmedOther
-          ? `${n.weeklyOtherClientHint.confirmedOtherPct}:${n.weeklyOtherClientHint.updatedAtSec}`
-          : null,
       })),
     ]);
     if (signature !== this.lastSignature) {

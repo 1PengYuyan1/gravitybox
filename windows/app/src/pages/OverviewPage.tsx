@@ -35,7 +35,6 @@ import {
   sortModelsByUsage,
 } from '../lib/format';
 import {
-  indexWeeklyHintByPool,
   parseQuotaContract,
 } from '../lib/quota';
 import {
@@ -190,20 +189,6 @@ export function OverviewPage() {
       ),
     [dashAccounts, locale, selectedSshHost],
   );
-
-  const activeWeeklyHintByPool = useMemo(() => {
-    if (selectedSshHost) {
-      const matchedLocal = accounts.find(
-        (a) =>
-          (selectedSshHost.matchedLocalAccountId && a.id === selectedSshHost.matchedLocalAccountId) ||
-          (selectedSshHost.email && a.email.toLowerCase() === selectedSshHost.email.toLowerCase()),
-      );
-      return indexWeeklyHintByPool(
-        matchedLocal?.weeklyOtherClientHint ?? selectedSshHost.raw.weeklyOtherClientHint,
-      );
-    }
-    return indexWeeklyHintByPool(dashAccounts?.weeklyOtherClientHint);
-  }, [accounts, dashAccounts?.weeklyOtherClientHint, selectedSshHost]);
 
   const quotaUpdatedTs = selectedSshHost
     ? selectedSshHost.quotaLastUpdated
@@ -587,7 +572,6 @@ export function OverviewPage() {
             locale={locale}
             isDark={isDark}
             compact
-            weeklyHintByPool={activeWeeklyHintByPool}
           />
         ) : (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '6px 0' }}>

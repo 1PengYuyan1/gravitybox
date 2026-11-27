@@ -322,52 +322,6 @@ enum UsageMetricsPresentation {
         }
     }
 
-    static func formatQuotaPct(_ value: Double) -> String {
-        guard value.isFinite else { return "0" }
-        let clamped = max(0, min(100, (value * 10.0).rounded() / 10.0))
-        if abs(clamped - clamped.rounded()) < 0.05 {
-            return "\(Int(clamped.rounded()))"
-        }
-        return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), clamped)
-    }
-
-    static func weeklyHintByPool(from accountPayload: [String: Any]) -> [String: Double] {
-        guard let hint = accountPayload["weeklyOtherClientHint"] as? [String: Any],
-              hint["hasConfirmedOther"] as? Bool == true,
-              let pools = hint["pools"] as? [[String: Any]] else {
-            return [:]
-        }
-        var result: [String: Double] = [:]
-        for p in pools {
-            let key = (p["poolKey"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !key.isEmpty else { continue }
-            let pct: Double
-            if let n = p["confirmedOtherUsedPct"] as? NSNumber { pct = n.doubleValue }
-            else if let d = p["confirmedOtherUsedPct"] as? Double { pct = d }
-            else { continue }
-            if pct >= 1.0 {
-                result[key] = pct
-            }
-        }
-        return result
-    }
-
-    static func weeklyHintSignature(from accountPayload: [String: Any]) -> String {
-        guard let hint = accountPayload["weeklyOtherClientHint"] as? [String: Any],
-              hint["hasConfirmedOther"] as? Bool == true else {
-            return "0"
-        }
-        let pct: Double
-        if let n = hint["confirmedOtherPct"] as? NSNumber { pct = n.doubleValue }
-        else if let d = hint["confirmedOtherPct"] as? Double { pct = d }
-        else { pct = 0 }
-        let poolsSig = weeklyHintByPool(from: accountPayload)
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key)=\(formatQuotaPct($0.value))" }
-            .joined(separator: ",")
-        return "1:\(formatQuotaPct(pct))|\(poolsSig)"
-    }
-
     /// 统一菜单栏与主应用用量页的费用未计价/部分计价口径（基于折叠后的模型列表）。
     static func evaluateCost(
         foldedModels: [[String: Any]],

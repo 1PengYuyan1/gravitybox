@@ -59,8 +59,6 @@
   --bar-grad-bottom: #1565e8;
   --quota-low: #c62828;
   --quota-warn: #b45309;
-  --weekly-other: #d97706;
-  --weekly-mixed: #a1a1aa;
 }
 
 [data-theme="dark"] {
@@ -123,6 +121,4 @@
   --bar-grad-bottom: #3b82f6;
   --quota-low: #fb7185;
   --quota-warn: #fbbf24;
-  --weekly-other: #f59e0b;
-  --weekly-mixed: #71717a;
 }

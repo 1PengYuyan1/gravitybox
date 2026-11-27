@@ -680,12 +680,14 @@ test('P2-17 ~ P2-22: 语言包补齐、HUD 三方同步、template 上下文、s
 });
 
 test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁与 JSX 内联组提取校验', async () => {
-  const [engineSrc, uiRaw, dictRaw] = await Promise.all([
+  const [engineSrc, ui234Raw, ui235Raw, dictRaw] = await Promise.all([
     readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
     readFile(fileURLToPath(new URL('../ui-strings/2.34.0.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.35.2.json', import.meta.url)), 'utf8'),
     readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
   ]);
-  const ui = JSON.parse(uiRaw);
+  const ui234 = JSON.parse(ui234Raw);
+  const ui235 = JSON.parse(ui235Raw);
   const dict = JSON.parse(dictRaw);
 
   // 1. validateTemplateRules 拒绝非内联规则在 replacement 中注入 {0} 占位符
@@ -733,21 +735,37 @@ test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁�
     if (!folded.has(f)) folded.set(f, v);
   }
 
-  // 2b. 全量 2.34.0 非 template/fragment 句子及其合成 {0}. 变体：任何非 inlineOnly 规则都不得命中 {0} 串，也不得吞噬完整英文长句或未收录词条
-  for (const row of ui.strings) {
-    if (row.kinds?.includes('template') || row.kinds?.includes('fragment')) continue;
-    const syntheticInline = `${row.text} {0}.`;
-    const inlineHit = matchWithRules(syntheticInline);
-    if (inlineHit) {
-      const matchedRule = rules.find(r => r.key === inlineHit.key);
-      assert.equal(matchedRule?.inlineOnly, true, `非 inlineOnly 规则 ${inlineHit.key} 不得匹配内联串：${syntheticInline}`);
-    }
-    const plainHit = matchWithRules(row.text);
-    if (plainHit && plainHit.key === 'Configure {server}') {
-      assert.equal(folded.has(foldDictionaryKey(row.text)), true, `Configure {server} 不应命中未收录静态句：${row.text}`);
-      assert.equal(/[.?!]/.test(row.text), false, `Configure {server} 不应吞噬带标点完整句：${row.text}`);
+  // 2b. 全量 2.34.0 / 2.35.2 非 template/fragment 句子及其合成 {0}. 变体：任何非 inlineOnly 规则都不得命中 {0} 串，也不得吞噬完整英文长句或未收录词条
+  for (const [ver, ui] of [['2.34.0', ui234], ['2.35.2', ui235]]) {
+    for (const row of ui.strings) {
+      if (row.kinds?.includes('template') || row.kinds?.includes('fragment')) continue;
+      const syntheticInline = `${row.text} {0}.`;
+      const inlineHit = matchWithRules(syntheticInline);
+      if (inlineHit) {
+        const matchedRule = rules.find(r => r.key === inlineHit.key);
+        assert.equal(matchedRule?.inlineOnly, true, `[${ver}] 非 inlineOnly 规则 ${inlineHit.key} 不得匹配内联串：${syntheticInline}`);
+      }
+      const plainHit = matchWithRules(row.text);
+      if (plainHit && plainHit.key === 'Configure {server}') {
+        assert.equal(folded.has(foldDictionaryKey(row.text)), true, `[${ver}] Configure {server} 不应命中未收录静态句：${row.text}`);
+        assert.equal(/[.?!]/.test(row.text), false, `[${ver}] Configure {server} 不应吞噬带标点完整句：${row.text}`);
+      }
     }
   }
+
+  // 2c. 2.35.2 新增动态模板规则命中预期且不回归已有文案
+  assert.equal(matchWithRules('All 3 will be revoked. The plugin will ask before doing this again.')?.replaced, '全部 3 项都将被撤销。插件再次执行此类操作前会先询问您。');
+  assert.equal(matchWithRules('Move this conversation to "GravityBox"?')?.replaced, '要将此对话移动到“GravityBox”吗？');
+  assert.equal(matchWithRules('Remove this conversation from its workspace?')?.replaced, '要从此工作区中移除此对话吗？');
+  assert.equal(matchWithRules('Remove this conversation from its project?')?.replaced, '要从此项目中移除此对话吗？');
+  assert.equal(matchWithRules('Can’t create this path — “/tmp/foo” is a file, not a folder.')?.replaced, '无法创建此路径 — “/tmp/foo”是文件，而非文件夹。');
+  assert.equal(matchWithRules('2 folders in this project could not be loaded because their locations are invalid.')?.replaced, '此项目中有 2 个文件夹因其位置无效而无法加载。');
+  assert.equal(matchWithRules('Revoke all: Filesystem')?.replaced, '全部撤销：Filesystem');
+  assert.equal(matchWithRules('Revoke: Edit files')?.replaced, '撤销：Edit files');
+  assert.equal(matchWithRules('Stop 4 selected')?.replaced, '停止已选中的 4 项');
+  assert.equal(matchWithRules('Resolved "Fix issue"')?.replaced, '已解决“Fix issue”');
+  assert.equal(matchWithRules('Plugin A (excluded by current filter)')?.replaced, 'Plugin A（已被当前筛选条件排除）');
+  assert.equal(matchWithRules('Plugin B (incompatible with current filter)')?.replaced, 'Plugin B（与当前筛选条件不兼容）');
 
   // 3. extract-inline-groups-ast.mjs 提取与槽位布局校验
   const sampleJsx = `
@@ -769,5 +787,60 @@ test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁�
   assert.equal(resolveInlineGroupCoverage('Configure what the agent can do in local and remote conversations. {0}.', folded).mode, 'compositional');
   assert.equal(resolveInlineGroupCoverage('This Google Cloud project is not supported. Input a different project, or sign in with another account. {0}', folded).mode, 'compositional');
   assert.equal(resolveInlineGroupCoverage('Are you sure you want to delete {0}? This action cannot be undone.', folded).mode, 'compositional');
+  for (const inline235 of ['{0}Required', 'Command: {0}', 'Target{0}', 'When{0}']) {
+    assert.equal(typeof dict[inline235], 'string', `dict/base.json 应收录 2.35.2 内联组 ${inline235}`);
+    assert.equal(validateInlineSlotLayout(inline235, dict[inline235]).ok, true);
+    assert.equal(resolveInlineGroupCoverage(inline235, folded).mode, 'direct');
+  }
+});
+
+test('Antigravity 2.35.2 新增词条、专名保留与动态模板规则完整登记', async () => {
+  const [dictRaw, engineSrc, bundleSrc] = await Promise.all([
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../src/bundle.ts', import.meta.url)), 'utf8'),
+  ]);
+  const dict = JSON.parse(dictRaw);
+
+  assert.match(bundleSrc, /\['2\.35\.2',\s*'[0-9a-f]{64}'\]/, 'src/bundle.ts 应登记 2.35.2 官方指纹');
+
+  for (const key of [
+    'Dictation languages',
+    'Available dictation languages',
+    'Auto-detect (browser defaults)',
+    'Cloud Conversation',
+    'Clone from Remote',
+    'Clone from This Computer',
+    'Continue as a new conversation',
+    'Coordinators Options',
+    'Default (Gemini Pro)',
+    'Changes plugins can make without asking.',
+    'Allowed by you',
+    'Application Menu',
+    'Auto-Resolve',
+    'Inbox Mode',
+    'Working Section',
+  ]) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.35.2 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.35.2 词条译文应含中文：${key}`);
+  }
+  assert.equal(dict['VS Code'], 'VS Code', 'VS Code 专有产品标识应保持原样');
+  assert.equal(dict['Default (Gemini Pro)'].includes('Gemini'), true, 'Gemini 专名必须原样保留');
+
+  for (const ruleKey of [
+    'All {count} will be revoked. The plugin will ask before doing this again.',
+    'Move this conversation to "{target}"?',
+    'Remove this conversation from its {target}?',
+    'Can’t create this path — “{path}” is a file, not a folder.',
+    '{count} folders in this project could not be loaded because their locations are invalid.',
+    'Revoke all: {target}',
+    'Revoke: {target}',
+    'Stop {count} selected',
+    'Resolved "{title}"',
+    '{name} (excluded by current filter)',
+    '{name} (incompatible with current filter)',
+  ]) {
+    assert.ok(engineSrc.includes(ruleKey), `runtime/engine.js 应包含 2.35.2 动态模板规则：${ruleKey}`);
+  }
 });
 });

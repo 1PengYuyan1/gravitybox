@@ -1279,6 +1279,92 @@ import Cocoa
         stableSettings.pricingSyncCheckBtn.setBusy(false, available: true)
         stableSettings.refreshStorageRowState(force: true); pump()
         check(!stableSettings.storageBadge.isHidden && stableSettings.storageBadge.title.hasPrefix("可释放 "), "Storage settings row must display reclaimable space pill badge")
+        check(stableSettings.dictionarySyncSwitch.state == .off, "Dictionary sync switch must default to OFF")
+        check(stableSettings.dictionarySyncCheckBtn.title == "立即检查" && stableSettings.dictionarySyncCheckBtn.intrinsicContentSize.height == 28, "Dictionary check button must use fixed-width InlineRefreshButton matching global 28pt height")
+        stableSettings.dictionarySyncCheckBtn.setBusy(true, available: true)
+        check(stableSettings.dictionarySyncCheckBtn.isActivitySpinning && stableSettings.dictionarySyncCheckBtn.title == "立即检查", "Dictionary check button must spin in place without title jump")
+        stableSettings.dictionarySyncCheckBtn.setBusy(false, available: true)
+        check(stableSettings.dictionarySyncClearBtn.title == "恢复内置" && stableSettings.dictionarySyncClearBtn.isHidden == true, "Dictionary clear button must start hidden when built-in dictionary is active")
+        stableSettings.applyDictionarySyncStatus([
+            "status": [
+                "autoSyncEnabled": false,
+                "active": true,
+                "entryCount": 5800,
+                "latestAntigravityVersion": "2.36.0",
+                "builtinAntigravityVersion": "2.35.2"
+            ]
+        ])
+        pump()
+        check(stableSettings.dictionarySyncClearBtn.isHidden == false && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.36.0"), "applyDictionarySyncStatus(active=true) must show clear button and remote version")
+        do {
+            let savedDictFixtureReply = assistant.bridge.fixtureReply
+            defer { assistant.bridge.fixtureReply = savedDictFixtureReply }
+            var seenDictCommands: [String] = []
+            assistant.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                seenDictCommands.append(cmd)
+                switch cmd {
+                case "dictionary_sync_check":
+                    return [
+                        "ok": true,
+                        "synced": true,
+                        "active": true,
+                        "entryCount": 5810,
+                        "latestAntigravityVersion": "2.36.1",
+                        "builtinAntigravityVersion": "2.35.2",
+                        "remoteBundleCount": 1,
+                        "status": [
+                            "autoSyncEnabled": false,
+                            "active": true,
+                            "entryCount": 5810,
+                            "latestAntigravityVersion": "2.36.1",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 1
+                        ]
+                    ]
+                case "dictionary_sync_clear":
+                    return [
+                        "ok": true,
+                        "status": [
+                            "autoSyncEnabled": false,
+                            "active": false,
+                            "entryCount": 5757,
+                            "latestAntigravityVersion": "2.35.2",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 0
+                        ]
+                    ]
+                case "dictionary_sync_status":
+                    return [
+                        "ok": true,
+                        "status": [
+                            "autoSyncEnabled": false,
+                            "active": false,
+                            "entryCount": 5757,
+                            "latestAntigravityVersion": "2.35.2",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 0
+                        ]
+                    ]
+                default:
+                    return savedDictFixtureReply?(payload) ?? ["ok": true]
+                }
+            }
+            stableSettings.checkDictionarySync(); pump()
+            check(seenDictCommands.contains("dictionary_sync_check"), "checkDictionarySync must send dictionary_sync_check command")
+            check(stableSettings.dictionarySyncClearBtn.isHidden == false && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.36.1"), "checkDictionarySync reply must show clear button and updated version")
+            stableSettings.clearDictionarySync(); pump()
+            check(seenDictCommands.contains("dictionary_sync_clear"), "clearDictionarySync must send dictionary_sync_clear command")
+            check(stableSettings.dictionarySyncClearBtn.isHidden == true, "clearDictionarySync reply must hide remote clear button")
+        }
+        let zhDictTitle = L10n.t("settings.dictionary_sync.title")
+        check(allTextValues(stableSettings.view).contains(zhDictTitle), "Chinese settings view must display dictionary sync title")
+        _ = L10n.shared.setLanguage("en", notify: true); stableSettings.update(); pump()
+        let enDictTitle = L10n.t("settings.dictionary_sync.title")
+        check(enDictTitle != zhDictTitle && allTextValues(stableSettings.view).contains(enDictTitle), "Dictionary sync title must localize on English switch")
+        check(stableSettings.dictionarySyncCheckBtn.title == "Check Now" && stableSettings.dictionarySyncClearBtn.title == "Use Built-in", "Dictionary sync action buttons must localize in English")
+        _ = L10n.shared.setLanguage("zh-Hans", notify: true); stableSettings.update(); pump()
+        check(stableSettings.dictionarySyncCheckBtn.title == "立即检查" && stableSettings.dictionarySyncClearBtn.title == "恢复内置", "Dictionary sync action buttons must restore Simplified Chinese localization")
         check(!allTextValues(stableSettings.view).contains("检查更新") && !allTextValues(stableSettings.view).contains("关于"), "Settings UI must extract 关于 section out into its own top-level sidebar tab")
         assistant.selectPage(4); pump()
         let aboutPage = assistant.aboutPage!
@@ -7427,7 +7513,7 @@ import Cocoa
             check(maskHost.privacyMaskAccounts == false && dash.activeAccountLabel.stringValue == "主力工作号" && dash.activeEmailLabel.stringValue == "zhangsan@example.invalid" && mPanel.quotaAccountNameLabel.stringValue == "主力工作号" && mPanel.quotaEmailLabel.stringValue == "zhangsan@example.invalid", "Second toggle must restore unmasked nicknames and emails everywhere")
         }
 
-        // v1.3.0 原生 UI 回归：输出速率 tok/s、思考强度分档切换、自定义日期与明细弹窗继承、默认折叠三段式周配额核对卡
+        // v1.3.0 原生 UI 回归：输出速率 tok/s、思考强度分档切换、自定义日期与明细弹窗继承
         do {
             L10n.shared.setLanguage("zh-Hans", notify: false)
             AccountIdentity.isPrivacyMaskEnabled = false
@@ -7436,15 +7522,7 @@ import Cocoa
                 L10n.shared.setLanguage("zh-Hans", notify: false)
             }
 
-            // 1. QuotaBarView 他端周配额提示行阈值控制（< 1% 或 nil 隐藏，>= 1% 显现）
-            let hintBar = QuotaBarView(title: "Claude/GPT · 每周", percentage: 60, resetText: "5天", otherClientHintPct: nil)
-            check(hintBar.otherClientHintLabel.superview?.isHidden == true, "v1.3.0 QuotaBarView must hide otherClientHintRow when hint is nil")
-            hintBar.update(percentage: 60, resetText: "5天", otherClientHintPct: 0.6)
-            check(hintBar.otherClientHintLabel.superview?.isHidden == true, "v1.3.0 QuotaBarView must hide otherClientHintRow when hint < 1%")
-            hintBar.update(percentage: 60, resetText: "5天", otherClientHintPct: 12.4)
-            check(hintBar.otherClientHintLabel.superview?.isHidden == false && hintBar.otherClientHintLabel.stringValue.contains("12.4"), "v1.3.0 QuotaBarView must show amber hint when >= 1% (got \(hintBar.otherClientHintLabel.stringValue))")
-
-            // 2. ModelUsageRow 与 UsageEventCard 输出速率与思考强度原样英文徽章
+            // 1. ModelUsageRow 与 UsageEventCard 输出速率与思考强度原样英文徽章
             let richModelRow = ModelUsageRow(
                 name: "Gemini 3.1 Pro",
                 rawModelId: "gemini-3.1-pro-xhigh",
@@ -7500,7 +7578,7 @@ import Cocoa
             ], showLocalEnvironmentBadge: false)
             check(speedCard.effortBadge.isHidden && speedCard.speedLabel.isHidden, "v1.3.0 UsageEventCard must reset and hide effortBadge/speedLabel when reused without metadata")
 
-            // 3. UsagePage + UsageLogController + WeeklyQuotaReconciliationCard 完整联动测试
+            // 2. UsagePage + UsageLogController 完整联动测试
             let v130StateDir = state.appendingPathComponent("v130-usage-suite")
             try? FileManager.default.removeItem(at: v130StateDir)
             try FileManager.default.createDirectory(at: v130StateDir, withIntermediateDirectories: true)
@@ -7515,15 +7593,7 @@ import Cocoa
                     "id": "acc-1",
                     "name": "主力账号",
                     "email": "primary@example.invalid",
-                    "subscription_tier": "PRO",
-                    "weeklyOtherClientHint": [
-                        "hasConfirmedOther": true,
-                        "confirmedOtherPct": 15.0,
-                        "pools": [
-                            ["poolKey": "gemini", "displayName": "Gemini", "confirmedOtherUsedPct": 15.0, "totalUsedPct": 40.0]
-                        ],
-                        "updatedAtSec": 1761544200
-                    ]
+                    "subscription_tier": "PRO"
                 ],
                 [
                     "id": "acc-2",
@@ -7536,7 +7606,6 @@ import Cocoa
 
             var v130RichMode = false
             var v130SummaryReqs: [[String: Any]] = []
-            var v130WeeklyReqs: [[String: Any]] = []
             var v130EventReqs: [[String: Any]] = []
 
             v130Host.bridge.fixtureReply = { payload in
@@ -7618,86 +7687,6 @@ import Cocoa
                     }
                     return resp
                 }
-                if cmd == "weekly_quota_usage" {
-                    v130WeeklyReqs.append(payload)
-                    let withHist = (payload["includeHistory"] as? Bool) == true
-                    let historyCycles: [[String: Any]] = withHist ? [
-                        [
-                            "cycleStartSec": 1760900000,
-                            "resetTimeSec": 1761504800,
-                            "totalUsedPct": 50.0,
-                            "observedLocalUsedPct": 30.0,
-                            "confirmedOtherUsedPct": 12.0,
-                            "unobservedMixedUsedPct": 8.0,
-                            "localTokens": 24000,
-                            "localRequests": 18,
-                            "confidence": "medium"
-                        ]
-                    ] : []
-                    return [
-                        "ok": true,
-                        "accounts": [
-                            [
-                                "accountId": "acc-1",
-                                "email": "primary@example.invalid",
-                                "name": L10n.shared.isEnglish ? "Primary" : "主力账号",
-                                "tier": "PRO",
-                                "isActive": true,
-                                "pools": [
-                                    [
-                                        "poolKey": "gemini",
-                                        "displayName": "Gemini",
-                                        "cycleStartSec": 1761504800,
-                                        "resetTimeSec": 1762109600,
-                                        "totalUsedPct": 40.0,
-                                        "remainingPct": 60.0,
-                                        "observedLocalUsedPct": 20.0,
-                                        "confirmedOtherUsedPct": 15.0,
-                                        "unobservedMixedUsedPct": 5.0,
-                                        "localTokens": 15000,
-                                        "localRequests": 10,
-                                        "unpricedRequests": 0,
-                                        "sshRequests": 2,
-                                        "sshTokens": 3200,
-                                        "calibrationSamples": 4,
-                                        "snapshotCount": 6,
-                                        "confidence": "high",
-                                        "recentCycles": historyCycles
-                                    ]
-                                ]
-                            ],
-                            [
-                                "accountId": "acc-2",
-                                "email": "backup@example.invalid",
-                                "name": L10n.shared.isEnglish ? "Backup" : "备用号",
-                                "tier": "FREE",
-                                "isActive": false,
-                                "pools": [
-                                    [
-                                        "poolKey": "gemini",
-                                        "displayName": "Gemini",
-                                        "cycleStartSec": 1761504800,
-                                        "resetTimeSec": 1762109600,
-                                        "totalUsedPct": 10.0,
-                                        "remainingPct": 90.0,
-                                        "observedLocalUsedPct": 10.0,
-                                        "confirmedOtherUsedPct": 0.0,
-                                        "unobservedMixedUsedPct": 0.0,
-                                        "localTokens": 5000,
-                                        "localRequests": 4,
-                                        "unpricedRequests": 0,
-                                        "sshRequests": 0,
-                                        "sshTokens": 0,
-                                        "calibrationSamples": 2,
-                                        "snapshotCount": 3,
-                                        "confidence": "high",
-                                        "recentCycles": historyCycles
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                }
                 if cmd == "usage_events" {
                     v130EventReqs.append(payload)
                     return [
@@ -7741,25 +7730,8 @@ import Cocoa
                 v130Win.orderOut(nil)
             }
 
-            // D1: 周配额卡片默认折叠、外显琥珀圆点 hint、且折叠期零 weekly_quota_usage IPC
-            let wCard = v130Usage.weeklyReconciliationCard
-            check(!wCard.isExpanded && !wCard.headerHintDot.isHidden && v130WeeklyReqs.isEmpty, "v1.3.0 D1: Weekly card must start collapsed with amber dot and send zero weekly_quota_usage IPC")
             // D3 & D4 (无变体、无速率样本): 自动隐藏开关，输出速率优雅显示 "--"
             check(v130Usage.effortModeSegment.isHidden && v130Usage.speedMetric.stringValue == "--", "v1.3.0 D3/D4: Plain report must hide effortModeSegment and show '--' speed")
-
-            // 展开卡片触发按需加载 -> 点击历史记录 -> 验证隐私遮挡
-            wCard.headerButton.performClick(nil)
-            waitUntil(step: 0.01, description: "v130 weekly card expand load") { v130WeeklyReqs.count == 1 && !wCard.isLoading }
-            check(wCard.isExpanded && (v130WeeklyReqs[0]["includeHistory"] as? Bool) == false && wCard.poolsStack.arrangedSubviews.count == 1, "v1.3.0 D1: Expanding weekly card must fetch includeHistory=false and render pool")
-            check(!wCard.historyToggleButton.isHidden, "v1.3.0 D1: History load button must be visible before loading history")
-            wCard.historyToggleButton.performClick(nil)
-            waitUntil(step: 0.01, description: "v130 weekly card load history") { v130WeeklyReqs.count == 2 && !wCard.isLoading }
-            check((v130WeeklyReqs[1]["includeHistory"] as? Bool) == true && wCard.historyLoaded && !wCard.historyRowsStack.arrangedSubviews.isEmpty, "v1.3.0 D1: Clicking history button must fetch includeHistory=true and render past cycle rows")
-            AccountIdentity.isPrivacyMaskEnabled = true
-            v130Usage.refreshPrivacyMaskState()
-            check(!wCard.accountNameLabel.stringValue.contains("主力账号") && !wCard.accountNameLabel.stringValue.contains("primary@example.invalid"), "v1.3.0 D1: Weekly card must mask nickname and email when privacy mask is enabled (got \(wCard.accountNameLabel.stringValue))")
-            AccountIdentity.isPrivacyMaskEnabled = false
-            v130Usage.refreshPrivacyMaskState()
 
             // D3 & D4 (含思考变体与速率): 显示速率与切换开关，切换细分不发 IPC，同步重绘环图与列表
             v130RichMode = true
@@ -7839,15 +7811,7 @@ import Cocoa
                     "id": "acc-1",
                     "name": "Primary",
                     "email": "primary@example.invalid",
-                    "subscription_tier": "PRO",
-                    "weeklyOtherClientHint": [
-                        "hasConfirmedOther": true,
-                        "confirmedOtherPct": 15.0,
-                        "pools": [
-                            ["poolKey": "gemini", "displayName": "Gemini", "confirmedOtherUsedPct": 15.0, "totalUsedPct": 40.0]
-                        ],
-                        "updatedAtSec": 1761544200
-                    ]
+                    "subscription_tier": "PRO"
                 ],
                 [
                     "id": "acc-2",
@@ -7862,10 +7826,6 @@ import Cocoa
             v130EnUsage.periodSegment.selectedSegment = 4
             v130EnUsage.periodChanged(v130EnUsage.periodSegment)
             waitUntil(step: 0.01, description: "v130EnUsage custom fetch") { !v130EnUsage.loading }
-            v130EnUsage.weeklyReconciliationCard.headerButton.performClick(nil)
-            waitUntil(step: 0.01, description: "v130EnUsage weekly expand") { !v130EnUsage.weeklyReconciliationCard.isLoading }
-            v130EnUsage.weeklyReconciliationCard.historyToggleButton.performClick(nil)
-            waitUntil(step: 0.01, description: "v130EnUsage weekly history") { v130EnUsage.weeklyReconciliationCard.historyLoaded && !v130EnUsage.weeklyReconciliationCard.isLoading }
             v130Win.contentView?.layoutSubtreeIfNeeded()
             if let hdr = findViewById(v130EnUsage.view, "usage-page-header") as? NSStackView,
                let titleV = hdr.arrangedSubviews.first(where: { $0.identifier?.rawValue == "page-title" }) {
@@ -7893,10 +7853,10 @@ import Cocoa
                 check(false, "v1.3.0 English startDatePicker.openPopover must build calendarController")
             }
             let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
-            check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom & expanded weekly card) must contain zero Chinese characters: \(v130EnLeaks)")
+            check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom) must contain zero Chinese characters: \(v130EnLeaks)")
         }
 
-        // 战区 2B 全量修复回归验证（周配额多池/缓存/PE-06/isActive/约束、隐私遮挡 PE-05、SSH 融合与徽标、策略弹窗、维护/关于/代理/图表）
+        // 战区 2B 全量修复回归验证（隐私遮挡 PE-05、SSH 融合与徽标、策略弹窗、维护/关于/代理/图表）
         do {
             L10n.shared.setLanguage("zh-Hans", notify: false)
             defer {
@@ -7905,137 +7865,7 @@ import Cocoa
                 L10n.shared.setLanguage("zh-Hans", notify: false)
             }
 
-            // 1) WeeklyQuotaReconciliationCard: VC-P1-11, VC-P1-13(PE-06), VC-P1-14, VC-P1-16, VC-P1-17, VC-P2-09, VC-P2-10
-            let wCard = WeeklyQuotaReconciliationCard()
-            var requestedHistoryFlags: [Bool] = []
-            wCard.onRequestLoad = { includeHistory in
-                requestedHistoryFlags.append(includeHistory)
-            }
-            // VC-P1-17: accountSegment must NOT have equal-width fillWidth constraint to expandedContainer
-            let hasBadEqualWidth = wCard.expandedContainer.constraints.contains {
-                ($0.firstItem === wCard.accountSegment && $0.secondItem === wCard.expandedContainer && $0.firstAttribute == .width && $0.relation == .equal)
-                    || ($0.secondItem === wCard.accountSegment && $0.firstItem === wCard.expandedContainer && $0.firstAttribute == .width && $0.relation == .equal)
-            }
-            check(!hasBadEqualWidth, "VC-P1-17: accountSegment must not have width == expandedContainer constraint")
-
-            // VC-P2-10: NaN / Infinity safety on stacked bar
-            let stackedBar = WeeklyAttributionStackedBarView()
-            stackedBar.update(totalUsedPct: .nan, observedLocalPct: .infinity, confirmedOtherPct: -5, unobservedMixedPct: 120)
-
-            // VC-P1-11 + VC-P2-09 + VC-P2-10 + VC-P1-14: multi-pool focus summary, all-pool history, 0 timestamp -> "--", activeAccount fallback
-            let multiPoolPayload: [[String: Any]] = [[
-                "accountId": "acc-backup",
-                "email": "backup-only@example.invalid",
-                "name": "Backup",
-                "pools": [
-                    [
-                        "poolKey": "gemini",
-                        "displayName": "Gemini",
-                        "cycleStartSec": 0,
-                        "resetTimeSec": 0,
-                        "totalUsedPct": 80.0,
-                        "remainingPct": 20.0,
-                        "observedLocalUsedPct": 80.0,
-                        "confirmedOtherUsedPct": 0.0,
-                        "unobservedMixedUsedPct": 0.0,
-                        "localTokens": 8000,
-                        "localRequests": 8,
-                        "calibrationSamples": 2,
-                        "snapshotCount": 3,
-                        "confidence": "high",
-                        "recentCycles": []
-                    ],
-                    [
-                        "poolKey": "claude",
-                        "displayName": "Claude/GPT",
-                        "cycleStartSec": 1761504800,
-                        "resetTimeSec": 1762109600,
-                        "totalUsedPct": 30.0,
-                        "remainingPct": 70.0,
-                        "observedLocalUsedPct": 5.0,
-                        "confirmedOtherUsedPct": 25.0,
-                        "unobservedMixedUsedPct": 0.0,
-                        "localTokens": 2000,
-                        "localRequests": 2,
-                        "calibrationSamples": 2,
-                        "snapshotCount": 3,
-                        "confidence": "high",
-                        "recentCycles": [
-                            [
-                                "cycleStartSec": 0,
-                                "resetTimeSec": 0,
-                                "totalUsedPct": 20.0,
-                                "observedLocalUsedPct": 10.0,
-                                "confirmedOtherUsedPct": 10.0,
-                                "unobservedMixedUsedPct": 0.0,
-                                "localTokens": 1000,
-                                "localRequests": 1
-                            ],
-                            [
-                                "cycleStartSec": 1760900000000.0,
-                                "resetTimeSec": 1761504800000.0,
-                                "totalUsedPct": 45.0,
-                                "observedLocalUsedPct": 35.0,
-                                "confirmedOtherUsedPct": 10.0,
-                                "unobservedMixedUsedPct": 0.0,
-                                "localTokens": 5000,
-                                "localRequests": 5
-                            ]
-                        ]
-                    ]
-                ]
-            ]]
-            wCard.setOuterFilterAccount("all")
-            wCard.setActiveAccount(id: "acc-active", email: "active@example.invalid")
-            wCard.applyPayload(multiPoolPayload, includeHistory: true, errorMessage: nil)
-            // VC-P2-09: focus pool must be Claude/GPT (5% local + 25% other), NOT cross-pool 80% + 25%
-            check(
-                wCard.collapsedSummaryLabel.stringValue.contains("Claude/GPT")
-                    && wCard.collapsedSummaryLabel.stringValue.contains("5%")
-                    && wCard.collapsedSummaryLabel.stringValue.contains("25%")
-                    && !wCard.collapsedSummaryLabel.stringValue.contains("80%"),
-                "VC-P2-09: collapsed summary must report single focus pool without cross-pool mixing (got '\(wCard.collapsedSummaryLabel.stringValue)')"
-            )
-            wCard.setExpanded(true, triggerFetchIfNeeded: false)
-            // VC-P1-14: backup account at index 0 must NOT show active badge when activeAccountId is different
-            let activeBadgeTextsWhenBackup = visibleTextValues(wCard.expandedContainer).filter { $0 == L10n.t("weekly_attribution.card.active_badge") }
-            check(activeBadgeTextsWhenBackup.isEmpty, "VC-P1-14: accounts[0] backup must not show active badge when activeAccountId differs")
-            // Single-account filter matching activeAccountEmail must show active badge
-            wCard.setOuterFilterAccount("acc-backup")
-            wCard.setActiveAccount(id: "", email: "BACKUP-ONLY@example.invalid")
-            let activeBadgeTextsWhenMatched = visibleTextValues(wCard.expandedContainer).filter { $0 == L10n.t("weekly_attribution.card.active_badge") }
-            check(activeBadgeTextsWhenMatched.count == 1, "VC-P1-14: matching activeAccountEmail must show active badge even under single-account filter")
-            // VC-P1-11 + VC-P2-10: toggle history renders both Claude/GPT cycles and "--" for 0 timestamp
-            check(wCard.historyToggleButton.title.contains("2"), "VC-P1-11: history toggle count must aggregate all pools (got '\(wCard.historyToggleButton.title)')")
-            wCard.historyToggleButton.performClick(nil)
-            check(wCard.historyRowsStack.arrangedSubviews.count == 2, "VC-P1-11: expanding history must render all 2 non-first-pool rows")
-            let histTexts = allTextValues(wCard.historyRowsStack)
-            check(histTexts.contains { $0.contains("Claude/GPT") }, "VC-P1-11: multi-pool history rows must label pool name")
-            check(histTexts.contains { $0.contains("-- – --") } && !histTexts.contains { $0.contains("01-01") }, "VC-P2-10: 0 timestamp must format as '--' instead of 01-01 (got \(histTexts))")
-
-            // VC-P1-13 (PE-06) + VC-P1-16: history failure keeps current-week pools, masks email, and retries with includeHistory=true
-            AccountIdentity.isPrivacyMaskEnabled = true
-            wCard.applyPayload(multiPoolPayload, includeHistory: true, errorMessage: "history timeout for leak@example.invalid")
-            check(wCard.poolsStack.arrangedSubviews.count == 2, "VC-P1-13: history error must preserve current-week pool sections")
-            let errTextsWithPools = visibleTextValues(wCard.expandedContainer)
-            check(!errTextsWithPools.contains { $0.contains("leak@example.invalid") }, "VC-P1-16: weekly error must mask email when privacy mask is on")
-            requestedHistoryFlags.removeAll()
-            wCard.historyToggleButton.performClick(nil)
-            check(requestedHistoryFlags == [true], "VC-P1-13(PE-06): retrying inline history error must request includeHistory=true (got \(requestedHistoryFlags))")
-            // Initial empty-accounts failure must NOT escalate to includeHistory=true
-            wCard.invalidateLoadedData(resetHistory: true)
-            wCard.applyPayload([], includeHistory: false, errorMessage: "init failure")
-            requestedHistoryFlags.removeAll()
-            wCard.historyToggleButton.performClick(nil)
-            check(requestedHistoryFlags == [false], "VC-P1-13(PE-06): retrying initial empty failure must keep includeHistory=false (got \(requestedHistoryFlags))")
-            // Collapse and re-expand on error state must re-trigger load
-            wCard.setExpanded(false, triggerFetchIfNeeded: false)
-            requestedHistoryFlags.removeAll()
-            wCard.setExpanded(true, triggerFetchIfNeeded: true)
-            check(requestedHistoryFlags == [false], "VC-P1-13: re-expanding after error must trigger refetch")
-            AccountIdentity.isPrivacyMaskEnabled = false
-
-            // 2) UsageFilterSupport privacy mask fallback ID (VC-P1-16)
+            // 1) UsageFilterSupport privacy mask fallback ID (VC-P1-16)
             let fallbackPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
             _ = UsageFilterSupport.syncAccountPopup(
                 fallbackPopup,
@@ -8085,18 +7915,11 @@ import Cocoa
                 "email": "fused@example.invalid",
                 "quota_last_updated": nowEpoch - 3600,
                 "quota_refresh_error": "OAuth token expired",
-                "stale_groups": [["key": "gemini"]],
-                "weeklyOtherClientHint": [
-                    "hasConfirmedOther": true,
-                    "confirmedOtherPct": 22.0,
-                    "pools": [["poolKey": "gemini", "displayName": "Gemini", "confirmedOtherUsedPct": 22.0]]
-                ]
+                "stale_groups": [["key": "gemini"]]
             ]
             let fusedAcc = SshEnvironmentResolver.fuseAccountQuota(account: staleLocalAcc, hosts: [fusedNode])
             check(fusedAcc["quota_refresh_error"] == nil && fusedAcc["stale_groups"] == nil, "VC-P1-15: fuseAccountQuota must clear stale local quota_refresh_error and stale_groups")
             check(SshEnvironmentResolver.resolveQuotaFreshness(forAccount: fusedAcc, staleThresholdSeconds: 900) == .fresh, "VC-P1-15: fused account freshness must resolve to .fresh")
-            let resolvedRemoteHints = SshEnvironmentResolver.resolveWeeklyHintByPool(host: fusedNode, remoteSession: fusedNode.rawSession, localAccounts: [staleLocalAcc])
-            check(resolvedRemoteHints["gemini"] == 22.0, "VC-P2-44: resolveWeeklyHintByPool must match local account weeklyOtherClientHint for remote host")
 
             let wideMenu = SshEnvironmentVisuals.buildGroupedMenu(items: [
                 EnvironmentContextPill.Item(scope: .all, hostLabel: "全部", secondaryText: "100%"),
@@ -8148,7 +7971,7 @@ import Cocoa
             let overdueSummary = QuotaPresentation.menuAccountSummary(overdueRaw)
             check(overdueSummary.contains(L10n.t("quota.stale", fallback: "已过期")), "VC-P2-15: menuAccountSummary must mark overdue reset window as stale via effectiveStale (got '\(overdueSummary)')")
 
-            // 6) VC-P2-25 + VC-P2-40 + VC-P1-12: UsagePage invalid custom range disables showLog & UsageLogController custom 5th segment
+            // 6) VC-P2-25 + VC-P2-40: UsagePage invalid custom range disables showLog & UsageLogController custom 5th segment
             let u2bDir = state.appendingPathComponent("v130-2b-regression")
             try? FileManager.default.removeItem(at: u2bDir)
             try FileManager.default.createDirectory(at: u2bDir, withIntermediateDirectories: true)
@@ -8160,41 +7983,16 @@ import Cocoa
                 [
                     "id": "acc-a",
                     "name": "Alpha",
-                    "email": "alpha@example.invalid",
-                    "weeklyOtherClientHint": ["hasConfirmedOther": true, "confirmedOtherPct": 11.0]
+                    "email": "alpha@example.invalid"
                 ],
                 [
                     "id": "acc-b",
                     "name": "Beta",
-                    "email": "beta@example.invalid",
-                    "weeklyOtherClientHint": ["hasConfirmedOther": true, "confirmedOtherPct": 33.0]
+                    "email": "beta@example.invalid"
                 ]
             ]
-            var u2bWeeklyReqs: [[String: Any]] = []
             u2bHost.bridge.fixtureReply = { payload in
                 let cmd = payload["command"] as? String ?? ""
-                if cmd == "weekly_quota_usage" {
-                    u2bWeeklyReqs.append(payload)
-                    let reqAcc = (payload["accountId"] as? String) ?? "acc-a"
-                    return [
-                        "ok": true,
-                        "accounts": [[
-                            "accountId": reqAcc,
-                            "email": reqAcc == "acc-b" ? "beta@example.invalid" : "alpha@example.invalid",
-                            "pools": [[
-                                "poolKey": "gemini",
-                                "displayName": "Gemini",
-                                "cycleStartSec": 1761504800,
-                                "resetTimeSec": 1762109600,
-                                "totalUsedPct": 20.0,
-                                "remainingPct": 80.0,
-                                "observedLocalUsedPct": 20.0,
-                                "confirmedOtherUsedPct": 0.0,
-                                "unobservedMixedUsedPct": 0.0
-                            ]]
-                        ]]
-                    ]
-                }
                 if cmd == "usage_events" {
                     return ["ok": true, "period": payload["period"] as? String ?? "custom", "selectedEnvironmentId": "all", "selectedAccountId": "all", "snapshot_id": "s2b", "generated_at": 1761544400, "total": 0, "rows": []]
                 }
@@ -8224,21 +8022,6 @@ import Cocoa
                 u2bHost.window = nil
                 u2bWin.orderOut(nil)
             }
-            // VC-P1-12: expand weekly on default -> collapse -> switch account to acc-b -> collapsed invalidates -> re-expand refetches acc-b
-            u2bUsage.weeklyReconciliationCard.headerButton.performClick(nil)
-            waitUntil(step: 0.01, description: "u2b weekly load 1") { u2bWeeklyReqs.count == 1 && !u2bUsage.weeklyReconciliationCard.isLoading }
-            u2bUsage.weeklyReconciliationCard.headerButton.performClick(nil)
-            check(!u2bUsage.weeklyReconciliationCard.isExpanded, "VC-P1-12: weekly card should collapse")
-            if let accBItem = u2bUsage.accountPopup.itemArray.first(where: { ($0.representedObject as? String) == "acc-b" }) {
-                u2bUsage.accountPopup.select(accBItem)
-                u2bUsage.accountChanged(u2bUsage.accountPopup)
-            }
-            check(u2bUsage.weeklyReconciliationCard.accounts.isEmpty, "VC-P1-12: switching outer account while collapsed must invalidate cached weekly accounts")
-            check(u2bUsage.weeklyReconciliationCard.collapsedSummaryLabel.stringValue.contains("33%"), "VC-P1-12: collapsed summary must reflect new account externalHint (got '\(u2bUsage.weeklyReconciliationCard.collapsedSummaryLabel.stringValue)')")
-            u2bUsage.weeklyReconciliationCard.headerButton.performClick(nil)
-            waitUntil(step: 0.01, description: "u2b weekly refetch acc-b") { u2bWeeklyReqs.count == 2 && !u2bUsage.weeklyReconciliationCard.isLoading }
-            check(u2bWeeklyReqs.last?["accountId"] as? String == "acc-b", "VC-P1-12: re-expanding must fetch newly selected accountId=acc-b")
-
             // VC-P2-40: inverted custom range disables requestDetailsButton and guards showLog
             u2bUsage.periodSegment.selectedSegment = 4
             u2bUsage.periodChanged(u2bUsage.periodSegment)

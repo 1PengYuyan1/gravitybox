@@ -117,11 +117,11 @@ struct NativeCoreFixesDriver {
         check(!BackendBridge.isStaleGravityBoxBackend(args: ["node", "/app/dist/main.js", "--state-dir", otherState.path], stateDir: expectedState), "VC-P1-01: mismatched --state-dir must be rejected")
         check(BackendBridge.isStaleGravityBoxBackend(args: ["node", "/app/core/dist/main.js", "--state-dir", expectedState.path], stateDir: expectedState), "VC-P1-01: exact --state-dir match must succeed")
 
-        // 2. VC-P1-02: urgentControlCommands 与 weekly_quota_usage 路由分离
+        // 2. VC-P1-02: urgentControlCommands 与只读/写命令路由分离
         for cmd in ["stop", "ping", "task_cancel", "usage_cancel"] {
             check(BackendBridge.commandChannel(for: ["command": cmd]) == .urgentControl, "VC-P1-02: \\(cmd) must route to urgentControl")
         }
-        check(BackendBridge.commandChannel(for: ["command": "weekly_quota_usage"]) == .throttledReadOnly, "VC-P1-02: weekly_quota_usage must route to throttledReadOnly")
+        check(BackendBridge.commandChannel(for: ["command": "usage_summary"]) == .throttledReadOnly, "VC-P1-02: usage_summary must route to throttledReadOnly")
         check(BackendBridge.commandChannel(for: ["command": "auto_switch_best", "execute": false]) == .throttledReadOnly, "VC-P1-02: preview auto_switch_best is readOnly")
         check(BackendBridge.commandChannel(for: ["command": "auto_switch_best", "execute": true]) == .serialWrite, "VC-P1-02: execute auto_switch_best is serialWrite")
         check(BackendBridge.commandChannel(for: ["command": "language_set"]) == .serialWrite, "VC-P1-02: language_set is serialWrite")
@@ -170,29 +170,8 @@ struct NativeCoreFixesDriver {
             _ = L10n.shared.setLanguage("zh-Hans", notify: false)
         }
 
-        // 6. VC-P1-07, VC-P2-01 (4), VC-P2-41: Presentation.swift
+        // 6. VC-P2-01 (4), VC-P2-41: Presentation.swift
         do {
-            let hint1: [String: Any] = [
-                "weeklyOtherClientHint": [
-                    "hasConfirmedOther": true,
-                    "confirmedOtherPct": 15.0,
-                    "pools": [["poolKey": "gemini", "confirmedOtherUsedPct": 15.0]]
-                ]
-            ]
-            let hint2: [String: Any] = [
-                "weeklyOtherClientHint": [
-                    "hasConfirmedOther": true,
-                    "confirmedOtherPct": 15.0,
-                    "pools": [
-                        ["poolKey": "gemini", "confirmedOtherUsedPct": 15.0],
-                        ["poolKey": "claude", "confirmedOtherUsedPct": 8.0]
-                    ]
-                ]
-            ]
-            let sig1 = UsageMetricsPresentation.weeklyHintSignature(from: hint1)
-            let sig2 = UsageMetricsPresentation.weeklyHintSignature(from: hint2)
-            check(sig1 != sig2 && sig2.contains("claude=8") && sig2.contains("gemini=15"), "VC-P1-07: weeklyHintSignature must encode per-pool deltas (\\(sig1) vs \\(sig2))")
-
             // Multi-row missing priced field consistency
             let unpricedRows: [[String: Any]] = [
                 ["model": "custom-model-high", "totalTokens": 1000, "estimatedUsd": 0.0, "unpricedTokens": 0],

@@ -6,13 +6,6 @@ import { AccountsManager, accountCredentialReadiness, accountErrorCode, cleanAnd
 import { UsageStatsManager } from './usage.js';
 import { parseLocalDateRange } from './usage-speed.js';
 import {
-  WeeklyQuotaSnapshotStore,
-  computeAccountWeeklyAttribution,
-  computeWeeklyEventQueryRange,
-  type AccountWeeklyAttribution,
-  type WeeklyOtherClientHint,
-} from './weekly-quota-attribution.js';
-import {
   buildPricingCatalogPayloadSnapshot,
   readInstalledAppBundleVersion,
   readValidLiveIdeModelsSnapshot,
@@ -51,6 +44,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DictionaryStore, loadDictionary, dictionaryFromEntries, validateEntries, validateTemplateRules, resolveDictionaryForLocale } from './dictionary.js';
+import { DictionaryFeedManager } from './dictionary-feed.js';
 import { bt, getActiveLocale, setActiveLocale, resolveInitialRuntimeLanguage, resolveLocale } from './i18n.js';
 import { Controller, type AssistantStatus, type RemoteSessionState } from './controller.js';
 import {
@@ -494,41 +488,6 @@ function isRedirectStatusCode(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
-/** 仅追踪尚未到期的未来周配额重置边界，避免已过期周池导致 weeklyUsageCache 永久击穿。 */
-export function computeNextWeeklyCacheResetBoundary(
-  pools: ReadonlyArray<{ resetTimeSec?: number | null }>,
-  nowSec: number,
-  currentMin: number | null = null,
-): number | null {
-  let minResetTimeSec = currentMin;
-  for (const pool of pools) {
-    if (
-      typeof pool.resetTimeSec === 'number' &&
-      Number.isFinite(pool.resetTimeSec) &&
-      pool.resetTimeSec > nowSec
-    ) {
-      if (minResetTimeSec === null || pool.resetTimeSec < minResetTimeSec) {
-        minResetTimeSec = pool.resetTimeSec;
-      }
-    }
-  }
-  return minResetTimeSec;
-}
-
-/** 判断周配额归因缓存是否仍在 TTL 与未来重置边界之内。 */
-export function isWeeklyUsageCacheFresh(
-  entry: { cachedAtMs: number; minResetTimeSec: number | null } | undefined,
-  nowMs: number,
-  nowSec: number,
-  ttlMs: number,
-): boolean {
-  return Boolean(
-    entry &&
-    nowMs - entry.cachedAtMs < ttlMs &&
-    (entry.minResetTimeSec === null || nowSec < entry.minResetTimeSec),
-  );
-}
-
 /** 受控只读 GitHub Release 更新检查：严格 HTTPS-only、禁止降级重定向、超时 8s、零遥测、自动遵循受控代理配置。 */
 export async function checkLatestGitHubRelease(options?: {
   currentVersion?: string;
@@ -759,12 +718,14 @@ async function run() {
   let configuredHudEnabled: unknown;
   let configuredAppLanguage: unknown;
   let configuredAutoPricingSync: unknown;
+  let configuredAutoDictionarySync: unknown;
   try {
     const parsedCfg = JSON.parse(readFileSync(join(stateDir, 'config.json'), 'utf8'));
     configuredChannel = parsedCfg.applicationChannel;
     configuredHudEnabled = parsedCfg.hudEnabled;
     configuredAppLanguage = parsedCfg.appLanguage;
     configuredAutoPricingSync = parsedCfg.autoPricingSyncEnabled;
+    configuredAutoDictionarySync = parsedCfg.autoDictionarySyncEnabled;
   }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('main.channel_config_unreadable')); }
   loadProxyConfigFromStateDir(stateDir);
@@ -794,65 +755,6 @@ async function run() {
   const geminiDir = option('--gemini-dir', process.env.GRAVITYBOX_GEMINI_DIR || process.env.GEMINI_DIR || join(homedir(), '.gemini'))!;
   const cacheMaintenance = new CacheMaintenance(profile, isWindows() ? undefined : join(homedir(), '.Trash'), undefined, { stateDir: channelStateDir, geminiDir, appPath });
   const accountsManager = new AccountsManager(stateDir, { target });
-  const weeklySnapshotStore = new WeeklyQuotaSnapshotStore(stateDir);
-  const WEEKLY_USAGE_CACHE_LIMIT = 8;
-  const WEEKLY_USAGE_CACHE_TTL_MS = 60_000;
-  type WeeklyQuotaUsageAccountItem = AccountWeeklyAttribution & { isActive: boolean };
-  type WeeklyUsageCacheEntry = {
-    generatedAtSec: number;
-    accounts: WeeklyQuotaUsageAccountItem[];
-    cachedAtMs: number;
-    minResetTimeSec: number | null;
-  };
-  const weeklyUsageCache = new Map<string, WeeklyUsageCacheEntry>();
-  const weeklyHintDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const weeklyHintLastComputedAt = new Map<string, number>();
-  const weeklyHintPurgeGen = new Map<string, number>();
-  const invalidateWeeklyHintForEmail = (rawEmail: string) => {
-    const emailLower = rawEmail.trim().toLowerCase();
-    if (!emailLower) return;
-    const pendingTimer = weeklyHintDebounceTimers.get(emailLower);
-    if (pendingTimer) {
-      clearTimeout(pendingTimer);
-      weeklyHintDebounceTimers.delete(emailLower);
-    }
-    weeklyHintLastComputedAt.delete(emailLower);
-    weeklyHintPurgeGen.set(emailLower, (weeklyHintPurgeGen.get(emailLower) ?? 0) + 1);
-    weeklySnapshotStore.setMemoryHint(emailLower, null);
-  };
-  const setWeeklyUsageCache = (key: string, value: WeeklyUsageCacheEntry) => {
-    if (weeklyUsageCache.has(key)) weeklyUsageCache.delete(key);
-    weeklyUsageCache.set(key, value);
-    while (weeklyUsageCache.size > WEEKLY_USAGE_CACHE_LIMIT) {
-      const oldestKey = weeklyUsageCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      weeklyUsageCache.delete(oldestKey);
-    }
-  };
-  const recordWeeklySnapshotSafe = (params: {
-    email?: string | null;
-    quota?: QuotaData | null;
-    source?: string;
-    observedAtSec?: number | null;
-    tier?: string | null;
-  }): void => {
-    try {
-      if (!params.email || !params.quota || params.quota.is_forbidden) return;
-      const observedAtSec =
-        typeof params.observedAtSec === 'number' && Number.isFinite(params.observedAtSec) && params.observedAtSec > 0
-          ? Math.floor(params.observedAtSec)
-          : (typeof params.quota.last_updated === 'number' && params.quota.last_updated > 0
-              ? Math.floor(params.quota.last_updated)
-              : Math.floor(Date.now() / 1000));
-      weeklySnapshotStore.recordQuotaSnapshot({
-        email: params.email,
-        quota: params.quota,
-        source: params.source ?? params.quota.source ?? 'cloud',
-        observedAtSec,
-        tier: params.tier ?? params.quota.subscription_tier ?? undefined,
-      });
-    } catch {}
-  };
   const liveIdeModelsPath = join(stateDir, 'live-ide-models.json');
   let liveSnapshotWriteChain = Promise.resolve();
   let lastLiveSnapshotDedupKey = '';
@@ -878,15 +780,6 @@ async function run() {
   async function probeLiveCached() {
     const live = await accountsManager.probeLiveLanguageServer();
     await persistLiveIdeModelsIfPresent(live);
-    if (live?.email && live.quota) {
-      recordWeeklySnapshotSafe({
-        email: live.email,
-        quota: live.quota,
-        source: 'live',
-        observedAtSec: live.quota.last_updated,
-        tier: live.tier || live.quota.subscription_tier,
-      });
-    }
     return live;
   }
   const accountLogin = new GoogleAccountLogin((token, signal) => accountsManager.addAccountFromOAuth(token, signal));
@@ -1022,9 +915,10 @@ async function run() {
   let cleanupIpcHandle: (() => Promise<void>) | undefined;
   let startupPricingSyncTimer: ReturnType<typeof setTimeout> | undefined;
   let periodicPricingSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let startupDictionarySyncTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicDictionarySyncTimer: ReturnType<typeof setInterval> | undefined;
   let startupQuotaRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let periodicQuotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
-  let periodicWeeklyHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   let periodicRemoteSyncTimer: ReturnType<typeof setInterval> | undefined;
   try {
   // Preserve the original config once before migrating the retired channel.
@@ -1080,6 +974,29 @@ async function run() {
   const initialDictInfo = await resolveDictionaryForLocale(baseDir, initialLang.resolvedLocale);
   const store = new DictionaryStore(initialDictInfo.baseDir, userDir);
   storeHandle = store;
+  let applyChain = Promise.resolve();
+  let writeChain = Promise.resolve();
+  let cacheChain = Promise.resolve();
+  let latestRemoteDictEntries: Record<string, string> | null = null;
+  const dictionaryFeed = new DictionaryFeedManager({
+    stateDir,
+    baseDir,
+    testBaseUrl: process.env.GRAVITYBOX_DICTIONARY_FEED_TEST_BASE_URL,
+    onApplied: async (entries) => {
+      latestRemoteDictEntries = entries;
+      await store.setRemoteLayer(store.baseDir === baseDir ? entries : null);
+      await applyChain;
+      await controllerHandle?.refreshBundleVerification();
+      await writeChain.catch(() => {});
+    },
+  });
+  const hydratedRemoteDict = await dictionaryFeed.hydrateOnStartup(
+    typeof configuredAutoDictionarySync === 'boolean' ? configuredAutoDictionarySync : false
+  );
+  latestRemoteDictEntries = hydratedRemoteDict.entries;
+  if (hydratedRemoteDict.entries && initialDictInfo.baseDir === baseDir) {
+    store.setInitialRemoteLayer(hydratedRemoteDict.entries);
+  }
   let fallback;
   try {
     const cachedRaw = JSON.parse(await readFile(join(channelStateDir, 'last-valid-dictionary.json'), 'utf8'));
@@ -1090,7 +1007,6 @@ async function run() {
   }
   catch { fallback = await loadDictionary(initialDictInfo.baseDir); }
   await store.start(fallback);
-  let writeChain = Promise.resolve();
   let statusTasks:Tasks|undefined;
   let syncRemoteTargetStateAndMaybeTriggerSync: () => void = () => {};
   const environmentRegistry = new EnvironmentRegistry();
@@ -1158,7 +1074,6 @@ async function run() {
         .catch(() => {});
     }
   }
-  let applyChain = Promise.resolve();
   const shortcutEnabled = !!fixture;
   let initiallyPaused = initialLang.resolvedLocale === 'en' || !initialDictInfo.hasTargetDictionary;
   let hudEnabled = typeof configuredHudEnabled === 'boolean' ? configuredHudEnabled : true;
@@ -1236,15 +1151,6 @@ async function run() {
       if (info.live.quota?.models?.length) {
         registerObservedModelsFromSource(info.live.quota.models);
       }
-      if (info.live.email && info.live.quota) {
-        recordWeeklySnapshotSafe({
-          email: info.live.email,
-          quota: info.live.quota,
-          source: 'ssh',
-          observedAtSec: info.live.quota.last_updated ?? Math.floor(info.observedAtMs / 1000),
-          tier: info.live.tier || info.live.quota.subscription_tier,
-        });
-      }
       controller.applyObservedRemoteIdentity({
         environmentId: info.environmentId,
         remoteKey: info.remoteKey,
@@ -1283,75 +1189,6 @@ async function run() {
         observedAtMs: s.observedAt,
       };
     });
-  const scheduleWeeklyHintRefresh = (rawEmail: string) => {
-    const emailLower = rawEmail.trim().toLowerCase();
-    if (!emailLower || stopping) return;
-    if (weeklyHintDebounceTimers.has(emailLower)) return;
-    const nowMs = Date.now();
-    const lastMs = weeklyHintLastComputedAt.get(emailLower) ?? 0;
-    const delayMs = nowMs - lastMs < 60_000 ? Math.max(2_000, 60_000 - (nowMs - lastMs)) : 2_000;
-    const timer = setTimeout(() => {
-      weeklyHintDebounceTimers.delete(emailLower);
-      if (stopping) return;
-      const runPurgeGen = weeklyHintPurgeGen.get(emailLower) ?? 0;
-      weeklyHintLastComputedAt.set(emailLower, Date.now());
-      void (async () => {
-        try {
-          await weeklySnapshotStore.load().catch(() => {});
-          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
-          const checkNowMs = Date.now();
-          const checkNowSec = Math.floor(checkNowMs / 1000);
-          const [index, live] = await Promise.all([
-            accountsManager.loadIndex().catch(() => null),
-            probeLiveCached().catch(() => null),
-          ]);
-          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
-          const matchedSummary = (index?.accounts ?? []).find(a => a.email.trim().toLowerCase() === emailLower);
-          const saved = matchedSummary ? await accountsManager.getAccount(matchedSummary.id).catch(() => null) : null;
-          const liveMatched = live?.email && live.email.trim().toLowerCase() === emailLower ? live : null;
-          const remoteCandidates = toRemoteQuotaCandidates(controller.getRemoteSessionsSnapshot(checkNowMs));
-          const hasRemote = remoteCandidates.some(r => r.email && r.email.trim().toLowerCase() === emailLower);
-          if (!saved && !liveMatched && !hasRemote) {
-            weeklySnapshotStore.setMemoryHint(emailLower, null);
-            return;
-          }
-          const emailDisplay = saved?.email ?? liveMatched?.email ?? rawEmail;
-          const fused = fuseAccountQuotaAcrossEnvironments({
-            email: emailDisplay,
-            savedQuota: saved?.quota ?? null,
-            liveLocalQuota: liveMatched?.quota ?? null,
-            remoteSessions: remoteCandidates,
-            nowMs: checkNowMs,
-          });
-          const qRange = computeWeeklyEventQueryRange({
-            accounts: [{ email: emailDisplay, quota: fused.quota }],
-            snapshotStore: weeklySnapshotStore,
-            nowSec: checkNowSec,
-            includeHistory: false,
-          });
-          const evs = qRange
-            ? await usageManager.getEventsWithCostsInRange(qRange.startSec, qRange.endSec).catch(() => [])
-            : [];
-          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
-          const attr = computeAccountWeeklyAttribution({
-            accountId: saved?.id ?? null,
-            email: emailDisplay,
-            name: saved?.name ?? liveMatched?.name ?? null,
-            quota: fused.quota,
-            snapshotStore: weeklySnapshotStore,
-            events: evs,
-            nowSec: checkNowSec,
-            includeHistory: false,
-          });
-          if (stopping || (weeklyHintPurgeGen.get(emailLower) ?? 0) !== runPurgeGen) return;
-          weeklySnapshotStore.setMemoryHint(emailDisplay, attr);
-        } catch {}
-      })();
-    }, delayMs);
-    timer.unref?.();
-    weeklyHintDebounceTimers.set(emailLower, timer);
-  };
-  weeklySnapshotStore.setOnHintDirty(scheduleWeeklyHintRefresh);
   buildUnifiedEnvironmentSnapshot = (options) => {
     const nowMs = options?.nowMs ?? Date.now();
     const sessions = options?.remoteSessionsOverride ?? controller.getRemoteSessionsSnapshot(nowMs);
@@ -1419,10 +1256,6 @@ async function run() {
       getQuotaOverview: (quota, tsMs) => accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs }),
       formatResetTime,
       resolveUnsavedTier: (live, overview) => resolveUnsavedLiveSubscriptionTier(live, overview),
-      getWeeklyOtherClientHint: email => {
-        const hint = weeklySnapshotStore.getMemoryHint(email);
-        return hint?.hasConfirmedOther ? hint : null;
-      },
     });
   };
   syncRemoteTargetStateAndMaybeTriggerSync = () => {
@@ -1561,15 +1394,6 @@ async function run() {
           getQuotaOverview,
         }).then(probed => {
           for (const s of probed) {
-            if (s.state === 'connected' && s.quota && s.email) {
-              recordWeeklySnapshotSafe({
-                email: s.email,
-                quota: s.quota,
-                source: 'ssh',
-                observedAtSec: s.quota.last_updated ?? (s.observedAt ? Math.floor(s.observedAt / 1000) : null),
-                tier: s.tier || s.quota.subscription_tier,
-              });
-            }
             if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
               void accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
             }
@@ -1585,15 +1409,6 @@ async function run() {
         getQuotaOverview,
       });
       for (const s of sessions) {
-        if (s.state === 'connected' && s.quota && s.email) {
-          recordWeeklySnapshotSafe({
-            email: s.email,
-            quota: s.quota,
-            source: 'ssh',
-            observedAtSec: s.quota.last_updated ?? (s.observedAt ? Math.floor(s.observedAt / 1000) : null),
-            tier: s.tier || s.quota.subscription_tier,
-          });
-        }
         if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
           await accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
         }
@@ -1621,7 +1436,10 @@ async function run() {
     setActiveLocale(resolved);
     usageManager.invalidateCache();
     const nextDictInfo = await resolveDictionaryForLocale(baseDir, resolved);
-    await store.setBaseDir(nextDictInfo.baseDir);
+    await store.setBaseDir(
+      nextDictInfo.baseDir,
+      nextDictInfo.baseDir === baseDir ? latestRemoteDictEntries : null
+    );
     const shouldTranslate = resolved !== 'en' && nextDictInfo.hasTargetDictionary;
     await saveRuntimePreferences({ language: requested, translationEnabled: shouldTranslate });
     if (!shouldTranslate) cancelRunningDeepScan();
@@ -1631,7 +1449,6 @@ async function run() {
     });
     return shouldTranslate;
   };
-  let cacheChain = Promise.resolve();
   const cache = () => { const value = store.current; cacheChain = cacheChain.catch(() => {}).then(() => atomicJson(join(channelStateDir, 'last-valid-dictionary.json'), value)); cacheChain.catch(() => {}); };
   cache();
   if (store.lastError) controller.dictionaryError(store.lastError);
@@ -1649,15 +1466,6 @@ async function run() {
         onAccountUpdated: (account, done, total) => {
           if (account?.quota?.models?.length) {
             registerObservedModelsFromSource(account.quota.models);
-          }
-          if (account?.email && account.quota) {
-            recordWeeklySnapshotSafe({
-              email: account.email,
-              quota: account.quota,
-              source: account.quota.source ?? 'cloud',
-              observedAtSec: account.quota.last_updated,
-              tier: account.quota.subscription_tier,
-            });
           }
           progress(done, total);
         },
@@ -1713,13 +1521,11 @@ async function run() {
     stopping = true;
     if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
     if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
+    if (startupDictionarySyncTimer) clearTimeout(startupDictionarySyncTimer);
+    if (periodicDictionarySyncTimer) clearInterval(periodicDictionarySyncTimer);
     if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
     if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
-    if (periodicWeeklyHeartbeatTimer) clearInterval(periodicWeeklyHeartbeatTimer);
     if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
-    for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
-    weeklyHintDebounceTimers.clear();
-    weeklyUsageCache.clear();
     try { serverHandle?.close(); } catch {}
     shutdownPromise = (async () => {
       try {
@@ -1727,7 +1533,6 @@ async function run() {
         await tasks.stop().catch(() => {});
         try { store.close(); } catch {}
         await controller.stop().catch(() => {});
-        await weeklySnapshotStore.flush().catch(() => {});
         await liveSnapshotWriteChain.catch(() => {});
         await writeChain.catch(() => {});
         await cacheChain.catch(() => {});
@@ -1964,12 +1769,6 @@ async function run() {
         const dashAvailEnvs = Array.isArray(aggregate.usage?.availableEnvironments)
           ? aggregate.usage.availableEnvironments as AvailableEnvironmentUsageOption[]
           : undefined;
-        if (aggregate.accounts && typeof aggregate.accounts === 'object' && aggregate.accounts.activeEmail) {
-          const hint: WeeklyOtherClientHint | null = weeklySnapshotStore.getMemoryHint(String(aggregate.accounts.activeEmail));
-          aggregate.accounts.weeklyOtherClientHint = hint?.hasConfirmedOther ? hint : null;
-        } else if (aggregate.accounts && typeof aggregate.accounts === 'object') {
-          aggregate.accounts.weeklyOtherClientHint = null;
-        }
         const envSnapshot = buildUnifiedEnvironmentSnapshot({ availableEnvironments: dashAvailEnvs });
         const snap = controller.snapshot();
         if (aggregate.usage && typeof aggregate.usage === 'object') {
@@ -2038,12 +1837,10 @@ async function run() {
               try { saved = await accountsManager.getAccount(summary.id); }
               catch { return { id: summary.id, email: summary.email, name: summary.name, disabled: true,
                 validation_blocked: true, quota: null, quota_refresh_error: bt('main.account_unreadable'),
-                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') },
-                weeklyOtherClientHint: null }; }
+                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') } }; }
               if (!saved) return { id: summary.id, email: summary.email, name: summary.name, disabled: true,
                 quota: null, quota_refresh_error: bt('main.account_missing'),
-                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') },
-                weeklyOtherClientHint: null };
+                credentialReadiness: { state: 'needs_authorization', message: bt('main.account_check_files') } };
               const isLiveMatched = live?.email?.toLowerCase() === summary.email.toLowerCase() && live.quota;
               if (isLiveMatched) {
                 scheduleExpiredQuotaCorrection(summary.id, live.quota, listNowMs);
@@ -2070,11 +1867,9 @@ async function run() {
                 quotaSourceEnvironmentId: fused.quotaSourceEnvironmentId,
                 activeRemoteEnvIds: fused.activeRemoteEnvIds,
               });
-              const hint = weeklySnapshotStore.getMemoryHint(acc.email);
               return {
                 id: acc.id,
                 ...(projected ?? {}),
-                weeklyOtherClientHint: hint?.hasConfirmedOther ? hint : null,
               };
             }));
             accountsWithQuota.sort((a, b) => {
@@ -2221,7 +2016,7 @@ async function run() {
       }
       // 只读及自管理锁的配额刷新命令直接并发响应，不阻塞在全局写锁 commandChain 队列后
       const isReadOnlyAutoSwitch = command === 'auto_switch_best' && parsed.execute !== true;
-      if (['proxy_get', 'maintenance_scan', 'maintenance_history', 'account_recovery_info', 'auto_switch_get', 'usage_snapshot_release', 'usage_events', 'usage_summary', 'usage_ledger_review', 'api_pricing_get', 'pricing_sync_status', 'quota_refresh', 'quota_refresh_start', 'remote_quota_refresh', 'weekly_quota_usage', 'release_update_check'].includes(command) || isReadOnlyAutoSwitch) {
+      if (['proxy_get', 'maintenance_scan', 'maintenance_history', 'account_recovery_info', 'auto_switch_get', 'usage_snapshot_release', 'usage_events', 'usage_summary', 'usage_ledger_review', 'api_pricing_get', 'pricing_sync_status', 'dictionary_sync_status', 'quota_refresh', 'quota_refresh_start', 'remote_quota_refresh', 'release_update_check'].includes(command) || isReadOnlyAutoSwitch) {
         (async () => {
           if (command === 'release_update_check') {
             const result = await checkLatestGitHubRelease();
@@ -2305,15 +2100,6 @@ async function run() {
               if (acc.quota?.models?.length) {
                 registerObservedModelsFromSource(acc.quota.models);
               }
-              if (acc.email && acc.quota) {
-                recordWeeklySnapshotSafe({
-                  email: acc.email,
-                  quota: acc.quota,
-                  source: acc.quota.source ?? 'cloud',
-                  observedAtSec: acc.quota.last_updated,
-                  tier: acc.quota.subscription_tier,
-                });
-              }
               const overview = accountsManager.getAccountQuotaOverview(acc, { nowMs: refreshNowMs });
               const projected = projectAccountForIpcNormalized(acc, {
                 overview,
@@ -2361,6 +2147,7 @@ async function run() {
             }
           }
           if (command === 'pricing_sync_status') { await syncActiveOfficialModelsToUsageManager(); reply({ ok: true, status: await usageManager.getPricingSyncStatus() }); return; }
+          if (command === 'dictionary_sync_status') { reply({ ok: true, status: dictionaryFeed.getStatus() }); return; }
           if (command === 'usage_ledger_review') { reply({ ok: true, review: await usageManager.ledgerReview() }); return; }
           if (command === 'maintenance_scan') { reply(await cacheMaintenance.scan({ retentionDays: parsed.retentionDays })); return; }
           if (command === 'maintenance_history') { reply({ ok: true, snapshots: await cacheMaintenance.history() }); return; }
@@ -2454,185 +2241,6 @@ async function run() {
             });
             return;
           }
-          if (command === 'weekly_quota_usage') {
-            const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId.trim()
-              ? parsed.accountId.trim()
-              : undefined;
-            const includeHistory = parsed.includeHistory === true;
-            await weeklySnapshotStore.load().catch(() => {});
-            await syncActiveAccountToUsageManager().catch(() => {});
-            const usageSnap = await usageManager.getUsageSummary(false).catch(() => null);
-            const nowMs = Date.now();
-            const nowSec = Math.floor(nowMs / 1000);
-            const [index, live] = await Promise.all([
-              accountsManager.loadIndex().catch(() => null),
-              probeLiveCached().catch(() => null),
-            ]);
-            const detectedEmail = live?.email ?? await accountsManager.detectCurrentAntigravityEmail({ liveEmailHint: null }).catch(() => null);
-            const detectedEmailLower = detectedEmail ? detectedEmail.trim().toLowerCase() : null;
-            const remoteSessionsSnap = controller.getRemoteSessionsSnapshot(nowMs);
-            const remoteCandidates = toRemoteQuotaCandidates(remoteSessionsSnap);
-            const isAll = !targetAccountId || targetAccountId === 'all';
-            const targetLower = targetAccountId ? targetAccountId.toLowerCase() : '';
-
-            interface WeeklyCandidateAccount {
-              accountId: string | null;
-              email: string;
-              name?: string | null;
-              quota: QuotaData | null;
-              isActive: boolean;
-            }
-            const candidates: WeeklyCandidateAccount[] = [];
-            const coveredEmails = new Set<string>();
-
-            for (const summary of index?.accounts ?? []) {
-              const saved = await accountsManager.getAccount(summary.id).catch(() => null);
-              if (!saved) continue;
-              const emailLower = saved.email.trim().toLowerCase();
-              const isActive = detectedEmailLower
-                ? emailLower === detectedEmailLower
-                : saved.id === index?.current_account_id;
-              if (!isAll && saved.id !== targetAccountId && emailLower !== targetLower) {
-                continue;
-              }
-              const isLiveMatched = Boolean(live?.email && live.email.trim().toLowerCase() === emailLower && live.quota);
-              const fused = fuseAccountQuotaAcrossEnvironments({
-                email: saved.email,
-                savedQuota: saved.quota,
-                liveLocalQuota: isLiveMatched ? live!.quota : null,
-                remoteSessions: remoteCandidates,
-                nowMs,
-              });
-              coveredEmails.add(emailLower);
-              candidates.push({
-                accountId: saved.id,
-                email: saved.email,
-                name: saved.name ?? null,
-                quota: fused.quota,
-                isActive,
-              });
-            }
-
-            if (live?.email) {
-              const liveLower = live.email.trim().toLowerCase();
-              if (!coveredEmails.has(liveLower) && (isAll || liveLower === targetLower)) {
-                const fused = fuseAccountQuotaAcrossEnvironments({
-                  email: live.email,
-                  savedQuota: null,
-                  liveLocalQuota: live.quota,
-                  remoteSessions: remoteCandidates,
-                  nowMs,
-                });
-                coveredEmails.add(liveLower);
-                candidates.push({
-                  accountId: null,
-                  email: live.email,
-                  name: live.name ?? null,
-                  quota: fused.quota,
-                  isActive: true,
-                });
-              }
-            }
-
-            for (const rs of remoteSessionsSnap) {
-              if (rs.state === 'disconnected' || !rs.email) continue;
-              const remoteLower = rs.email.trim().toLowerCase();
-              if (!remoteLower || coveredEmails.has(remoteLower)) continue;
-              if (!isAll && remoteLower !== targetLower) continue;
-              const fused = fuseAccountQuotaAcrossEnvironments({
-                email: rs.email,
-                savedQuota: null,
-                liveLocalQuota: null,
-                remoteSessions: remoteCandidates,
-                nowMs,
-              });
-              coveredEmails.add(remoteLower);
-              candidates.push({
-                accountId: null,
-                email: rs.email,
-                name: rs.name ?? null,
-                quota: fused.quota ?? rs.quota ?? null,
-                isActive: Boolean(detectedEmailLower && remoteLower === detectedEmailLower),
-              });
-            }
-
-            candidates.sort((a, b) => (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0));
-
-            const ledgerRev = usageSnap?.snapshot_id ?? String(usageSnap?.generated_at ?? 0);
-            const quotaSig = candidates
-              .map(c => `${c.accountId ?? ''}:${c.email.toLowerCase()}:${c.name ?? ''}:${c.quota?.last_updated ?? 0}:${c.isActive ? 1 : 0}`)
-              .join(',');
-            const cacheKey = `${ledgerRev}|${weeklySnapshotStore.getRevision()}|${targetAccountId || 'all'}|${includeHistory ? '1' : '0'}|${quotaSig}`;
-            const cachedWeekly = weeklyUsageCache.get(cacheKey);
-            const cacheFresh = isWeeklyUsageCacheFresh(cachedWeekly, nowMs, nowSec, WEEKLY_USAGE_CACHE_TTL_MS);
-            if (cachedWeekly && cacheFresh) {
-              setWeeklyUsageCache(cacheKey, cachedWeekly);
-              for (const attr of cachedWeekly.accounts) {
-                weeklySnapshotStore.setMemoryHint(attr.email, attr);
-              }
-              reply({
-                ok: true,
-                generatedAtSec: cachedWeekly.generatedAtSec,
-                accounts: cachedWeekly.accounts,
-              });
-              return;
-            }
-            if (cachedWeekly) {
-              weeklyUsageCache.delete(cacheKey);
-            }
-
-            const purgeGenSnapshot = new Map<string, number>();
-            for (const cand of candidates) {
-              const lower = cand.email.trim().toLowerCase();
-              purgeGenSnapshot.set(lower, weeklyHintPurgeGen.get(lower) ?? 0);
-            }
-
-            const queryRange = computeWeeklyEventQueryRange({
-              accounts: candidates,
-              snapshotStore: weeklySnapshotStore,
-              nowSec,
-              includeHistory,
-            });
-            const rangeEvents = queryRange
-              ? await usageManager.getEventsWithCostsInRange(queryRange.startSec, queryRange.endSec).catch(() => [])
-              : [];
-
-            const accounts: WeeklyQuotaUsageAccountItem[] = [];
-            let minResetTimeSec: number | null = null;
-            for (const cand of candidates) {
-              const emailLower = cand.email.trim().toLowerCase();
-              const attr = computeAccountWeeklyAttribution({
-                accountId: cand.accountId,
-                email: cand.email,
-                name: cand.name ?? null,
-                quota: cand.quota,
-                snapshotStore: weeklySnapshotStore,
-                events: rangeEvents,
-                nowSec,
-                includeHistory,
-              });
-              if (!stopping && (weeklyHintPurgeGen.get(emailLower) ?? 0) === (purgeGenSnapshot.get(emailLower) ?? 0)) {
-                weeklySnapshotStore.setMemoryHint(cand.email, attr);
-              }
-              if (attr.pools.length > 0) {
-                minResetTimeSec = computeNextWeeklyCacheResetBoundary(attr.pools, nowSec, minResetTimeSec);
-                accounts.push({ ...attr, isActive: Boolean(cand.isActive) });
-              }
-            }
-
-            setWeeklyUsageCache(cacheKey, {
-              generatedAtSec: nowSec,
-              accounts,
-              cachedAtMs: nowMs,
-              minResetTimeSec,
-            });
-            reply({
-              ok: true,
-              generatedAtSec: nowSec,
-              accounts,
-            });
-            return;
-          }
         })().catch(error => reply({ ok: false, error: sanitizeErrorMessage(error) }));
         return;
       }
@@ -2652,6 +2260,28 @@ async function run() {
             const res=await usageManager.syncRemotePricing(parsed.feedUrl,true);
             const catalogPayload=await buildPricingCatalogPayload();
             reply({ok:true,...res,...catalogPayload,status:await usageManager.getPricingSyncStatus()});
+            return;
+          }
+          if (command === 'dictionary_sync_set') {
+            const enabled = parsed.enabled === true;
+            await dictionaryFeed.setAutoSyncEnabled(enabled);
+            if (enabled) maybeScheduleAutoDictionarySync('enabled');
+            reply({ ok: true, status: dictionaryFeed.getStatus() });
+            return;
+          }
+          if (command === 'dictionary_sync_check') {
+            // 安全红线：严禁从 IPC 接受外部 feedUrl，仅允许内置官方白名单源或受控测试环境变量
+            const res = await dictionaryFeed.syncNow({ force: true });
+            await writeChain.catch(() => {});
+            await cacheChain.catch(() => {});
+            reply({ ok: true, ...res, status: dictionaryFeed.getStatus() });
+            return;
+          }
+          if (command === 'dictionary_sync_clear') {
+            const syncStatus = await dictionaryFeed.clearRemoteCache();
+            await writeChain.catch(() => {});
+            await cacheChain.catch(() => {});
+            reply({ ok: true, status: syncStatus });
             return;
           }
           if (command === 'proxy_set') {
@@ -2679,7 +2309,6 @@ async function run() {
           if(command==='metadata_scan_start'){const taskId=tasks.begin('deep-scan',bt('main.task.deep_scan_title'),async(signal,_progress,commit)=>controller.metadataScan(signal,parsed.nativeMenus,commit));reply({ok:true,taskId});return;}
           if (command === 'account_save_current') {
             const acc = await accountsManager.saveCurrentAccount({ homeDir, appSupportDir });
-            weeklyUsageCache.clear();
             reply({
               ok: true,
               account: projectAccountForIpcNormalized(acc, {
@@ -2691,7 +2320,6 @@ async function run() {
           }
           if (command === 'account_import_json') {
             const res = await accountsManager.importAccountsFromJson(parsed.paths ?? parsed.files);
-            weeklyUsageCache.clear();
             await syncActiveAccountToUsageManager(true).catch(() => {});
             reply({
               ok: true,
@@ -2709,7 +2337,6 @@ async function run() {
           }
           if (command === 'account_upsert') {
             const acc = await accountsManager.upsertAccount(parsed.data ?? parsed.account ?? parsed);
-            weeklyUsageCache.clear();
             const identity = await resolveActiveIdentityForIpc();
             const isActive = isIdentityActiveAccount(identity, acc);
             reply({
@@ -2723,7 +2350,6 @@ async function run() {
           }
           if (command === 'account_rename') {
             const acc = await accountsManager.renameAccount(String(parsed.id ?? ''), parsed.name);
-            weeklyUsageCache.clear();
             const identity = await resolveActiveIdentityForIpc();
             const isActive = isIdentityActiveAccount(identity, acc);
             reply({
@@ -2745,11 +2371,6 @@ async function run() {
             if (deleteId) {
               await switchService.purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail }).catch(() => {});
             }
-            if (deletedEmail) {
-              invalidateWeeklyHintForEmail(deletedEmail);
-              await weeklySnapshotStore.purgeAccount(deletedEmail).catch(() => {});
-            }
-            weeklyUsageCache.clear();
             reply({ ok: true });
             return;
           }
@@ -2846,15 +2467,6 @@ async function run() {
               if (refreshed.quota?.models?.length) {
                 registerObservedModelsFromSource(refreshed.quota.models);
               }
-              if (refreshed.email && refreshed.quota) {
-                recordWeeklySnapshotSafe({
-                  email: refreshed.email,
-                  quota: refreshed.quota,
-                  source: refreshed.quota.source ?? 'cloud',
-                  observedAtSec: refreshed.quota.last_updated,
-                  tier: refreshed.quota.subscription_tier,
-                });
-              }
             }
             const identity = await resolveActiveIdentityForIpc();
             const hasLocalOAuthClient = hasLocalOAuthClientConfigured();
@@ -2948,8 +2560,25 @@ async function run() {
   startupPricingSyncTimer.unref();
   periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
   periodicPricingSyncTimer.unref();
-  const WEEKLY_LIVE_HEARTBEAT_DEFAULT_MS = 180_000;
-  const SSH_WEEKLY_HEARTBEAT_MS = 300_000;
+  let autoDictionarySyncInFlight: Promise<void> | null = null;
+  let maybeScheduleAutoDictionarySync: (reason: 'startup' | 'timer' | 'enabled') => void = () => {};
+  maybeScheduleAutoDictionarySync = () => {
+    if (stopping || fixture || !dictionaryFeed.isAutoSyncEnabled()) return;
+    if (process.env.GRAVITYBOX_DISABLE_AUTO_DICTIONARY_NETWORK === '1') return;
+    if (!dictionaryFeed.isAutoSyncDue()) return;
+    if (autoDictionarySyncInFlight) return;
+    autoDictionarySyncInFlight = (async () => {
+      try {
+        await dictionaryFeed.syncNow({ force: false });
+      } catch {}
+    })().finally(() => {
+      autoDictionarySyncInFlight = null;
+    });
+  };
+  startupDictionarySyncTimer = setTimeout(() => maybeScheduleAutoDictionarySync('startup'), 4_000);
+  startupDictionarySyncTimer.unref();
+  periodicDictionarySyncTimer = setInterval(() => maybeScheduleAutoDictionarySync('timer'), 3_600_000);
+  periodicDictionarySyncTimer.unref();
   const probeOverdueRemoteSessions = async (overdueRemoteKeys: string[]): Promise<void> => {
     if (overdueRemoteKeys.length === 0 || stopping) return;
     const idx = await accountsManager.loadIndex().catch(() => null);
@@ -2973,40 +2602,10 @@ async function run() {
     for (const list of refreshed) {
       for (const s of list) {
         if (s.quota?.models?.length) registerObservedModelsFromSource(s.quota.models);
-        if (s.state === 'connected' && s.quota && s.email) {
-          recordWeeklySnapshotSafe({
-            email: s.email,
-            quota: s.quota,
-            source: 'ssh',
-            observedAtSec: s.quota.last_updated ?? (s.observedAt ? Math.floor(s.observedAt / 1000) : null),
-            tier: s.tier || s.quota.subscription_tier,
-          });
-        }
       }
     }
     syncRemoteTargetStateAndMaybeTriggerSync();
     if (!stopping) onStatus(controller.snapshot());
-  };
-  let weeklyHeartbeatInFlight = false;
-  const runWeeklyLiveHeartbeat = () => {
-    if (stopping || fixture || weeklyHeartbeatInFlight || process.env.GRAVITYBOX_DISABLE_WEEKLY_HEARTBEAT === '1') return;
-    weeklyHeartbeatInFlight = true;
-    void (async () => {
-      try {
-        await probeLiveCached().catch(() => null);
-        if (stopping) return;
-        const nowMs = Date.now();
-        const overdueRemoteKeys = controller
-          .getRemoteSessionsSnapshot(nowMs)
-          .filter(s => s.state === 'connected' && (!s.observedAt || nowMs - s.observedAt >= SSH_WEEKLY_HEARTBEAT_MS))
-          .map(s => s.remoteKey);
-        if (overdueRemoteKeys.length > 0) {
-          await probeOverdueRemoteSessions(overdueRemoteKeys).catch(() => {});
-        }
-      } catch {}
-    })().finally(() => {
-      weeklyHeartbeatInFlight = false;
-    });
   };
   let autoQuotaRefreshCheckInFlight = false;
   let lastAutoQuotaRefreshStartAt = 0;
@@ -3100,13 +2699,6 @@ async function run() {
   startupQuotaRefreshTimer.unref();
   periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
   periodicQuotaRefreshTimer.unref();
-  const rawHeartbeatMs = Number(process.env.GRAVITYBOX_WEEKLY_HEARTBEAT_INTERVAL_MS);
-  const weeklyHeartbeatIntervalMs =
-    Number.isFinite(rawHeartbeatMs) && rawHeartbeatMs >= 100
-      ? Math.floor(rawHeartbeatMs)
-      : WEEKLY_LIVE_HEARTBEAT_DEFAULT_MS;
-  periodicWeeklyHeartbeatTimer = setInterval(() => runWeeklyLiveHeartbeat(), weeklyHeartbeatIntervalMs);
-  periodicWeeklyHeartbeatTimer.unref();
   periodicRemoteSyncTimer = setInterval(() => {
     if (stopping || fixture) return;
     syncRemoteTargetStateAndMaybeTriggerSync();
@@ -3149,7 +2741,6 @@ async function run() {
   process.on('uncaughtException', error => { console.error(`[GravityBox] ${sanitizeError(error?.stack ?? error?.message ?? bt('main.uncaught_exception'))}`); if (stopping) { backendLease?.releaseSync(); process.exit(1); } });
   process.on('unhandledRejection', reason => { console.error(`[GravityBox] ${reason instanceof Error ? sanitizeError(reason.message) : bt('main.unhandled_rejection')}`); });
   await Promise.all([
-    weeklySnapshotStore.load().catch(() => {}),
     remoteSyncCoordinator.observationStore.load().catch(() => {}),
     usageManager.getSyncReceipts().then(receipts => {
       for (const rec of Object.values(receipts ?? {})) {
@@ -3190,19 +2781,16 @@ async function run() {
     stopping = true;
     if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
     if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
+    if (startupDictionarySyncTimer) clearTimeout(startupDictionarySyncTimer);
+    if (periodicDictionarySyncTimer) clearInterval(periodicDictionarySyncTimer);
     if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
     if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
-    if (periodicWeeklyHeartbeatTimer) clearInterval(periodicWeeklyHeartbeatTimer);
     if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
-    for (const timer of weeklyHintDebounceTimers.values()) clearTimeout(timer);
-    weeklyHintDebounceTimers.clear();
-    weeklyUsageCache.clear();
     try { serverHandle?.close(); } catch {}
     await accountLogin.close().catch(() => {});
     await tasksHandle?.stop().catch(() => {});
     try { storeHandle?.close(); } catch {}
     await controllerHandle?.stop().catch(() => {});
-    await weeklySnapshotStore.flush().catch(() => {});
     await liveSnapshotWriteChain.catch(() => {});
     if (cleanupIpcHandle) {
       await cleanupIpcHandle().catch(() => {});

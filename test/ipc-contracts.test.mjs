@@ -161,7 +161,7 @@ test('C01/C02: auto_switch_best 默认只读、execute 需确认，IPC 响应不
   }
 });
 
-test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档、weeklyOtherClientHint 与 account_delete 清理不复活', async () => {
+test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档 与 account_delete 防泄露校验', async () => {
   const { dir, mgr } = await makeManager();
   const nowMs = Date.now();
   const s1Acc = 'SECRET_V130_ACCESS_AAA';
@@ -225,7 +225,6 @@ test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档、weeklyOt
       }
       const dashRes = JSON.parse(dashRaw);
       assert.equal(dashRes.ok, true);
-      assert.equal('weeklyOtherClientHint' in dashRes.accounts, true);
 
       const listRaw = (await exchange(dir, { command: 'account_list' })).split('\n')[0];
       for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
@@ -234,27 +233,15 @@ test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档、weeklyOt
       const listRes = JSON.parse(listRaw);
       assert.equal(listRes.ok, true);
       assert.equal(Array.isArray(listRes.accounts), true);
-      assert.ok(listRes.accounts.every(item => 'weeklyOtherClientHint' in item));
-
-      const weeklyNoHistRaw = (await exchange(dir, { command: 'weekly_quota_usage', includeHistory: false })).split('\n')[0];
-      const weeklyWithHistRaw = (await exchange(dir, { command: 'weekly_quota_usage', includeHistory: true })).split('\n')[0];
-      for (const raw of [weeklyNoHistRaw, weeklyWithHistRaw]) {
-        for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
-          assert.equal(raw.includes(secret), false, `weekly_quota_usage 不得泄露 ${secret}`);
-        }
-        const parsed = JSON.parse(raw);
-        assert.equal(parsed.ok, true);
-        assert.equal(Array.isArray(parsed.accounts), true);
-      }
 
       const delRes = JSON.parse((await exchange(dir, { command: 'account_delete', id: acc2.id })).split('\n')[0]);
       assert.equal(delRes.ok, true);
-      const afterDelWeekly = JSON.parse((await exchange(dir, { command: 'weekly_quota_usage', includeHistory: true })).split('\n')[0]);
-      assert.equal(afterDelWeekly.ok, true);
+      const afterDelList = JSON.parse((await exchange(dir, { command: 'account_list' })).split('\n')[0]);
+      assert.equal(afterDelList.ok, true);
       assert.equal(
-        afterDelWeekly.accounts.some(a => a.email === 'standby-contract@example.test'),
+        afterDelList.accounts.some(a => a.email === 'standby-contract@example.test'),
         false,
-        '删除 acc2 后 weekly_quota_usage 不得幽灵复活已删邮箱',
+        '删除 acc2 后 account_list 不得返回已删邮箱',
       );
     } finally {
       await stopBackendChild(backend.child);

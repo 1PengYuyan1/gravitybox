@@ -224,7 +224,6 @@ test('C1-03 & CE-08: exportAccountsBackup blocks stateDir writes via realpath, c
     join(stateDir, 'accounts.json'),
     join(stateDir, 'accounts-deleted.json'),
     join(stateDir, 'auto_switch.json'),
-    join(stateDir, 'weekly-quota-snapshots.json'),
     join(stateDir, 'custom-inside-state.json'),
     join(stateDir, '..backup.json'),
     join(nestedInState, 'backup.json'),

@@ -107,7 +107,6 @@ export interface EnvironmentNode {
   sharePct?: number;
   usageSharePct?: number;
   quota?: Record<string, unknown> | null;
-  weeklyOtherClientHint?: WeeklyOtherClientHint | null;
   [key: string]: unknown;
 }
 
@@ -391,81 +390,6 @@ export interface UsageSummaryReply {
   periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
 }
 
-export type WeeklyAttributionConfidence = 'high' | 'medium' | 'low' | 'calibrating' | 'none';
-
-export interface WeeklyOtherClientHintPool {
-  poolKey: string;
-  displayName: string;
-  confirmedOtherUsedPct: number;
-  totalUsedPct: number;
-}
-
-export interface WeeklyOtherClientHint {
-  hasConfirmedOther: boolean;
-  confirmedOtherPct: number;
-  pools: WeeklyOtherClientHintPool[];
-  updatedAtSec: number;
-}
-
-export interface WeeklyCycleHistoryEntry {
-  cycleStartSec: number;
-  resetTimeSec: number;
-  totalUsedPct: number;
-  observedLocalUsedPct: number;
-  confirmedOtherUsedPct: number;
-  unobservedMixedUsedPct: number;
-  localTokens: number;
-  localRequests: number;
-  localUsd: number;
-  sshTokens: number;
-  sshRequests: number;
-  confidence: WeeklyAttributionConfidence;
-  snapshotCount: number;
-}
-
-export interface WeeklyPoolAttribution {
-  poolKey: string;
-  displayName: string;
-  cycleStartSec: number;
-  resetTimeSec: number;
-  resetTimeIso: string;
-  remainingPct: number;
-  totalUsedPct: number;
-  observedLocalUsedPct: number;
-  confirmedOtherUsedPct: number;
-  unobservedMixedUsedPct: number;
-  localTokens: number;
-  localRequests: number;
-  localUsd: number;
-  unpricedRequests: number;
-  sshTokens: number;
-  sshRequests: number;
-  confidence: WeeklyAttributionConfidence;
-  calibrationSamples: number;
-  usdPer1Pct: number | null;
-  snapshotCount: number;
-  firstSnapshotAt: number | null;
-  recentCycles: WeeklyCycleHistoryEntry[];
-}
-
-export interface AccountWeeklyAttribution {
-  accountId: string | null;
-  email: string;
-  name?: string | null;
-  tier?: string;
-  isActive?: boolean;
-  generatedAtSec: number;
-  hasConfirmedOther?: boolean;
-  confirmedOtherPct?: number;
-  pools: WeeklyPoolAttribution[];
-}
-
-export interface WeeklyQuotaUsageReply {
-  ok?: boolean;
-  generatedAtSec?: number;
-  accounts: AccountWeeklyAttribution[];
-}
-
 export interface AccountRecord {
   id: string;
   email: string;
@@ -497,7 +421,6 @@ export interface AccountRecord {
   quotaWarningCodes?: string[];
   staleGroups?: Array<Record<string, unknown>>;
   stale_groups?: Array<Record<string, unknown>>;
-  weeklyOtherClientHint?: WeeklyOtherClientHint | null;
   [key: string]: unknown;
 }
 
@@ -542,7 +465,6 @@ export interface DashboardSummaryReply {
     quotaRefreshError?: string;
     readyCount?: number;
     autoSwitchEnabled?: boolean;
-    weeklyOtherClientHint?: WeeklyOtherClientHint | null;
   }) | null;
   usage?: {
     todayTokens?: number;

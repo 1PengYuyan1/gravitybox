@@ -50,10 +50,8 @@ import {
 } from '../dist/ipc-projections.js';
 import {
   checkLatestGitHubRelease,
-  computeNextWeeklyCacheResetBoundary,
   GITHUB_LATEST_RELEASE_URL,
   GITHUB_RELEASES_PAGE_URL,
-  isWeeklyUsageCacheFresh,
   sendIpcRequestToEndpoint,
 } from '../dist/main.js';
 import {
@@ -527,7 +525,7 @@ test('VC-P1-29: checkLatestGitHubRelease 严格 HTTPS-only、零遥测、校验 
   assert.equal(failRes.error, 'HTTP 503');
 });
 
-test('VC-P2-44 & 1A-12 & 1A-13: EnvironmentNode 挂载 weeklyOtherClientHint、custom 缺桶不混入 all_time、下划线套餐正确归一', () => {
+test('1A-12 & 1A-13: custom 缺桶不混入 all_time、下划线套餐正确归一', () => {
   // 1A-13
   assert.equal(normalizeSubscriptionTier('g1_pro_tier'), 'PRO');
   assert.equal(normalizeSubscriptionTier('SUBSCRIPTION_TIER_PRO'), 'PRO');
@@ -574,14 +572,8 @@ test('VC-P2-44 & 1A-12 & 1A-13: EnvironmentNode 挂载 weeklyOtherClientHint、c
   assert.equal(projected.byModel.length, 0);
   assert.equal(projected.dailyTrends.length, 0);
 
-  // VC-P2-44
+  // EnvironmentRegistry snapshot assembly without weekly attribution hint
   const registry = new EnvironmentRegistry();
-  const hint = {
-    hasConfirmedOther: true,
-    confirmedOtherPct: 12.5,
-    pools: [{ poolKey: 'claude', displayName: 'Claude', confirmedOtherUsedPct: 12.5, totalUsedPct: 20 }],
-    updatedAtSec: 1_700_000_123,
-  };
   const snap1 = registry.buildSnapshot({
     nowMs: 1_700_000_200_000,
     localWindowCount: 1,
@@ -613,13 +605,12 @@ test('VC-P2-44 & 1A-12 & 1A-13: EnvironmentNode 挂载 weeklyOtherClientHint、c
       },
     ],
     remoteSyncRevision: 1,
-    getWeeklyOtherClientHint: email => (email === 'ssh-user@example.invalid' ? hint : null),
   });
   const sshNode = snap1.environments.find(e => e.environmentId === 'ssh:dev-box');
-  assert.deepEqual(sshNode?.weeklyOtherClientHint, hint);
-  assert.deepEqual(snap1.remoteSessions[0]?.weeklyOtherClientHint, hint);
+  assert.equal(sshNode?.environmentId, 'ssh:dev-box');
+  assert.equal(snap1.remoteSessions[0]?.environmentId, 'ssh:dev-box');
   const localNode = snap1.environments.find(e => e.environmentId === 'local');
-  assert.equal(localNode?.weeklyOtherClientHint, undefined);
+  assert.equal(localNode?.environmentId, 'local');
 });
 
 test('1A-08: asar.ts 校验 headerSize/pickle 边界、fstatSync 截断、安全整数偏移与 JSON 根对象', async t => {
@@ -803,46 +794,6 @@ test('1A-16: atomicRenameWithRetry EXDEV 跨卷降级经同卷 staging 原子提
   assert.equal(await readFile(join(destDir, 'k.txt'), 'utf8'), 'fresh');
   assert.ok(rmTargets.some(p => p.includes('.exdev-bak-')), '备份目录清理应通过注入的 rmFn 执行');
   assert.ok(rmTargets.includes(srcDir), '源目录清理应通过注入的 rmFn 执行');
-});
-
-test('1A-11: weeklyUsageCache 仅追踪未来重置边界，含已过期周池不永久击穿且跨未来边界立即失效', () => {
-  const nowSec = 1_700_000_000;
-  const nowMs = nowSec * 1000;
-  const ttlMs = 60_000;
-
-  // 1) 仅有已过期周池（resetTimeSec <= nowSec）：minResetTimeSec 保持 null，TTL 内正常命中缓存
-  const expiredOnlyMin = computeNextWeeklyCacheResetBoundary(
-    [{ resetTimeSec: nowSec - 3600 }, { resetTimeSec: nowSec }],
-    nowSec,
-  );
-  assert.equal(expiredOnlyMin, null);
-  assert.equal(
-    isWeeklyUsageCacheFresh({ cachedAtMs: nowMs, minResetTimeSec: expiredOnlyMin }, nowMs + 10_000, nowSec + 10, ttlMs),
-    true,
-  );
-  assert.equal(
-    isWeeklyUsageCacheFresh({ cachedAtMs: nowMs, minResetTimeSec: expiredOnlyMin }, nowMs + ttlMs, nowSec + 60, ttlMs),
-    false,
-  );
-
-  // 2) 同时存在已过期周池与多个未来周池：忽略已过期项，取最近未来 resetTimeSec
-  let mixedMin = computeNextWeeklyCacheResetBoundary([{ resetTimeSec: nowSec - 600 }], nowSec, null);
-  mixedMin = computeNextWeeklyCacheResetBoundary(
-    [{ resetTimeSec: nowSec + 500 }, { resetTimeSec: nowSec + 20 }, { resetTimeSec: nowSec - 10 }],
-    nowSec,
-    mixedMin,
-  );
-  assert.equal(mixedMin, nowSec + 20);
-
-  // 未到未来重置边界前命中缓存，到达/跨过未来 resetTimeSec 立即失效
-  assert.equal(
-    isWeeklyUsageCacheFresh({ cachedAtMs: nowMs, minResetTimeSec: mixedMin }, nowMs + 19_000, nowSec + 19, ttlMs),
-    true,
-  );
-  assert.equal(
-    isWeeklyUsageCacheFresh({ cachedAtMs: nowMs, minResetTimeSec: mixedMin }, nowMs + 20_000, nowSec + 20, ttlMs),
-    false,
-  );
 });
 
 test('1A-17: withProcessLease 规范化路径键，等价路径嵌套重入不自死锁', async t => {
@@ -1096,7 +1047,7 @@ test('1A-21 ~ 1A-26: P3 平台哈希、词典串行切版、CDP 握手提前关�
   );
 });
 
-test('1A-02, 1A-03, 1A-10, 1A-11, VC-P1-14: 后端真实 IPC 集成验证（启动失败回收锁、stop 先释锁、weekly_quota_usage isActive + rename 缓存失效、usage_events snapshotId）', async t => {
+test('1A-02, 1A-03, 1A-10: 后端真实 IPC 集成验证（启动失败回收锁、stop 先释锁、account_rename/account_delete、usage_events snapshotId）', async t => {
   if (process.platform === 'win32') return;
   const root = await makeTempDir(t, 'gb-main-e2e-');
   const stateDir = join(root, 'state');
@@ -1163,7 +1114,7 @@ test('1A-02, 1A-03, 1A-10, 1A-11, VC-P1-14: 后端真实 IPC 集成验证（启�
       },
     );
 
-  // 种子化一个活跃本地账号与一个含已过期周池的备用账号，验证 VC-P1-14 isActive & 1A-11 缓存不击穿/rename 失效
+  // 种子化账号，验证 rename / delete 与 usage_events IPC 契约
   const accountsDir = join(stateDir, 'accounts');
   await mkdir(accountsDir, { recursive: true });
   const nowSec = Math.floor(Date.now() / 1000);
@@ -1233,100 +1184,24 @@ test('1A-02, 1A-03, 1A-10, 1A-11, VC-P1-14: 后端真实 IPC 集成验证（启�
     }),
     'utf8',
   );
-  await writeFile(
-    join(stateDir, 'weekly-quota-snapshots.json'),
-    JSON.stringify({
-      version: 1,
-      accounts: {
-        [email]: {
-          email,
-          tier: 'PRO',
-          pools: {
-            claude: {
-              poolKey: 'claude',
-              displayName: 'Claude',
-              tier: 'PRO',
-              cycles: [
-                {
-                  cycleStartSec: resetSec - 7 * 86400,
-                  resetTimeSec: resetSec,
-                  resetTimeIso: new Date(resetSec * 1000).toISOString(),
-                  tier: 'PRO',
-                  points: [
-                    { at: nowSec - 600, lastSeenAt: nowSec - 600, remaining: 0.9, source: 'live' },
-                    { at: nowSec - 60, lastSeenAt: nowSec - 60, remaining: 0.8, source: 'live' },
-                  ],
-                },
-              ],
-            },
-          },
-        },
-        [expiredEmail]: {
-          email: expiredEmail,
-          tier: 'PRO',
-          pools: {
-            claude: {
-              poolKey: 'claude',
-              displayName: 'Claude',
-              tier: 'PRO',
-              cycles: [
-                {
-                  cycleStartSec: expiredResetSec - 7 * 86400,
-                  resetTimeSec: expiredResetSec,
-                  resetTimeIso: new Date(expiredResetSec * 1000).toISOString(),
-                  tier: 'PRO',
-                  points: [
-                    { at: expiredResetSec - 600, lastSeenAt: expiredResetSec - 600, remaining: 0.7, source: 'live' },
-                    { at: expiredResetSec - 60, lastSeenAt: expiredResetSec - 60, remaining: 0.6, source: 'live' },
-                  ],
-                },
-              ],
-            },
-          },
-        },
-      },
-    }),
-    'utf8',
-  );
 
   const child1 = spawnBackend();
   t.after(() => { try { child1.kill('SIGKILL'); } catch {} });
   await waitForSocket(sockPath);
 
-  // VC-P1-14: weekly_quota_usage 返回项必须显式带布尔 isActive
-  const weekly1 = await sendUnixIpc(sockPath, { command: 'weekly_quota_usage', accountId: accId });
-  assert.equal(weekly1.ok, true);
-  assert.equal(weekly1.accounts.length, 1);
-  assert.equal(typeof weekly1.accounts[0].isActive, 'boolean');
-  assert.equal(weekly1.accounts[0].accountId, accId);
-  assert.equal(weekly1.accounts[0].name, 'Initial Name');
+  const listBefore = await sendUnixIpc(sockPath, { command: 'account_list' });
+  assert.equal(listBefore.ok, true);
+  assert.ok(listBefore.accounts.some(a => a.id === accId && a.name === 'Initial Name'));
 
-  // 全量查询含已过期周池备用账号时，跨秒重复查询仍应命中 60s 缓存（generatedAtSec 保持不变）
-  const weeklyAll = await sendUnixIpc(sockPath, { command: 'weekly_quota_usage' });
-  assert.equal(weeklyAll.ok, true);
-  assert.ok(weeklyAll.accounts.length >= 2);
-  for (const item of weeklyAll.accounts) {
-    assert.equal(typeof item.isActive, 'boolean');
-  }
-  await new Promise(r => setTimeout(r, 1100));
-  const weeklyAllCached = await sendUnixIpc(sockPath, { command: 'weekly_quota_usage' });
-  assert.equal(weeklyAllCached.ok, true);
-  assert.equal(weeklyAllCached.generatedAtSec, weeklyAll.generatedAtSec, '含已过期周池账号时不应导致 weeklyUsageCache 永久击穿');
-
-  // 1A-11: account_rename 立即失效 weeklyUsageCache，返回新名称
   const renameRes = await sendUnixIpc(sockPath, { command: 'account_rename', id: accId, name: 'Renamed Account' });
   assert.equal(renameRes.ok, true);
-  const weekly2 = await sendUnixIpc(sockPath, { command: 'weekly_quota_usage', accountId: accId });
-  assert.equal(weekly2.ok, true);
-  assert.equal(weekly2.accounts[0].name, 'Renamed Account');
-  assert.equal(typeof weekly2.accounts[0].isActive, 'boolean');
+  assert.equal(renameRes.account?.name, 'Renamed Account');
 
-  // 1A-11: account_delete 清理后 weekly_quota_usage 不再返回已删账号
   const delRes = await sendUnixIpc(sockPath, { command: 'account_delete', id: accId });
   assert.equal(delRes.ok, true);
-  const weeklyAfterDel = await sendUnixIpc(sockPath, { command: 'weekly_quota_usage', accountId: accId });
-  assert.equal(weeklyAfterDel.ok, true);
-  assert.equal(weeklyAfterDel.accounts.length, 0);
+  const listAfterDel = await sendUnixIpc(sockPath, { command: 'account_list' });
+  assert.equal(listAfterDel.ok, true);
+  assert.equal(listAfterDel.accounts.some(a => a.id === accId), false);
 
   // 1A-10: usage_events custom + snapshotId 允许省略 startDate/endDate，而无 snapshotId 仍校验日期
   const noDatesNoSnap = await sendUnixIpc(sockPath, { command: 'usage_events', period: 'custom' });

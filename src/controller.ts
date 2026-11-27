@@ -23,7 +23,7 @@ import {
 import { compareLayers, type Dictionary } from './dictionary.js';
 import { normalizeLocale, translate } from './i18n.js';
 import {
-  isEnglishSource, SUPPORTED_BUNDLES,
+  isEnglishSource, listAllSupportedBundleVersions,
   isSupportedBundleHash,
   fetchBundleFromOrigin,
   fetchRemoteBundleHashViaCdp,
@@ -421,7 +421,7 @@ export class Controller {
       this.status.appVersion = this.endpoint.appVersion;
       if(this.options.selectDictionary){const dictionary=await this.options.selectDictionary(this.endpoint.appVersion);this.options.dictionary=dictionary;this.status.dictionaryVersion=dictionary.version;this.status.entries=Object.keys(dictionary.entries).length;this.bootCache.clear();}
       if (this.endpoint.legacyPatch) { this.publish('legacy-blocked', this.t('status.legacy_blocked')); this.retry(30000); return; }
-      this.status.dictionaryBaseVersion = [...SUPPORTED_BUNDLES.keys()].filter(v=>compareLayers(v+'.json',this.endpoint!.appVersion+'.json')<=0).sort((a,b)=>compareLayers(a+'.json',b+'.json')).at(-1)??'base';
+      this.status.dictionaryBaseVersion = listAllSupportedBundleVersions().filter(v=>compareLayers(v+'.json',this.endpoint!.appVersion+'.json')<=0).sort((a,b)=>compareLayers(a+'.json',b+'.json')).at(-1)??'base';
       this.status.unverifiedVersion=!this.effectiveVerifiedStatus();
       const browser = this.browser = new CDP(this.endpoint.browserURL);
       await browser.connect();
@@ -1016,8 +1016,60 @@ export class Controller {
   update(dictionary: Dictionary): Promise<void> {
     return this.enqueueControl(() => this.applyDictionary(dictionary));
   }
+  private recomputeSessionVerifications(): void {
+    if (!this.endpoint) return;
+    this.status.dictionaryBaseVersion =
+      listAllSupportedBundleVersions()
+        .filter(v => compareLayers(v + '.json', this.endpoint!.appVersion + '.json') <= 0)
+        .sort((a, b) => compareLayers(a + '.json', b + '.json'))
+        .at(-1) ?? 'base';
+    if (!this.options.fixture) {
+      for (const session of this.pages.values()) {
+        if (session.bundleSha256) {
+          session.verifiedBundle = isSupportedBundleHash(this.endpoint.appVersion, session.bundleSha256);
+        }
+      }
+    }
+    this.status.unverifiedVersion = !this.effectiveVerifiedStatus();
+  }
+  private syncConnectedModeStatus(): void {
+    if (this.paused || !this.pages.size) return;
+    const isVerified = this.effectiveVerifiedStatus();
+    this.status.mode = isVerified ? 'connected' : 'adaptive';
+    this.status.message = isVerified
+      ? this.t('status.connected_watch')
+      : (this.status.newStringsCount
+          ? this.t('status.connected_adaptive_new', { version: this.endpoint?.appVersion ?? '', count: this.status.newStringsCount })
+          : this.t('status.connected_adaptive', { version: this.endpoint?.appVersion ?? '' }));
+  }
+  refreshBundleVerification(): Promise<void> {
+    return this.enqueueControl(async () => {
+      if (!this.endpoint) return;
+      this.recomputeSessionVerifications();
+      if (!this.observeOnly) {
+        const changedSessions = [...this.pages.values()].filter(session => {
+          if (session.detaching) return false;
+          const nextVerified = this.verifiedBundle(session);
+          const nextFull = this.shouldUseFullTranslation(session);
+          return session.registeredVerifiedBundle !== nextVerified || session.registeredFullTranslation !== nextFull;
+        });
+        if (changedSessions.length > 0) {
+          this.bootCache.clear();
+          await Promise.allSettled(
+            changedSessions.map(async session => {
+              await this.refreshRegistration(session);
+              await this.queueBootstrap(session, false);
+            })
+          );
+        }
+      }
+      this.syncConnectedModeStatus();
+      this.publish();
+    });
+  }
   private async applyDictionary(dictionary: Dictionary) {
     this.options.dictionary = dictionary;
+    this.recomputeSessionVerifications();
     if (this.lastInspectedBundle) {
       const bundleCoverage = computeBundleDictionaryCoverage(this.lastInspectedBundle.extracted, dictionary);
       const highConfidenceAdaptive =
@@ -1034,6 +1086,7 @@ export class Controller {
       await this.queueBootstrap(session);
     }));
     if (results.some(result => result.status === 'rejected')) this.status.errors.push(this.t('controller.err.partial_dict_update'));
+    this.syncConnectedModeStatus();
     this.publish();
   }
   dictionaryError(message?: string) { this.status.dictionaryError = message; this.publish(); }

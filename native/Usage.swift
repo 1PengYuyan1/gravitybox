@@ -529,7 +529,6 @@ final class UsagePage: NSObject {
     )
     let modelsBreakdownStack = NSStackView()
     let modelsCountLabel = text("", size: 11.5, color: .secondaryLabelColor)
-    let weeklyReconciliationCard = WeeklyQuotaReconciliationCard()
 
     let statusSummary = text("", size: 11.5, color: .secondaryLabelColor, wrap: true)
     let footerBox = DesignCardBox()
@@ -540,7 +539,6 @@ final class UsagePage: NSObject {
     var loading = false
     private var requestGeneration: Int = 0
     private var pendingFilterFetchGeneration: Int = 0
-    private var weeklyFetchGeneration: Int = 0
     var selectedEnvironmentId: String = "all"
     var selectedAccountId: String = "all"
     private(set) var customStartDate: String
@@ -941,7 +939,7 @@ final class UsagePage: NSObject {
             footerRow.bottomAnchor.constraint(equalTo: footerBox.bottomAnchor, constant: -10)
         ])
         footerBox.isHidden = true
-        root.addArrangedSubview(group([breakdown])); root.addArrangedSubview(weeklyReconciliationCard); root.addArrangedSubview(footerBox)
+        root.addArrangedSubview(group([breakdown])); root.addArrangedSubview(footerBox)
 
         view = scrollPage(root)
         super.init()
@@ -966,12 +964,6 @@ final class UsagePage: NSObject {
         }
         effortModeSegment.target = self
         effortModeSegment.action = #selector(effortModeChanged(_:))
-        weeklyReconciliationCard.setOuterFilterAccount(selectedAccountId)
-        syncWeeklyReconciliationActiveAccount()
-        weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
-        weeklyReconciliationCard.onRequestLoad = { [weak self] includeHistory in
-            self?.fetchWeeklyQuotaAttribution(includeHistory: includeHistory)
-        }
         environmentPill.onSelectScope = { [weak self] scope in
             self?.applyEnvironmentSelection(scope.rawEnvironmentId)
         }
@@ -1025,7 +1017,6 @@ final class UsagePage: NSObject {
             refreshEnvironmentContextBarFromCurrentState()
             syncContextBarVisibility()
         }
-        weeklyReconciliationCard.refreshPrivacyMask()
     }
 
     private func scheduleFilterFetch() {
@@ -1282,14 +1273,6 @@ final class UsagePage: NSObject {
         trendHoverDetailLabel.isHidden = false
     }
 
-    private func syncWeeklyReconciliationActiveAccount() {
-        let liveEmail = app.statusValue.liveAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activeEmail = liveEmail.isEmpty
-            ? app.statusValue.activeAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-            : liveEmail
-        weeklyReconciliationCard.setActiveAccount(id: app.activeAccountId, email: activeEmail)
-    }
-
     private func syncCustomDateRangeError() {
         syncCustomDatePickersVisualState()
         let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
@@ -1307,59 +1290,6 @@ final class UsagePage: NSObject {
             customDateErrorLabel.stringValue = L10n.t("usage.custom.invalid_range")
             customDateErrorLabel.isHidden = false
             requestDetailsButton.isEnabled = false
-        }
-    }
-
-    private func resolvedExternalWeeklyHint() -> [String: Any]? {
-        let accounts = app.cachedAccounts
-        if selectedAccountId != "all" {
-            if let acc = accounts.first(where: {
-                ($0["id"] as? String) == selectedAccountId
-                    || (($0["email"] as? String)?.caseInsensitiveCompare(selectedAccountId) == .orderedSame)
-            }),
-               let hint = acc["weeklyOtherClientHint"] as? [String: Any],
-               hint["hasConfirmedOther"] as? Bool == true {
-                return hint
-            }
-            return nil
-        }
-        var bestHint: [String: Any]?
-        var bestPct = 0.0
-        for acc in accounts {
-            guard let hint = acc["weeklyOtherClientHint"] as? [String: Any],
-                  hint["hasConfirmedOther"] as? Bool == true else { continue }
-            let pct = doubleVal(hint, "confirmedOtherPct")
-            if pct > bestPct {
-                bestPct = pct
-                bestHint = hint
-            }
-        }
-        return bestHint
-    }
-
-    private func fetchWeeklyQuotaAttribution(includeHistory: Bool) {
-        weeklyFetchGeneration &+= 1
-        let gen = weeklyFetchGeneration
-        syncWeeklyReconciliationActiveAccount()
-        weeklyReconciliationCard.setLoading(true)
-        var payload: [String: Any] = ["command": "weekly_quota_usage", "includeHistory": includeHistory]
-        if selectedAccountId != "all" {
-            payload["accountId"] = selectedAccountId
-        }
-        app.bridge.send(payload) { [weak self] response in
-            guard let self, gen == self.weeklyFetchGeneration else { return }
-            self.weeklyReconciliationCard.setLoading(false)
-            switch response {
-            case .failure(let error):
-                self.weeklyReconciliationCard.applyPayload(
-                    self.weeklyReconciliationCard.accounts,
-                    includeHistory: includeHistory,
-                    errorMessage: error.localizedDescription
-                )
-            case .success(let value):
-                let accounts = (value["accounts"] as? [[String: Any]]) ?? []
-                self.weeklyReconciliationCard.applyPayload(accounts, includeHistory: includeHistory, errorMessage: nil)
-            }
         }
     }
 
@@ -1467,34 +1397,20 @@ final class UsagePage: NSObject {
         guard normalized != selectedAccountId else { return }
         selectedAccountId = normalized
         app.usageSelectedAccount = normalized
-        weeklyReconciliationCard.setOuterFilterAccount(normalized)
-        weeklyReconciliationCard.invalidateLoadedData(resetHistory: false)
-        syncWeeklyReconciliationActiveAccount()
-        weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         syncContextBarVisibility()
         lastFallbackRefetchKey = ""
         renderedSnapshotKey = ""
         scheduleFilterFetch()
-        if weeklyReconciliationCard.isExpanded {
-            fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
-        }
     }
 
     @objc func refreshUsage() {
         guard !loading else { return }
         lastFallbackRefetchKey = ""
         fetch(force: true)
-        if weeklyReconciliationCard.isExpanded {
-            fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
-        } else {
-            weeklyReconciliationCard.invalidateLoadedData(resetHistory: false)
-        }
     }
 
     /// E02: 仅在数据/时间范围/任务状态变化或距上次刷新 ≥15s 时重新拉取；hover 与滚动不再每 3 秒被打断。
     func update(force: Bool = false) {
-        syncWeeklyReconciliationActiveAccount()
-        weeklyReconciliationCard.updateExternalHint(resolvedExternalWeeklyHint())
         let appEnv = app.usageFilterScope.rawEnvironmentId
         if appEnv != selectedEnvironmentId {
             selectedEnvironmentId = appEnv
@@ -1508,11 +1424,6 @@ final class UsagePage: NSObject {
         if force {
             pendingFilterFetchGeneration &+= 1
             fetch(force: true, interruptInFlight: true)
-            if weeklyReconciliationCard.isExpanded {
-                fetchWeeklyQuotaAttribution(includeHistory: weeklyReconciliationCard.historyLoaded)
-            } else {
-                weeklyReconciliationCard.invalidateLoadedData(resetHistory: false)
-            }
             return
         }
         guard !loading else { return }
@@ -1796,9 +1707,6 @@ final class UsagePage: NSObject {
         // clear the old error even when the data snapshot itself did not change.
         self.updateReadStatus(summary)
         let didFallbackFilter = self.updateFilterBar(from: value)
-        self.weeklyReconciliationCard.setOuterFilterAccount(self.selectedAccountId)
-        self.syncWeeklyReconciliationActiveAccount()
-        self.weeklyReconciliationCard.updateExternalHint(self.resolvedExternalWeeklyHint())
         if didFallbackFilter {
             let fallbackKey = "\(period)|\(expectedEnv)|\(expectedAcc)->\(self.selectedEnvironmentId)|\(self.selectedAccountId)"
             if self.lastFallbackRefetchKey != fallbackKey {

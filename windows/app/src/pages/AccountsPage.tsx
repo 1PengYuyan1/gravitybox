@@ -30,7 +30,6 @@ import {
 } from '../lib/format';
 import {
   formatCollapsedQuotaSummary,
-  indexWeeklyHintByPool,
   monitoredModelDisplayName,
   parseQuotaContract,
 } from '../lib/quota';
@@ -41,7 +40,7 @@ import {
   sshStateSortOrder,
 } from '../lib/ssh';
 import { backendRequest, getAntigravityRunning, launchAntigravity } from '../lib/tauri';
-import type { AccountRecord, SwitchPreflightReply, WeeklyOtherClientHint } from '../lib/types';
+import type { AccountRecord, SwitchPreflightReply } from '../lib/types';
 import { AccountPolicyModal } from '../sheets/AccountPolicyModal';
 import { AddAccountModal } from '../sheets/AddAccountModal';
 import { RenameAccountModal } from '../sheets/RenameAccountModal';
@@ -816,7 +815,6 @@ export function AccountsPage() {
                         standaloneGroups={contract.standaloneGroups}
                         locale={locale}
                         isDark={isDark}
-                        weeklyHintByPool={indexWeeklyHintByPool(acc.weeklyOtherClientHint)}
                       />
                     ) : (
                       <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
@@ -969,9 +967,6 @@ export function AccountsPage() {
                           locale={locale}
                           isDark={isDark}
                           compact
-                          weeklyHintByPool={indexWeeklyHintByPool(
-                            host.raw.weeklyOtherClientHint as WeeklyOtherClientHint | null | undefined,
-                          )}
                         />
                       </>
                     )}

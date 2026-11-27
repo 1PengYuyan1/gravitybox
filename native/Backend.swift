@@ -290,9 +290,9 @@ final class BackendBridge {
         "dashboard_summary", "account_list", "account_get", "account_switch_preflight",
         "maintenance_preflight",
         "maintenance_scan", "maintenance_history", "usage_summary", "usage_events",
-        "usage_snapshot_release", "usage_ledger_review", "weekly_quota_usage",
+        "usage_snapshot_release", "usage_ledger_review",
         "auto_switch_get",
-        "account_recovery_info", "api_pricing_get", "pricing_sync_status",
+        "account_recovery_info", "api_pricing_get", "pricing_sync_status", "dictionary_sync_status",
         "quota_refresh", "quota_refresh_start", "remote_quota_refresh",
         "proxy_get"
     ]

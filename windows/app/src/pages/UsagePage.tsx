@@ -4,7 +4,6 @@ import { DatePicker } from '../components/DatePicker';
 import { DonutChart, getDonutPalette, type DonutSlice } from '../components/DonutChart';
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
-import { WeeklyQuotaUsageCard } from '../components/WeeklyQuotaUsageCard';
 import { useApp } from '../context/AppContext';
 import { countInclusiveDays } from '../lib/date';
 import {
@@ -62,12 +61,7 @@ export function UsagePage() {
     isDark,
     config,
     reachable,
-    status,
     accounts,
-    activeAccountId,
-    weeklyAttributionList,
-    weeklyAttributionLoading,
-    weeklyAttributionError,
     usageByPeriod,
     usageLoading,
     usageErrors,
@@ -75,7 +69,6 @@ export function UsagePage() {
     remoteSyncing,
     maskText,
     fetchUsage,
-    fetchWeeklyAttribution,
     refreshRemoteEnvironments,
     showToast,
   } = useApp();
@@ -85,10 +78,6 @@ export function UsagePage() {
   const [customStartDate, setCustomStartDate] = useState<string>(defaultStart);
   const [customEndDate, setCustomEndDate] = useState<string>(defaultEnd);
   const [effortSplit, setEffortSplit] = useState<boolean>(false);
-  const [weeklyExpanded, setWeeklyExpanded] = useState<boolean>(false);
-  const [weeklyHistoryRequested, setWeeklyHistoryRequested] = useState<boolean>(false);
-  const [weeklyHistoryLoaded, setWeeklyHistoryLoaded] = useState<boolean>(false);
-  const [weeklyRetryNonce, setWeeklyRetryNonce] = useState<number>(0);
   const [environmentId, setEnvironmentId] = useState<string>('all');
   const [accountId, setAccountId] = useState<string>('all');
   const [scopedReport, setScopedReport] = useState<UsageSummaryReply | null>(null);
@@ -99,7 +88,6 @@ export function UsagePage() {
   const [pricingOpen, setPricingOpen] = useState(false);
   const [openDatePicker, setOpenDatePicker] = useState<'start' | 'end' | null>(null);
   const fetchSeqRef = useRef(0);
-  const loadedWeeklyKeyRef = useRef<string>('');
 
   const isCustomInvalid =
     period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
@@ -175,28 +163,6 @@ export function UsagePage() {
     fetchUsage,
   ]);
 
-  // Reset weekly history state when outer account filter changes so re-expanding or switching fetches cleanly
-  useEffect(() => {
-    loadedWeeklyKeyRef.current = '';
-    setWeeklyHistoryLoaded(false);
-    setWeeklyHistoryRequested(false);
-  }, [accountId]);
-
-  // VC-P1-26 / PE-01: Single state-driven effect eliminates double IPC on both expand and load-history
-  useEffect(() => {
-    if (!reachable || !weeklyExpanded) return;
-    const reqKey = `${accountId}|${weeklyHistoryRequested ? 'hist' : 'cur'}|${weeklyRetryNonce}`;
-    if (loadedWeeklyKeyRef.current === reqKey) return;
-    loadedWeeklyKeyRef.current = reqKey;
-    void fetchWeeklyAttribution(accountId, weeklyHistoryRequested).then((result) => {
-      if (result.ok) {
-        if (weeklyHistoryRequested) setWeeklyHistoryLoaded(true);
-      } else if (loadedWeeklyKeyRef.current === reqKey) {
-        loadedWeeklyKeyRef.current = '';
-      }
-    });
-  }, [reachable, weeklyExpanded, accountId, weeklyHistoryRequested, weeklyRetryNonce, fetchWeeklyAttribution]);
-
   const report = isScoped
     ? scopedQueryKey === currentQueryKey
       ? scopedReport
@@ -242,40 +208,6 @@ export function UsagePage() {
     }
     return Array.from(seen.values());
   }, [accounts, period, report, usageByPeriod]);
-
-  const externalWeeklyHint = useMemo(() => {
-    if (accountId && accountId !== 'all' && accountId !== 'unattributed') {
-      const matched = accounts.find((acc) => acc.id === accountId);
-      const hint = matched?.weeklyOtherClientHint;
-      return hint?.hasConfirmedOther ? hint : null;
-    }
-    let best: (typeof accounts)[number]['weeklyOtherClientHint'] | null = null;
-    let bestPct = 0;
-    for (const acc of accounts) {
-      const hint = acc.weeklyOtherClientHint;
-      if (hint?.hasConfirmedOther && hint.confirmedOtherPct > bestPct) {
-        bestPct = hint.confirmedOtherPct;
-        best = hint;
-      }
-    }
-    return best;
-  }, [accountId, accounts]);
-
-  const weeklyAccounts = weeklyAttributionList;
-
-  const selectedAccountEmail = useMemo(() => {
-    if (!accountId || accountId === 'all' || accountId === 'unattributed') return undefined;
-    return (
-      availableAccountOptions.find((opt) => opt.id === accountId)?.email ??
-      accounts.find((acc) => acc.id === accountId)?.email
-    );
-  }, [accountId, accounts, availableAccountOptions]);
-
-  const activeAccountEmail = useMemo(() => {
-    const fromStatus = (status.activeAccountEmail ?? status.liveAccountEmail ?? '').trim();
-    if (fromStatus) return fromStatus;
-    return accounts.find((acc) => acc.id === activeAccountId)?.email;
-  }, [accounts, activeAccountId, status.activeAccountEmail, status.liveAccountEmail]);
 
   const totalTokens = summary.totalTokens ?? 0;
   const promptTokens = summary.promptTokens ?? 0;
@@ -572,10 +504,6 @@ export function UsagePage() {
                     setScopedQueryKey(targetKey);
                   }
                 });
-              }
-              if (weeklyExpanded) {
-                loadedWeeklyKeyRef.current = '';
-                setWeeklyRetryNonce((n) => n + 1);
               }
             }}
           >
@@ -1260,39 +1188,6 @@ export function UsagePage() {
           </div>
         )}
       </div>
-
-      {/* Passive Client Weekly Quota Reconciliation (default collapsed, lazy single-effect IPC, below Model Breakdown) */}
-      <WeeklyQuotaUsageCard
-        accounts={weeklyAccounts}
-        externalHint={externalWeeklyHint}
-        selectedAccountId={accountId}
-        selectedAccountEmail={selectedAccountEmail}
-        activeAccountId={activeAccountId}
-        activeEmail={activeAccountEmail}
-        privacyMasked={Boolean(config.privacyMaskAccounts)}
-        expanded={weeklyExpanded}
-        onExpandedChange={setWeeklyExpanded}
-        loading={weeklyAttributionLoading}
-        error={weeklyAttributionError ? maskText(weeklyAttributionError) : null}
-        historyLoaded={weeklyHistoryLoaded}
-        onRequestLoad={(includeHistory) => {
-          if (includeHistory) {
-            if (weeklyHistoryRequested) {
-              loadedWeeklyKeyRef.current = '';
-              setWeeklyRetryNonce((n) => n + 1);
-            } else {
-              setWeeklyHistoryRequested(true);
-            }
-          }
-        }}
-        onRetry={() => {
-          loadedWeeklyKeyRef.current = '';
-          setWeeklyRetryNonce((n) => n + 1);
-        }}
-        locale={locale}
-        isDark={isDark}
-        t={t}
-      />
 
       {/* Warning / Scope Footer */}
       {hasFooterNotice && (

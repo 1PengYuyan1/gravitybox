@@ -756,7 +756,6 @@ mod tests {
             "maintenance_history",
             "usage_summary",
             "usage_events",
-            "weekly_quota_usage",
             "pricing_sync_status",
             "api_pricing_revalue_preview",
             "release_update_check",

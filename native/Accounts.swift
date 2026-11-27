@@ -944,9 +944,8 @@ final class AccountsPage: NSObject {
             card.coreQuotaStack.isHidden = true
             card.standaloneQuotaStack.isHidden = true
         } else {
-            let weeklyHintByPool = UsageMetricsPresentation.weeklyHintByPool(from: contractItem)
-            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
-            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
+            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false)
+            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false)
         }
 
         if let readiness = item["credentialReadiness"] as? [String: Any], readiness["state"] as? String == "needs_authorization" {
@@ -1286,14 +1285,8 @@ final class AccountsPage: NSObject {
             card.coreQuotaStack.isHidden = true
             card.standaloneQuotaStack.isHidden = true
         } else if hasQuotaGroups {
-            let localPool = accounts.isEmpty ? app.cachedAccounts : accounts
-            let weeklyHintByPool = SshEnvironmentResolver.resolveWeeklyHintByPool(
-                host: host,
-                remoteSession: host.rawSession,
-                localAccounts: localPool
-            )
-            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
-            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false, weeklyHintByPool: weeklyHintByPool)
+            DashboardPage.syncCoreGroupBars(quotaContract.coreGroups, into: card.coreQuotaStack, compact: false)
+            DashboardPage.syncStandaloneGroupBars(quotaContract.standaloneGroups, into: card.standaloneQuotaStack, compact: false)
         } else {
             DashboardPage.syncCoreGroupBars([], into: card.coreQuotaStack, compact: false)
             DashboardPage.syncStandaloneGroupBars([], into: card.standaloneQuotaStack, compact: false)
@@ -1692,9 +1685,8 @@ final class AccountsPage: NSObject {
             let singleErr = app.singleAccountRefreshErrors[id] ?? ""
             let sourceEnv = item["quotaSourceEnvironmentId"] as? String ?? ""
             let freshness = item["quotaFreshness"] as? String ?? ""
-            let hintSig = UsageMetricsPresentation.weeklyHintSignature(from: item)
             if !rev.isEmpty {
-                return "\(id):\(item["name"] as? String ?? ""):\(rev):\(dis):\(vblk):\(credState):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(g5Cd):\(gWCd):\(cWCd):\(aWCd):\(modelsCd):\(hintSig):\(QuotaPresentation.fingerprint(item))"
+                return "\(id):\(item["name"] as? String ?? ""):\(rev):\(dis):\(vblk):\(credState):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(g5Cd):\(gWCd):\(cWCd):\(aWCd):\(modelsCd):\(QuotaPresentation.fingerprint(item))"
             }
             let g5h = item["geminiFiveHourRemaining"] as? Int ?? -1
             let gWk = item["geminiWeeklyRemaining"] as? Int ?? -1
@@ -1715,16 +1707,10 @@ final class AccountsPage: NSObject {
                 let mCd = m["reset_countdown"] as? String ?? (m["resetCountdown"] as? String ?? "")
                 return "\(mName)=\(mPct)=\(mCd)"
             }.joined(separator: ",")
-            return "\(id):\(g5h):\(gWk):\(c5h):\(cWk):\(aWk):\(label):\(tier):\(dis):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(err):\(lastUp):\(modelsKey):\(hintSig):\(QuotaPresentation.fingerprint(item))"
+            return "\(id):\(g5h):\(gWk):\(c5h):\(cWk):\(aWk):\(label):\(tier):\(dis):\(standbyMode):\(singleNotice):\(singleErr):\(sourceEnv):\(freshness):\(err):\(lastUp):\(modelsKey):\(QuotaPresentation.fingerprint(item))"
         }.joined(separator: "|")
-        let localPoolForHints = accounts.isEmpty ? app.cachedAccounts : accounts
         let remotePart = remoteHosts.map { host in
-            let remoteHints = SshEnvironmentResolver.resolveWeeklyHintByPool(
-                host: host,
-                remoteSession: host.rawSession,
-                localAccounts: localPoolForHints
-            ).sorted { $0.key < $1.key }.map { "\($0.key)=\(UsageMetricsPresentation.formatQuotaPct($0.value))" }.joined(separator: ",")
-            return "\(host.environmentId):\(host.hostLabel):\(host.primaryRemoteKey):\(host.state.rawValue):\(host.windowCount):\(host.email):\(host.tier):\(host.matchedLocalAccountId ?? ""):\(host.probing ? 1 : 0):\(host.quotaLastUpdated):\(host.observedAt):\(host.lastError):\(remoteHints):\(QuotaPresentation.fingerprint(host.rawSession))"
+            return "\(host.environmentId):\(host.hostLabel):\(host.primaryRemoteKey):\(host.state.rawValue):\(host.windowCount):\(host.email):\(host.tier):\(host.matchedLocalAccountId ?? ""):\(host.probing ? 1 : 0):\(host.quotaLastUpdated):\(host.observedAt):\(host.lastError):\(QuotaPresentation.fingerprint(host.rawSession))"
         }.joined(separator: ";")
         return "\(localPart)||remotes:\(remotePart)"
     }

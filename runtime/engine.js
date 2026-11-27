@@ -136,6 +136,8 @@
   const CONTENT_HOST_EMPTY_TEXTS = new Set([
     'Empty directory',
     'No files or folders found',
+    'No file changes',
+    'No background tasks',
     'No artifacts generated',
     'No subagents',
     'Loading Notebook View...',
@@ -145,10 +147,23 @@
     'No results',
     'No results found',
   ]);
+  const OVERVIEW_SECTION_LABELS = new Set([
+    'Overview',
+    'Background Tasks',
+    'Modified Files',
+    'Uploads',
+    'Goals',
+    'Documents',
+    'Links',
+    'Artifacts',
+    'Subagents',
+    'Side Questions',
+    'Terminals',
+  ]);
   /* PROTECTED keeps user content, code and editors in English. `[data-testid="conversation-row-sidebar"]`
      is the container the app really uses for the conversation list: its title <span> is NOT inside
      `a[href^="/c/"]`, so relying on the anchor alone left conversation titles translatable. */
-  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"]';
+  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"],[data-testid="changed-file-row"],[data-testid="background-task-row"],[data-testid="overview-decorator-row"],[data-testid="browser-subagent-row"],[data-testid^="sidebar-agent-row-"]';
   const PROTECTED = PROTECTED_CORE + ',[data-testid*="model"]:not([data-testid^="shortcut-row-"])';
   const SETTINGS_MODEL_PROTECTED = '[data-testid*="model-selector"],[data-testid*="model-picker"],[data-testid*="model-option"],[data-testid*="model-item"],[data-testid*="model-name"],[data-testid*="custom-model"]';
   const SETTINGS_MODEL_WIDGET = '[role="combobox"],[aria-haspopup],[role="menu"],[role="listbox"],[role="option"]';
@@ -560,14 +575,14 @@
   }
   const TERMINAL_ENTITY_ROW = '[data-testid^="terminal-item-"],[data-testid^="bottom-terminal-panel-row-"],[data-testid^="aux-terminal-row-"],[data-testid^="overview-terminal-"]';
   const TERMINAL_ROW_ACTION = '[data-testid^="bottom-terminal-panel-split-"],[data-testid^="bottom-terminal-panel-kill-"],[data-testid^="aux-terminal-kill-"],[data-testid^="split-terminal-"],[data-testid^="delete-terminal-"]';
-  function inTerminalEntityRow(el) {
-    return Boolean(el?.closest?.(TERMINAL_ENTITY_ROW) && !el.closest(TERMINAL_ROW_ACTION));
-  }
-  function inAttachedContextPill(el) {
-    return Boolean(el?.closest?.('[data-testid="attached-context-pill"]') && !el.closest('[data-testid="attached-context-pill-remove"]'));
-  }
-  function inProtectedFileRow(el) {
-    return Boolean(el?.closest?.('[data-testid="changed-files-card-file"]') && !el.closest('button'));
+  const BLOCKED_ROW_ACTION_PAIRS = [
+    [TERMINAL_ENTITY_ROW, TERMINAL_ROW_ACTION],
+    ['[data-testid="attached-context-pill"]', '[data-testid="attached-context-pill-remove"]'],
+    ['[data-testid="changed-files-card-file"]', 'button'],
+    ['[data-testid="side-question-row"]', '[data-testid="side-question-row-delete"]'],
+  ];
+  function inProtectedEntityRowWithActions(el) {
+    return Boolean(el?.closest && BLOCKED_ROW_ACTION_PAIRS.some(([rowSel, actionSel]) => el.closest(rowSel) && !el.closest(actionSel)));
   }
   const protectionTokens = new WeakMap();
   const PROTECTIVE_CLASSES = new Set(['chat-message', 'message-content', 'conversation-title', 'terminal', 'output-view', 'debug-console', 'code-view', 'artifact-container', 'model-item', 'markdown', 'markdown-frontmatter', 'markdown-alert-title', 'notebook-markdown-cell', 'prose', 'file-tree', 'monaco-editor', 'xterm', 'gravitybox-project-name', 'code-block', 'code-line', 'line-content', 'notebook-code-cell', 'notebook-code-input', 'notebook-output-text']);
@@ -706,7 +721,7 @@
     if (isRelativeTimeBadge(element)) return false;
     if (modelUiLabel(element)) return false;
     if (userNamed(element) || settingsProjectName(element,scan)) return true;
-    if (inTerminalEntityRow(element) || inAttachedContextPill(element) || inProtectedFileRow(element)) return true;
+    if (inProtectedEntityRowWithActions(element)) return true;
     const cached = blockedCache.get(element);
     if (cached !== undefined && cached.scan === scan) return cached.val;
     const dialogProjectBtn = element.closest?.('[role="dialog"] button, [role="dialog"] [role="button"]');
@@ -727,10 +742,15 @@
     if (!element || element.nodeType !== Node.ELEMENT_NODE || element.childElementCount > 0) return false;
     return CONTENT_HOST_EMPTY_TEXTS.has(normalize(originalText(element)));
   }
+  function isOverviewSectionLabel(element) {
+    if (!element || element.nodeType !== Node.ELEMENT_NODE || element.childElementCount > 0) return false;
+    if (!element.classList?.contains('agy-hover-label') || element.closest('button,a[href],[role="button"]')) return false;
+    return OVERVIEW_SECTION_LABELS.has(normalize(originalText(element)));
+  }
   function hasUiContext(element, withRegion, withoutRegion) {
     if (!element) return false;
     if (inContentHostRegion(element)) {
-      return Boolean(element.closest(withoutRegion)) || isContentHostEmptyState(element);
+      return Boolean(element.closest(withoutRegion)) || isContentHostEmptyState(element) || isOverviewSectionLabel(element);
     }
     return Boolean(element.closest(withRegion));
   }
@@ -2539,6 +2559,47 @@
       key: "{count} CEL values",
       pattern: /^(\d+)\s+CEL\s+values?$/i,
       replace: (_, n) => `${n} 个 CEL 值`
+    },
+    // 16. 2.35.2 新增动态模板
+    {
+      key: "All {count} will be revoked. The plugin will ask before doing this again.",
+      pattern: /^All\s+(\d+)\s+will\s+be\s+revoked\.\s+The\s+plugin\s+will\s+ask\s+before\s+doing\s+this\s+again\.?$/i,
+      replace: (_, n) => `全部 ${n} 项都将被撤销。插件再次执行此类操作前会先询问您。`
+    },
+    {
+      key: 'Move this conversation to "{target}"?',
+      pattern: /^Move\s+this\s+conversation\s+to\s+[“"](.+?)[”"]\?$/i,
+      replace: (_, t) => `要将此对话移动到“${t}”吗？`
+    },
+    {
+      key: "Remove this conversation from its {target}?",
+      pattern: /^Remove\s+this\s+conversation\s+from\s+its\s+(workspace|project)\?$/i,
+      replace: (_, k) => `要从此${k.toLowerCase() === 'workspace' ? '工作区' : '项目'}中移除此对话吗？`
+    },
+    {
+      key: "Revoke all: {target}",
+      pattern: /^Revoke\s+all:\s*(.+)$/i,
+      replace: (_, a) => `全部撤销：${a}`
+    },
+    {
+      key: "Revoke: {target}",
+      pattern: /^Revoke:\s*(.+)$/i,
+      replace: (_, a) => `撤销：${a}`
+    },
+    {
+      key: 'Resolved "{title}"',
+      pattern: /^Resolved\s+[“"](.+?)[”"]$/i,
+      replace: (_, t) => `已解决“${t}”`
+    },
+    {
+      key: "{name} (excluded by current filter)",
+      pattern: /^(.+?)\s+\(excluded\s+by\s+current\s+filter\)$/i,
+      replace: (_, a) => `${nestedLabel(a)}（已被当前筛选条件排除）`
+    },
+    {
+      key: "{name} (incompatible with current filter)",
+      pattern: /^(.+?)\s+\(incompatible\s+with\s+current\s+filter\)$/i,
+      replace: (_, a) => `${nestedLabel(a)}（与当前筛选条件不兼容）`
     }
   ];
 
@@ -2775,7 +2836,7 @@
       return ancestors(element).every(el=>!matches(el,PROTECTED)||el===row);
     }
     if (userNamed(element)) return false;
-    if (inTerminalEntityRow(element) || inAttachedContextPill(element) || inProtectedFileRow(element)) return false;
+    if (inProtectedEntityRowWithActions(element)) return false;
     if (attribute === 'title' && element.matches('[data-testid="webview-download-open"]')) return false;
     if (attribute === 'aria-label' && element.matches('button[data-testid="model-selector-trigger"],[role="button"][data-testid="model-selector-trigger"]')
         && /^Select model,\s*current:\s*.+$/i.test(original)) {
@@ -2786,7 +2847,7 @@
     // These first-party controls have no UI ancestor. Keep the exception exact so arbitrary
     // form metadata outside known UI (including the unknown-area fixture) remains untouched.
     if (attribute==='placeholder' && element.matches('input') && normalize(original)==='Search customizations...') return true;
-    if (attribute==='aria-label' && (normalize(original)==='Customizations views' || element.tagName==='NAV')) return true;
+    if (attribute==='aria-label' && (normalize(original)==='Customizations views' || (element.tagName==='NAV' && (normalize(original)==='File path breadcrumbs' || normalize(original)==='Sidebar')))) return true;
     return hasUiContext(element, UI, UI_WITHOUT_REGION);
   }
   const INLINE_TAGS = new Set(['CODE', 'STRONG', 'EM', 'A', 'KBD', 'B', 'I', 'SPAN', 'MARK', 'SMALL', 'SVG']);
@@ -3170,19 +3231,11 @@
             if (!blocked(control, scan)) queue.add(control);
           }
         }
-        if (matches(node, TERMINAL_ENTITY_ROW)) {
-          for (const action of node.querySelectorAll(TERMINAL_ROW_ACTION)) {
-            if (!blocked(action, scan)) queue.add(action);
-          }
-        }
-        if (matches(node, '[data-testid="attached-context-pill"]')) {
-          for (const removeBtn of node.querySelectorAll('[data-testid="attached-context-pill-remove"]')) {
-            if (!blocked(removeBtn, scan)) queue.add(removeBtn);
-          }
-        }
-        if (matches(node, '[data-testid="changed-files-card-file"]')) {
-          for (const btn of node.querySelectorAll('button')) {
-            if (!blocked(btn, scan)) queue.add(btn);
+        for (const [rowSel, actionSel] of BLOCKED_ROW_ACTION_PAIRS) {
+          if (matches(node, rowSel)) {
+            for (const action of node.querySelectorAll(actionSel)) {
+              if (!blocked(action, scan)) queue.add(action);
+            }
           }
         }
         return;

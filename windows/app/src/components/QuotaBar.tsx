@@ -1,6 +1,6 @@
 import type { QuotaGroupView, QuotaWindowView } from '../lib/quota';
-import { formatBarTitle, formatPctNumber } from '../lib/quota';
-import { translate, type ResolvedLocale } from '../lib/i18n';
+import { formatBarTitle } from '../lib/quota';
+import type { ResolvedLocale } from '../lib/i18n';
 import { BrandIcons } from './ModelIcon';
 
 function barTone(pct: number | null, stale: boolean): { fill: string; textColor: string } {
@@ -26,9 +26,6 @@ export function QuotaMeterRow({
   window: win,
   isDark,
   compact = false,
-  poolKey,
-  locale = 'zh-Hans',
-  weeklyHintByPool,
 }: {
   title: string;
   brands?: Array<'gemini' | 'claude' | 'openai'>;
@@ -36,22 +33,10 @@ export function QuotaMeterRow({
   window: QuotaWindowView;
   isDark: boolean;
   compact?: boolean;
-  poolKey?: string;
-  locale?: ResolvedLocale;
-  weeklyHintByPool?: ReadonlyMap<string, number>;
 }) {
   const { fill, textColor } = barTone(win.percentage, win.stale);
   const pct = win.percentage;
   const fillWidth = pct === null ? 0 : pct === 0 ? 0 : Math.max(2, Math.min(100, pct));
-  const normalizedPoolKey = (poolKey ?? '').trim().toLowerCase();
-  const confirmedOtherPct =
-    win.period.trim().toLowerCase() === 'weekly' && normalizedPoolKey && weeklyHintByPool
-      ? weeklyHintByPool.get(normalizedPoolKey)
-      : undefined;
-  const hintPctText =
-    typeof confirmedOtherPct === 'number' && Number.isFinite(confirmedOtherPct) && confirmedOtherPct >= 1.0
-      ? formatPctNumber(confirmedOtherPct)
-      : null;
 
   return (
     <div
@@ -152,42 +137,6 @@ export function QuotaMeterRow({
           />
         )}
       </div>
-
-      {hintPctText && (
-        <div
-          className="tabular"
-          title={translate(locale, 'weekly_attribution.hint.tooltip', { pct: hintPctText })}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 5,
-            fontSize: 10,
-            lineHeight: 1.25,
-            color: 'var(--warning)',
-            minWidth: 0,
-          }}
-        >
-          <span
-            style={{
-              width: 5,
-              height: 5,
-              borderRadius: '50%',
-              background: 'var(--weekly-other)',
-              flexShrink: 0,
-            }}
-          />
-          <span
-            style={{
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              minWidth: 0,
-            }}
-          >
-            {translate(locale, 'weekly_attribution.hint.confirmed_other', { pct: hintPctText })}
-          </span>
-        </div>
-      )}
     </div>
   );
 }
@@ -198,14 +147,12 @@ export function QuotaGroupsGrid({
   locale,
   isDark,
   compact = false,
-  weeklyHintByPool,
 }: {
   coreGroups: QuotaGroupView[];
   standaloneGroups: QuotaGroupView[];
   locale: ResolvedLocale;
   isDark: boolean;
   compact?: boolean;
-  weeklyHintByPool?: ReadonlyMap<string, number>;
 }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? 9 : 11 }}>
@@ -226,9 +173,6 @@ export function QuotaGroupsGrid({
               window={win}
               isDark={isDark}
               compact={compact}
-              poolKey={group.key}
-              locale={locale}
-              weeklyHintByPool={weeklyHintByPool}
             />
           ))}
         </div>
@@ -253,9 +197,6 @@ export function QuotaGroupsGrid({
                   window={win}
                   isDark={isDark}
                   compact={compact}
-                  poolKey={group.key}
-                  locale={locale}
-                  weeklyHintByPool={weeklyHintByPool}
                 />
               )),
             )}

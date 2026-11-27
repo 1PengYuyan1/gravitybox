@@ -4,7 +4,6 @@ import {
   localizeCountdown,
   modelDisplayName,
 } from './format';
-import type { WeeklyOtherClientHint } from './types';
 
 export interface QuotaWindowView {
   id: string;
@@ -652,23 +651,4 @@ export function monitoredScopeSubtitle(
   }
   const title = monitoredModelDisplayName(key, locale, activeAccount ? [activeAccount] : []);
   return translate(locale, 'policy.row.monitored.sub.standalone', { model: title });
-}
-
-export function formatPctNumber(value: number): string {
-  const clamped = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
-  const rounded = Math.round(clamped * 10) / 10;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-
-export function indexWeeklyHintByPool(hint?: WeeklyOtherClientHint | null): Map<string, number> {
-  const map = new Map<string, number>();
-  if (!hint?.hasConfirmedOther || !Array.isArray(hint.pools)) return map;
-  for (const pool of hint.pools) {
-    const key = String(pool?.poolKey ?? '').trim().toLowerCase();
-    const pct = Number(pool?.confirmedOtherUsedPct ?? 0);
-    if (key && Number.isFinite(pct) && pct >= 1.0) {
-      map.set(key, pct);
-    }
-  }
-  return map;
 }

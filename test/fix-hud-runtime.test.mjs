@@ -13,7 +13,7 @@ import {
   applyPopoverGeometry,
 } from '../runtime/hud-popover.js';
 import { HUD_STYLES_CSS } from '../runtime/hud-styles.js';
-import { HudInstance } from '../runtime/hud-instance.js';
+import { HudInstance, parseCssColor, computeContrastRatio } from '../runtime/hud-instance.js';
 import { AntigravityHudManager } from '../runtime/hud-manager.js';
 import {
   buildConversationHudMetrics,
@@ -1031,7 +1031,103 @@ describe('HR-10 & HR-11: 主题探测(body[style]/alpha/显式 light)、重挂�
       assert.equal(HUD_STYLES_CSS.includes(':host(:not([data-theme="light"])):host-context'), false);
       const darkIdx = HUD_STYLES_CSS.indexOf(':host([data-theme="dark"])');
       const lightIdx = HUD_STYLES_CSS.indexOf(':host([data-theme="light"])');
+      const nativeLightIdx = HUD_STYLES_CSS.indexOf(':host([data-theme="light"][data-theme-sync="native"])');
+      const nativeDarkIdx = HUD_STYLES_CSS.indexOf(':host([data-theme="dark"][data-theme-sync="native"])');
       assert.ok(darkIdx > 0 && lightIdx > darkIdx, '标准 :host([data-theme="light"]) 覆写块必须位于深色规则之后');
+      assert.ok(nativeLightIdx > lightIdx && nativeDarkIdx > lightIdx, '原生主题联动覆写块必须位于标准 :host([data-theme="light"]) 之后');
+      inst.dispose();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
+
+  it('HR-10-THEME: parseCssColor/对比度计算与极性/实色/对比度守卫完整覆盖', () => {
+    // 1. parseCssColor 多格式解析（Hex / rgb / rgba / CSS4 color(srgb) / oklab）
+    assert.deepEqual(parseCssColor('#fff'), { r: 255, g: 255, b: 255, a: 1 });
+    assert.deepEqual(parseCssColor('#1A1B26'), { r: 26, g: 27, b: 38, a: 1 });
+    const rgbaColon = parseCssColor('rgb(14 55 65 / 50%)');
+    assert.ok(rgbaColon && rgbaColon.r === 14 && rgbaColon.g === 55 && rgbaColon.b === 65 && Math.abs(rgbaColon.a - 0.5) < 1e-6);
+    const srgbColor = parseCssColor('color(srgb 0.994118 0.987059 0.969412)');
+    assert.ok(srgbColor && Math.round(srgbColor.r) === 254 && Math.round(srgbColor.g) === 252 && Math.round(srgbColor.b) === 247 && srgbColor.a === 1);
+    const oklabWhite = parseCssColor('oklab(1 0 0)');
+    assert.ok(oklabWhite && Math.round(oklabWhite.r) === 255 && Math.round(oklabWhite.g) === 255 && Math.round(oklabWhite.b) === 255);
+    assert.equal(parseCssColor('not-a-color'), null);
+    assert.ok(computeContrastRatio(parseCssColor('#FFFFFF'), parseCssColor('#0A0A0C')) > 18);
+
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const doc = makeFakeDom();
+    const rootVars = new Map();
+    globalThis.document = doc;
+    globalThis.window = {
+      innerWidth: 1024,
+      innerHeight: 768,
+      getComputedStyle: (el) => {
+        if (el === doc.documentElement) {
+          return {
+            colorScheme: '',
+            backgroundColor: '',
+            getPropertyValue: (name) => rootVars.get(name) || '',
+          };
+        }
+        return { colorScheme: '', backgroundColor: '' };
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    try {
+      const composer = doc.createElement('div');
+      doc.body.appendChild(composer);
+      const inst = new HudInstance('pane-theme-sync', { isPrimaryPane: true });
+      inst.mount(composer);
+
+      // 无 :root 变量时不得启用 data-theme-sync
+      assert.equal(inst.host.getAttribute('data-theme-sync'), null);
+
+      // 2. 合法浅色主题（Solarized Light 实色卡片）启用 data-theme-sync="native"
+      doc.body.className = 'theme-light';
+      const sigInitial = inst.computeThemeSignature();
+      rootVars.set('--onyx-raised', '#FEFCF7');
+      rootVars.set('--foreground', '#435155');
+      assert.notEqual(inst.computeThemeSignature(), sigInitial, 'computeThemeSignature 必须感知 :root CSS 变量变化');
+      inst.reconcile(composer);
+      assert.equal(inst.host.getAttribute('data-theme'), 'light');
+      assert.equal(inst.host.getAttribute('data-theme-sync'), 'native');
+
+      // 3. 合法深色主题（Solarized Dark）启用 data-theme-sync="native"
+      doc.body.className = 'theme-dark';
+      rootVars.set('--onyx-raised', '#0E3741');
+      rootVars.set('--foreground', '#93A1A1');
+      inst.reconcile(composer);
+      assert.equal(inst.host.getAttribute('data-theme'), 'dark');
+      assert.equal(inst.host.getAttribute('data-theme-sync'), 'native');
+
+      // 4. 极性冲突（html.dark + body.theme-light + 残留深色 --onyx-raised）必须拒绝同步
+      doc.documentElement.className = 'dark';
+      doc.body.className = 'theme-light';
+      rootVars.set('--onyx-raised', '#15151A');
+      rootVars.set('--foreground', '#FFFFFF');
+      inst.syncTheme();
+      assert.equal(inst.host.getAttribute('data-theme'), 'light');
+      assert.equal(inst.host.getAttribute('data-theme-sync'), null);
+
+      // 5. 半透明 --card 必须拒绝同步
+      doc.documentElement.className = '';
+      doc.body.className = 'theme-light';
+      rootVars.set('--onyx-raised', 'rgba(255, 255, 255, 0.3)');
+      rootVars.set('--foreground', '#0A0A0C');
+      inst.syncTheme();
+      assert.equal(inst.host.getAttribute('data-theme-sync'), null);
+
+      // 6. 低对比度组合（#16171B + #20222A）必须拒绝同步
+      doc.body.className = 'theme-dark';
+      rootVars.set('--onyx-raised', '#16171B');
+      rootVars.set('--foreground', '#20222A');
+      inst.syncTheme();
+      assert.equal(inst.host.getAttribute('data-theme-sync'), null);
+
       inst.dispose();
     } finally {
       globalThis.document = prevDoc;

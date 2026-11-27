@@ -83,6 +83,11 @@ test('Issue #38 DOM 保护契约：核心数据域锚点在最新官方 bundle �
     'project-selector-item',
     'csv-scroll-viewport',
     'lsp-reference-item',
+    'changed-file-row',
+    'background-task-row',
+    'side-question-row',
+    'overview-decorator-row',
+    'browser-subagent-row',
   ];
   for (const marker of requiredBundleMarkers) {
     assert.ok(
@@ -100,10 +105,10 @@ test('Issue #38 新数据域变化雷达：官方 sidePanelV2 动态 tab 前缀�
     readFile(join(root, 'vendor', 'antigravity', latestVer, 'main.js'), 'utf8'),
   ]);
 
-  const bpMatch = bundleSrc.match(/const bp=\{([^}]+)\}/);
-  assert.ok(bpMatch, `官方 bundle ${latestVer} 应包含 sidePanelV2 tab ID 前缀映射 bp`);
-  const prefixes = [...bpMatch[1].matchAll(/[A-Za-z0-9_]+:"([^"]+)"/g)].map((m) => m[1]);
-  assert.ok(prefixes.length >= 10, `提取到的 bp tab 前缀过少: ${prefixes.join(', ')}`);
+  const tabPrefixMatch = bundleSrc.match(/=\{([^}]*fileView:"file__"[^}]*terminal:"terminal__"[^}]*)\}/);
+  assert.ok(tabPrefixMatch, `官方 bundle ${latestVer} 应包含 sidePanelV2 动态 tab ID 前缀映射`);
+  const prefixes = [...tabPrefixMatch[1].matchAll(/[A-Za-z0-9_]+:"([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(prefixes.length >= 10, `提取到的 sidePanelV2 tab 前缀过少: ${prefixes.join(', ')}`);
 
   const enginePrefixMatch = engineSrc.match(/const ENTITY_TAB_ID_PREFIXES\s*=\s*\[([^\]]+)\]/);
   assert.ok(enginePrefixMatch, 'runtime/engine.js 必须定义 ENTITY_TAB_ID_PREFIXES');

@@ -2478,6 +2478,177 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId).catch(() => {});
     }
   });
+  await check('HR-10-THEME: 真实 Chromium 多主题 CSS 变量联动（Light/Solarized/Tokyo Night）、极性/半透明/对比度守卫与实时回退', async () => {
+    const tree = await main.send('Page.getFrameTree');
+    const ctx = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
+    await main.evaluate(`(() => {
+      document.querySelector('#hr10-theme-fixture')?.remove();
+      document.body.insertAdjacentHTML('beforeend',
+        '<div id="hr10-theme-fixture" data-testid="conversation-view" data-cascade-id="77777777-7777-4777-8777-777777777777" style="position:fixed;left:20px;bottom:20px;width:520px;height:360px;display:flex;flex-direction:column;justify-content:flex-end;z-index:9999;background:var(--background, #fff)">' +
+          '<div data-testid="agent-input-box"><div class="surface-composer" style="width:100%;height:42px;"></div></div>' +
+        '</div>'
+      );
+    })()`);
+    try {
+      await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId);
+      await until(async () => await main.evaluate('Boolean(document.querySelector("#hr10-theme-fixture #__gravitybox_hud_host__")?.shadowRoot)', ctx.executionContextId), 5000, 'hr10 theme hud mounted');
+      const runCase = async (setupJs) => main.evaluate(`(() => {
+        ${setupJs}
+        const host = document.querySelector('#hr10-theme-fixture #__gravitybox_hud_host__');
+        const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+        const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+        inst?.syncTheme();
+        const pop = host.shadowRoot.querySelector('#hud-popover-tokens');
+        if (pop.hasAttribute('hidden')) {
+          host.shadowRoot.querySelector('.capsule-tokens')?.click();
+        }
+        const dock = host.shadowRoot.querySelector('.hud-dock-surface');
+        const cs = getComputedStyle(pop);
+        const dockCs = getComputedStyle(dock);
+        const parse = globalThis.__GRAVITYBOX_HUD_INSTANCE__?.parseCssColor;
+        return {
+          dataTheme: host.getAttribute('data-theme'),
+          dataThemeSync: host.getAttribute('data-theme-sync'),
+          popBgRaw: cs.backgroundColor,
+          popBg: parse ? parse(cs.backgroundColor) : null,
+          popColor: parse ? parse(cs.color) : null,
+          popBorder: parse ? parse(cs.borderTopColor) : null,
+          popShadow: cs.boxShadow,
+          dockBg: dockCs.backgroundColor,
+        };
+      })()`, ctx.executionContextId);
+
+      // 1. Default Light
+      const defLight = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--background', '#FFFFFF');
+        rs.setProperty('--onyx-raised', '#FFFFFF');
+        rs.setProperty('--card', '#FFFFFF');
+        rs.setProperty('--card-border', 'rgb(10 10 12 / 0.07)');
+        rs.setProperty('--border', 'rgb(10 10 12 / 0.06)');
+        rs.setProperty('--foreground', '#0A0A0C');
+        rs.setProperty('--secondary-foreground', '#3F3F46');
+        rs.setProperty('--muted-foreground', '#71717A');
+        document.body.classList.remove('theme-dark', 'dark');
+        document.body.classList.add('theme-light');
+      `);
+      assert.equal(defLight.dataTheme, 'light');
+      assert.equal(defLight.dataThemeSync, 'native');
+      assert.ok(Math.round(defLight.popBg.r) === 255 && Math.round(defLight.popBg.g) === 255 && Math.round(defLight.popBg.b) === 255);
+      assert.ok(Math.round(defLight.popColor.r) === 10 && Math.round(defLight.popColor.g) === 10 && Math.round(defLight.popColor.b) === 12);
+
+      // 2. Solarized Light (含 color-mix)
+      const solLight = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--background', '#FAF4E5');
+        rs.setProperty('--card', 'color-mix(in srgb, #FAF4E5 30%, #ffffff)');
+        rs.setProperty('--onyx-raised', 'color-mix(in srgb, #FAF4E5 30%, #ffffff)');
+        rs.setProperty('--card-border', 'color-mix(in srgb, #435155 12%, var(--card))');
+        rs.setProperty('--border', 'rgba(0, 0, 0, 0.075)');
+        rs.setProperty('--foreground', '#435155');
+        rs.setProperty('--secondary-foreground', 'color-mix(in srgb, #435155 78%, #FAF4E5)');
+        rs.setProperty('--muted-foreground', 'color-mix(in srgb, #435155 57%, #FAF4E5)');
+        document.body.classList.remove('theme-dark', 'dark');
+        document.body.classList.add('theme-light');
+      `);
+      assert.equal(solLight.dataTheme, 'light');
+      assert.equal(solLight.dataThemeSync, 'native');
+      assert.ok(Math.abs(solLight.popBg.r - 253.5) <= 2 && Math.abs(solLight.popBg.g - 251.7) <= 2 && Math.abs(solLight.popBg.b - 247.2) <= 2, `Solarized Light 卡片背景应跟随 color-mix，实得 ${solLight.popBgRaw}`);
+      assert.ok(Math.round(solLight.popColor.r) === 67 && Math.round(solLight.popColor.g) === 81 && Math.round(solLight.popColor.b) === 85);
+
+      // 3. Tokyo Night Dark (含深色 1px 顶部内高光)
+      const tokyoDark = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--background', '#1A1B26');
+        rs.setProperty('--onyx-raised', 'color-mix(in srgb, #ffffff 5.6%, #1A1B26)');
+        rs.setProperty('--card', 'color-mix(in srgb, #ffffff 4.8%, #1A1B26)');
+        rs.setProperty('--card-border', 'color-mix(in srgb, #A9B1D6 14%, var(--card))');
+        rs.setProperty('--border', 'rgba(255, 255, 255, 0.085)');
+        rs.setProperty('--foreground', '#A9B1D6');
+        rs.setProperty('--secondary-foreground', 'color-mix(in srgb, #A9B1D6 73%, #1A1B26)');
+        rs.setProperty('--muted-foreground', 'color-mix(in srgb, #A9B1D6 51%, #1A1B26)');
+        document.body.classList.remove('theme-light', 'light');
+        document.body.classList.add('theme-dark');
+      `);
+      assert.equal(tokyoDark.dataTheme, 'dark');
+      assert.equal(tokyoDark.dataThemeSync, 'native');
+      assert.ok(Math.abs(tokyoDark.popBg.r - 39) <= 2 && Math.abs(tokyoDark.popBg.g - 40) <= 2 && Math.abs(tokyoDark.popBg.b - 50) <= 2, `Tokyo Night Dark 背景应匹配 #272832 近似色，实得 ${tokyoDark.popBgRaw}`);
+      assert.ok(Math.round(tokyoDark.popColor.r) === 169 && Math.round(tokyoDark.popColor.g) === 177 && Math.round(tokyoDark.popColor.b) === 214);
+      assert.ok(tokyoDark.popShadow.includes('inset'), '深色主题卡片必须包含顶部 1px inset 内高光');
+
+      // 4. Solarized Dark (验证非中性深海青底色卡片可正常通过对比度守卫)
+      const solDark = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--background', '#002B36');
+        rs.setProperty('--onyx-raised', 'color-mix(in srgb, #ffffff 5.6%, #002B36)');
+        rs.setProperty('--card', 'color-mix(in srgb, #ffffff 4.8%, #002B36)');
+        rs.setProperty('--card-border', 'color-mix(in srgb, #93A1A1 14%, var(--card))');
+        rs.setProperty('--foreground', '#93A1A1');
+        document.body.classList.remove('theme-light', 'light');
+        document.body.classList.add('theme-dark');
+      `);
+      assert.equal(solDark.dataTheme, 'dark');
+      assert.equal(solDark.dataThemeSync, 'native');
+      assert.ok(Math.abs(solDark.popBg.r - 14) <= 2 && Math.abs(solDark.popBg.g - 55) <= 2 && Math.abs(solDark.popBg.b - 65) <= 2, `Solarized Dark 背景应匹配深青抬升面，实得 ${solDark.popBgRaw}`);
+
+      // 5. 极性冲突守卫：html.dark + body.theme-light + 残留深色 --onyx-raised 必须撤销同步并回退纯白
+      const conflictGuard = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--onyx-raised', '#15151A');
+        rs.setProperty('--foreground', '#FFFFFF');
+        document.documentElement.classList.add('dark');
+        document.body.classList.remove('theme-dark');
+        document.body.classList.add('theme-light');
+      `);
+      assert.equal(conflictGuard.dataTheme, 'light');
+      assert.equal(conflictGuard.dataThemeSync, null);
+      assert.ok(Math.round(conflictGuard.popBg.r) === 255 && Math.round(conflictGuard.popBg.g) === 255 && Math.round(conflictGuard.popBg.b) === 255);
+
+      // 6. 半透明与低对比度守卫均自动回退内置安全色板
+      const alphaGuard = await runCase(`
+        document.documentElement.classList.remove('dark');
+        document.body.classList.remove('theme-light');
+        document.body.classList.add('theme-dark');
+        const rs = document.documentElement.style;
+        rs.setProperty('--onyx-raised', 'rgba(22, 23, 27, 0.5)');
+        rs.setProperty('--foreground', '#FFFFFF');
+      `);
+      assert.equal(alphaGuard.dataThemeSync, null);
+      assert.ok(Math.round(alphaGuard.popBg.r) === 22 && Math.round(alphaGuard.popBg.g) === 23 && Math.round(alphaGuard.popBg.b) === 27);
+
+      const contrastGuard = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--onyx-raised', '#16171B');
+        rs.setProperty('--foreground', '#20222A');
+      `);
+      assert.equal(contrastGuard.dataThemeSync, null);
+      assert.ok(Math.round(contrastGuard.popColor.r) === 244 && Math.round(contrastGuard.popColor.g) === 244 && Math.round(contrastGuard.popColor.b) === 246);
+
+      // 7. 清除所有宿主变量后自动退回默认浅色
+      const cleared = await runCase(`
+        document.documentElement.classList.remove('dark');
+        document.body.classList.remove('theme-dark', 'theme-light', 'dark', 'light');
+        const rs = document.documentElement.style;
+        for (const p of ['--background', '--onyx-raised', '--card', '--card-border', '--border', '--foreground', '--secondary-foreground', '--muted-foreground']) {
+          rs.removeProperty(p);
+        }
+      `);
+      assert.equal(cleared.dataTheme, 'light');
+      assert.equal(cleared.dataThemeSync, null);
+      assert.ok(Math.round(cleared.popBg.r) === 255 && Math.round(cleared.popBg.g) === 255 && Math.round(cleared.popBg.b) === 255);
+    } finally {
+      await main.evaluate(`(() => {
+        document.documentElement.classList.remove('dark');
+        document.body.classList.remove('theme-light', 'theme-dark', 'dark', 'light');
+        const rs = document.documentElement.style;
+        for (const p of ['--background', '--onyx-raised', '--card', '--card-border', '--border', '--foreground', '--secondary-foreground', '--muted-foreground']) {
+          rs.removeProperty(p);
+        }
+        document.querySelector('#hr10-theme-fixture')?.remove();
+      })()`).catch(() => {});
+      await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId).catch(() => {});
+    }
+  });
   await check('Issue #38 全局防误汉化：文件树/面包屑/编辑器标签页/目录视图/分支/终端/搜索/下载/标识符大小写保护', async () => {
     const tree = await main.send('Page.getFrameTree');
     const ctx = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
@@ -2500,6 +2671,7 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
             '<div class="agy-aux-tab"><button id="i38-tab-reuse" type="button" data-tab-id="file__empty" title="Settings"><div id="i38-tab-reuse-title" class="agy-aux-tab-title">Settings</div></button></div>' +
           '</div>' +
           '<div role="menu"><button id="i38-tab-menu-keep" role="menuitem">Keep Open</button><button id="i38-tab-menu-pin" role="menuitem">Pin Tab</button><button id="i38-tab-menu-close" role="menuitem">Close Tab</button></div>' +
+          '<nav id="i38-bc-generic" aria-label="Breadcrumb"></nav>' +
           '<nav id="i38-bc-nav" aria-label="File path breadcrumbs">' +
             '<div data-uri="file:///repo"><button id="i38-bc-root" type="button">Docs</button></div>' +
             '<div data-uri="file:///repo/.git"><button id="i38-bc-git" type="button">.git</button></div>' +
@@ -2535,11 +2707,21 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
               '<div id="i38-dir-info">info</div>' +
               '<div id="i38-dir-desc">description</div>' +
               '<div id="i38-dir-docs">Docs</div>' +
+              '<div id="i38-dir-uploads">Uploads</div>' +
               '<div id="i38-dir-settings">Settings</div>' +
               '<div id="i38-dir-empty">No files or folders found</div>' +
             '</div>' +
             '<div role="region" aria-label="Log Viewer">' +
               '<div data-file-uri="file:///repo/app.log" data-line-number="1"><span id="i38-log-line">Settings</span></div>' +
+            '</div>' +
+            '<div data-testid="side-panel-new-tab-view">' +
+              '<div><span id="i38-ov-sec-tasks" class="agy-hover-label">Background Tasks</span></div>' +
+              '<div><span id="i38-ov-sec-files" class="agy-hover-label">Modified Files</span></div>' +
+              '<div><span id="i38-ov-sec-uploads" class="agy-hover-label">Uploads</span></div>' +
+              '<button id="i38-ov-file-row" type="button" data-testid="changed-file-row" data-file-uri="file:///repo/.git/description"><span class="agy-hover-label">description</span></button>' +
+              '<button id="i38-ov-task-row" type="button" data-testid="background-task-row"><span class="agy-hover-label">secretShellCommandTask</span></button>' +
+              '<button id="i38-ov-dec-row" type="button" data-testid="overview-decorator-row"><span class="agy-hover-label">Services</span></button>' +
+              '<div data-testid="side-question-row"><span id="i38-ov-sq-label" class="agy-hover-label">Settings</span><button id="i38-ov-sq-del" type="button" data-testid="side-question-row-delete" aria-label="Delete side question: Settings"></button></div>' +
             '</div>' +
           '</div>' +
           '<div data-testid="changed-files-card-file" data-file-uri="file:///repo/.git/description">' +
@@ -2596,7 +2778,11 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
         (await main.evaluate('document.querySelector("#i38-tree-filter").getAttribute("placeholder")')) === '筛选文件...' &&
         (await main.evaluate('document.querySelector("#i38-bc-nav").getAttribute("aria-label")')) === '文件路径面包屑导航' &&
         (await main.evaluate('document.querySelector("#i38-term-split").getAttribute("aria-label")')) === '拆分终端' &&
-        (await main.evaluate('document.querySelector("#i38-ctx-rm").getAttribute("aria-label")')) === '关闭'
+        (await main.evaluate('document.querySelector("#i38-ctx-rm").getAttribute("aria-label")')) === '关闭' &&
+        (await text(main, '#i38-ov-sec-tasks')) === '后台任务' &&
+        (await text(main, '#i38-ov-sec-files')) === '已修改的文件' &&
+        (await text(main, '#i38-ov-sec-uploads')) === '上传内容' &&
+        (await main.evaluate('document.querySelector("#i38-ov-sq-del").getAttribute("aria-label")')) === '删除侧边提问：Settings'
       , 8000, 'issue38 expected UI controls translated');
 
       // 在面包屑 aria-label 已译为中文后强制二次扫描，确认面包屑片段仍受 data-uri 结构保护
@@ -2630,8 +2816,13 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
         '#i38-dir-info': 'info',
         '#i38-dir-desc': 'description',
         '#i38-dir-docs': 'Docs',
+        '#i38-dir-uploads': 'Uploads',
         '#i38-dir-settings': 'Settings',
         '#i38-log-line': 'Settings',
+        '#i38-ov-file-row': 'description',
+        '#i38-ov-task-row': 'secretShellCommandTask',
+        '#i38-ov-dec-row': 'Services',
+        '#i38-ov-sq-label': 'Settings',
         '#i38-ft-name': 'description',
         '#i38-ft-path': '.git/hooks/info',
         '#i38-branch-pill': 'default',
@@ -2657,6 +2848,7 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       assert.equal(await main.evaluate('document.querySelector("#i38-tab-desc").getAttribute("title")'), 'description');
       assert.equal(await main.evaluate('document.querySelector("#i38-tab-desc .agy-aux-tab-title").getAttribute("title")'), 'description');
       assert.equal(await main.evaluate('document.querySelector("#i38-dl-btn").getAttribute("title")'), 'description');
+      assert.equal(await main.evaluate('document.querySelector("#i38-bc-generic").getAttribute("aria-label")'), 'Breadcrumb');
 
       // React 节点原地复用复原：file__empty ("设置") -> file__file:///repo/Settings ("Settings")
       await main.evaluate(`(() => {
@@ -2668,10 +2860,10 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
         (await main.evaluate('document.querySelector("#i38-tab-reuse").getAttribute("title")')) === 'Settings'
       , 8000, 'issue38 reused tab node must restore to original English');
 
-      // collectUntranslated 不得泄露私有文件名/分支名/受保护小写标识符
+      // collectUntranslated 不得泄露私有文件名/分支名/受保护小写标识符或未收录泛型 nav aria-label
       const collected = await collectUntranslatedFull(main, ctx.executionContextId);
-      for (const leaked of ['secretPrivateRepoFile', 'customFeatureBranchXyz', '.git/hooks/info']) {
-        assert.equal(collected.some((row) => row.key === leaked), false, `collectUntranslated 不得泄露受保护数据: ${leaked}`);
+      for (const leaked of ['secretPrivateRepoFile', 'customFeatureBranchXyz', '.git/hooks/info', 'Breadcrumb', 'secretShellCommandTask']) {
+        assert.equal(collected.some((row) => row.key === leaked), false, `collectUntranslated 不得泄露受保护或非白名单数据: ${leaked}`);
       }
 
       // 双语热切换保持一致并恢复中文

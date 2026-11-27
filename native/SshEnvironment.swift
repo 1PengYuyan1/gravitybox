@@ -882,35 +882,6 @@ enum SshEnvironmentResolver {
         return result
     }
 
-    static func resolveWeeklyHintByPool(
-        host: CanonicalHostEnvironment?,
-        remoteSession: [String: Any],
-        localAccounts: [[String: Any]]
-    ) -> [String: Double] {
-        let direct = UsageMetricsPresentation.weeklyHintByPool(from: remoteSession)
-        if !direct.isEmpty { return direct }
-        if let host {
-            let fromHostRaw = UsageMetricsPresentation.weeklyHintByPool(from: host.rawSession)
-            if !fromHostRaw.isEmpty { return fromHostRaw }
-        }
-        let matchedId = host?.matchedLocalAccountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !matchedId.isEmpty,
-           let matchedAcc = localAccounts.first(where: { ($0["id"] as? String) == matchedId }) {
-            let fromMatched = UsageMetricsPresentation.weeklyHintByPool(from: matchedAcc)
-            if !fromMatched.isEmpty { return fromMatched }
-        }
-        let email = ((host?.email.isEmpty == false ? host?.email : nil)
-            ?? (remoteSession["accountEmail"] as? String)
-            ?? (remoteSession["email"] as? String)
-            ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !email.isEmpty,
-           let emailAcc = localAccounts.first(where: { ($0["email"] as? String)?.caseInsensitiveCompare(email) == .orderedSame }) {
-            let fromEmail = UsageMetricsPresentation.weeklyHintByPool(from: emailAcc)
-            if !fromEmail.isEmpty { return fromEmail }
-        }
-        return [:]
-    }
-
     static func fuseAccountsQuota(
         accounts: [[String: Any]],
         hosts: [CanonicalHostEnvironment]

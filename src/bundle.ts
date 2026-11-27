@@ -22,6 +22,7 @@ export const SUPPORTED_BUNDLES = new Map([
   ['2.32.2', '4c0a1ff5659e7dd92e6ad249a386c0dbce2c8e94b88522a2f366ff20b397081e'],
   ['2.33.0', 'f066a497c9c61198394cb3218e42ff61d85b03910d81282589c3ef066905f347'],
   ['2.34.0', 'd52ce739c15044c02a32e1b9df62bfe39dd8164c70a2ab783540e6ed5e070251'],
+  ['2.35.2', '494f0599aa61a7fa97eea7d5d7ab6cd14ddf05866a0bfb0c709a2d75ddfcb58c'],
 ]);
 export const VERIFIED_VERSIONS = new Set(SUPPORTED_BUNDLES.keys());
 export const ADDITIONAL_REMOTE_BUNDLES = new Map<string, Set<string>>();
@@ -35,6 +36,73 @@ export function isSupportedBundleHash(version: string | undefined, sha256: strin
 
 export function isVerifiedVersion(version?: string): boolean {
   return typeof version === 'string' && VERIFIED_VERSIONS.has(version);
+}
+
+const BUNDLE_VERSION_RE = /^\d+\.\d+\.\d+$/;
+const BUNDLE_SHA256_RE = /^[0-9a-f]{64}$/;
+const MAX_REMOTE_BUNDLES = 128;
+
+export function compareSemverString(a: string, b: string): number {
+  const pa = String(a || '').split('.').map(n => Number.parseInt(n, 10) || 0);
+  const pb = String(b || '').split('.').map(n => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function getLatestSupportedBundleVersion(): string {
+  let latest = '';
+  for (const ver of SUPPORTED_BUNDLES.keys()) {
+    if (!latest || compareSemverString(ver, latest) > 0) latest = ver;
+  }
+  return latest;
+}
+
+/**
+ * 注入远端热同步的新版本界面包指纹。
+ * 安全硬约束：严禁覆盖或修改内置 `SUPPORTED_BUNDLES` 历史版本指纹，仅追加未知新版本。
+ */
+export function setRemoteBundleFingerprints(
+  bundles: Record<string, string>
+): { added: number; skippedBuiltin: number } {
+  ADDITIONAL_REMOTE_BUNDLES.clear();
+  let added = 0;
+  let skippedBuiltin = 0;
+  for (const [version, rawSha] of Object.entries(bundles || {})) {
+    if (!BUNDLE_VERSION_RE.test(version) || typeof rawSha !== 'string' || !BUNDLE_SHA256_RE.test(rawSha)) {
+      continue;
+    }
+    if (SUPPORTED_BUNDLES.has(version)) {
+      skippedBuiltin += 1;
+      continue;
+    }
+    ADDITIONAL_REMOTE_BUNDLES.set(version, new Set([rawSha]));
+    added += 1;
+    if (added >= MAX_REMOTE_BUNDLES) break;
+  }
+  return { added, skippedBuiltin };
+}
+
+export function clearRemoteBundleFingerprints(): void {
+  ADDITIONAL_REMOTE_BUNDLES.clear();
+}
+
+export function getRemoteBundleFingerprintsSnapshot(): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  const versions = [...ADDITIONAL_REMOTE_BUNDLES.keys()].sort(compareSemverString);
+  for (const ver of versions) {
+    const first = ADDITIONAL_REMOTE_BUNDLES.get(ver)?.values().next().value;
+    if (first) out[ver] = first;
+  }
+  return out;
+}
+
+export function listAllSupportedBundleVersions(): string[] {
+  const union = new Set<string>([...SUPPORTED_BUNDLES.keys(), ...ADDITIONAL_REMOTE_BUNDLES.keys()]);
+  return [...union].sort(compareSemverString);
 }
 
 export const normalizeText = (text: string): string => text.replace(/\s+/g, ' ').trim();

@@ -24,7 +24,7 @@ export type Dictionary = {
   templateRules?: DeclarativeTemplateRule[];
 };
 export type LayerCounts = { builtin:number; incremental:number; personal:number };
-export function sourceCategory(source:string):keyof LayerCounts { return source.endsWith('个人覆盖.json') ? 'personal' : source.includes('增量补全') ? 'incremental' : (source.startsWith('内置') || source.startsWith('Built-in') || source.startsWith(bt('dictionary.source.builtin'))) ? 'builtin' : 'personal'; }
+export function sourceCategory(source:string):keyof LayerCounts { return source.endsWith('个人覆盖.json') ? 'personal' : source.includes('增量补全') ? 'incremental' : (source.startsWith('内置') || source.startsWith('Built-in') || source.startsWith('远端') || source.startsWith('Remote') || source.startsWith(bt('dictionary.source.builtin')) || source.startsWith(bt('dictionary.source.remote'))) ? 'builtin' : 'personal'; }
 export type LayeredDictionary = {
   dictionary: Dictionary;
   /** 被更高层覆盖的词条，供覆盖率报告与发布门禁核对，不静默吞掉 */
@@ -521,7 +521,7 @@ async function readSafeDictionaryFile(
   }
 }
 
-export async function loadDictionaryLayers(baseDir: string, userDir?: string,targetVersion?:string): Promise<LayeredDictionary> {
+export async function loadDictionaryLayers(baseDir: string, userDir?: string,targetVersion?:string,remoteLayer?:Record<string,string>): Promise<LayeredDictionary> {
   const entries: Record<string, string> = Object.create(null);
   const templateRuleByKey = new Map<string, DeclarativeTemplateRule>();
   const owner = new Map<string, { file: string; dir: string }>();
@@ -586,6 +586,21 @@ export async function loadDictionaryLayers(baseDir: string, userDir?: string,tar
         owner.set(key, { file, dir });
       }
       files.push(file);
+    }
+    if (dir === baseDir && remoteLayer && Object.keys(remoteLayer).length > 0) {
+      const validatedRemote = validateEntries(remoteLayer, 'remote-base.json');
+      const remoteFile = 'remote-base.json';
+      const remoteLabel = bt('dictionary.source.remote');
+      for (const [key, value] of Object.entries(validatedRemote)) {
+        const previous = owner.get(key);
+        if (previous && (previous.file !== remoteFile || previous.dir !== 'remote') && entries[key] !== value) {
+          overrode.push({ key, from: previous.file, to: remoteFile });
+        }
+        sources[key] = `${remoteLabel} · ${remoteFile}`;
+        entries[key] = value;
+        owner.set(key, { file: remoteFile, dir: 'remote' });
+      }
+      files.push(remoteFile);
     }
   }
   for(const key of Object.keys(entries)){const context=decodeScopedKey(key);if(context&&personalGlobals.has(context.key.toLowerCase())&&!sources[key]?.endsWith('个人覆盖.json')){delete entries[key];delete sources[key];}}
@@ -680,7 +695,15 @@ export class DictionaryStore extends EventEmitter {
   private chain: Promise<void> = Promise.resolve();
   private sourceLocale = getActiveLocale();
   private started = false;
+  private remoteLayer?: Record<string, string>;
   constructor(baseDir: string, readonly userDir?: string) { super(); this.baseDir = baseDir; }
+  setInitialRemoteLayer(entries: Record<string, string> | null | undefined): void {
+    this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
+  }
+  async setRemoteLayer(entries: Record<string, string> | null | undefined): Promise<void> {
+    this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
+    await this.reload();
+  }
   private setupWatchers(): void {
     for (const watcher of this.watchers) {
       try { watcher.close(); } catch {}
@@ -696,12 +719,16 @@ export class DictionaryStore extends EventEmitter {
       this.watchers.push(watcher);
     }
   }
-  async setBaseDir(nextBaseDir: string): Promise<void> {
+  async setBaseDir(nextBaseDir: string, remoteLayer?: Record<string, string> | null): Promise<void> {
     const activeLocale = getActiveLocale();
     const dirChanged = nextBaseDir !== this.baseDir;
-    if (!dirChanged && activeLocale === this.sourceLocale) return;
+    const remoteChanged = remoteLayer !== undefined;
+    if (!dirChanged && !remoteChanged && activeLocale === this.sourceLocale) return;
     this.baseDir = nextBaseDir;
     this.sourceLocale = activeLocale;
+    if (remoteLayer !== undefined) {
+      this.remoteLayer = remoteLayer && Object.keys(remoteLayer).length > 0 ? { ...remoteLayer } : undefined;
+    }
     if (dirChanged && this.started && !this.closed) {
       this.setupWatchers();
     }
@@ -709,7 +736,7 @@ export class DictionaryStore extends EventEmitter {
   }
   async start(fallback?: Dictionary) {
     if (this.userDir) await migrateLegacyIncrementalDictionaries(this.userDir);
-    try { const layered=await loadDictionaryLayers(this.baseDir,this.userDir,this.targetVersion); this.current=layered.dictionary; this.acceptLayers(layered); }
+    try { const layered=await loadDictionaryLayers(this.baseDir,this.userDir,this.targetVersion,this.remoteLayer); this.current=layered.dictionary; this.acceptLayers(layered); }
     catch (error) {
       if (!fallback) throw error;
       const validRules = fallback.templateRules ? validateTemplateRules(fallback.templateRules) : undefined;
@@ -731,7 +758,7 @@ export class DictionaryStore extends EventEmitter {
   private async reloadInternal(): Promise<void> {
     if (this.closed) return;
     try {
-      const layered = await loadDictionaryLayers(this.baseDir, this.userDir, this.targetVersion);
+      const layered = await loadDictionaryLayers(this.baseDir, this.userDir, this.targetVersion, this.remoteLayer);
       const next = layered.dictionary;
       if (!this.closed) this.acceptLayers(layered);
       if (!this.closed && next.version !== this.current?.version) { this.current = next; this.emit('updated', next); }

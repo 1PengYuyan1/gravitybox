@@ -94,9 +94,6 @@ final class QuotaBarView: NSView {
     let percentageLabel = NSTextField(labelWithString: "")
     let trackView = TrackView()
     let resetLabel = text("", size: 10, color: Design.secondary)
-    let otherClientHintLabel = text("", size: 10, color: Design.warningText)
-    let otherClientHintDot = NSBox()
-    private let otherClientHintRow: NSStackView
     let iconView = NSImageView()
     let secondaryIconView = NSImageView()
 
@@ -110,7 +107,6 @@ final class QuotaBarView: NSView {
     private(set) var percentage: Int = 0
     private(set) var percentageKnown: Bool = true
     private(set) var staleData: Bool = false
-    private(set) var otherClientHintPct: Double? = nil
     var resetUrgency: ResetUrgency = .auto {
         didSet {
             if oldValue != resetUrgency { applyColor() }
@@ -158,11 +154,10 @@ final class QuotaBarView: NSView {
         }
     }
 
-    init(title: String = "", percentage: Int? = nil, resetText: String = "", icon: String = "hexagon", unknownPlaceholder: String? = nil, stale: Bool = false, otherClientHintPct: Double? = nil) {
+    init(title: String = "", percentage: Int? = nil, resetText: String = "", icon: String = "hexagon", unknownPlaceholder: String? = nil, stale: Bool = false) {
         self.percentage = max(0, min(100, percentage ?? 0))
         self.percentageKnown = percentage != nil
         self.staleData = stale
-        self.otherClientHintPct = (otherClientHintPct ?? 0) >= 1.0 ? otherClientHintPct : nil
         if let unknownPlaceholder = unknownPlaceholder {
             self.unknownPlaceholder = unknownPlaceholder
         } else {
@@ -184,23 +179,6 @@ final class QuotaBarView: NSView {
             image.setAccessibilityElement(false)
         }
 
-        otherClientHintDot.boxType = .custom
-        otherClientHintDot.borderWidth = 0
-        otherClientHintDot.cornerRadius = 2.5
-        otherClientHintDot.fillColor = Design.color(0xD97706, 0xF59E0B)
-        otherClientHintDot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            otherClientHintDot.widthAnchor.constraint(equalToConstant: 5),
-            otherClientHintDot.heightAnchor.constraint(equalToConstant: 5)
-        ])
-        otherClientHintDot.setAccessibilityElement(false)
-        otherClientHintLabel.maximumNumberOfLines = 1
-        otherClientHintLabel.lineBreakMode = .byTruncatingTail
-        otherClientHintLabel.setAccessibilityElement(false)
-        otherClientHintRow = horizontal([otherClientHintDot, otherClientHintLabel, flexibleSpace()], spacing: 5)
-        otherClientHintRow.alignment = .centerY
-        otherClientHintRow.isHidden = true
-
         leftStack = horizontal([iconView, secondaryIconView, titleLabel], spacing: 4)
         let topSpacer = flexibleSpace()
         topRow = horizontal([leftStack, topSpacer, resetLabel, percentageLabel], spacing: 4)
@@ -208,7 +186,7 @@ final class QuotaBarView: NSView {
         topRow.setCustomSpacing(2, after: topSpacer)
         topRow.alignment = .centerY
 
-        containerStack = vertical([topRow, trackView, otherClientHintRow], spacing: 4.5)
+        containerStack = vertical([topRow, trackView], spacing: 4.5)
         containerStack.detachesHiddenViews = true
         containerStack.alignment = .leading
 
@@ -248,7 +226,6 @@ final class QuotaBarView: NSView {
         ])
 
         applyModelIcon(fallback: icon)
-        applyOtherClientHint()
         applyColor()
         updateAccessibility()
     }
@@ -287,29 +264,10 @@ final class QuotaBarView: NSView {
         needsDisplay = true
     }
 
-    private func applyOtherClientHint() {
-        if let pct = otherClientHintPct, pct >= 1.0 {
-            let pctText = UsageMetricsPresentation.formatQuotaPct(pct)
-            let msg = L10n.t("weekly_attribution.hint.confirmed_other", ["pct": pctText], fallback: "Incl. other client ≥\(pctText)%")
-            let tip = L10n.t("weekly_attribution.hint.tooltip", ["pct": pctText], fallback: "")
-            otherClientHintLabel.stringValue = msg
-            otherClientHintRow.toolTip = tip.isEmpty ? nil : tip
-            otherClientHintRow.isHidden = false
-        } else {
-            otherClientHintLabel.stringValue = ""
-            otherClientHintRow.toolTip = nil
-            otherClientHintRow.isHidden = true
-        }
-    }
-
     private func updateAccessibility() {
         var desc = titleLabel.stringValue.isEmpty ? L10n.t("component.quota.remaining", fallback: "剩余配额") : titleLabel.stringValue
         desc += percentageKnown ? L10n.t("component.quota.a11y_pct", ["pct": percentage], fallback: " 剩余 \(percentage)%") : " \(unknownPlaceholder)"
         if staleData { desc += L10n.t("component.quota.a11y_stale", fallback: " · 数据已过期") }
-        if let pct = otherClientHintPct, pct >= 1.0 {
-            let pctText = UsageMetricsPresentation.formatQuotaPct(pct)
-            desc += ", \(L10n.t("weekly_attribution.hint.confirmed_other", ["pct": pctText], fallback: "Incl. other client ≥\(pctText)%"))"
-        }
         if !resetLabel.stringValue.isEmpty {
             desc += ", \(resetLabel.stringValue)"
         }
@@ -339,16 +297,13 @@ final class QuotaBarView: NSView {
         } else { iconView.image=fallback.isEmpty ? nil : NSImage(systemSymbolName:fallback,accessibilityDescription:nil);iconView.isHidden=fallback.isEmpty;secondaryIconView.isHidden=true }
     }
 
-    func update(title: String? = nil, percentage: Int?, resetText: String = "", icon: String? = nil, unknownPlaceholder: String? = nil, stale: Bool = false, resetUrgency: ResetUrgency? = nil, otherClientHintPct: Double? = nil) {
+    func update(title: String? = nil, percentage: Int?, resetText: String = "", icon: String? = nil, unknownPlaceholder: String? = nil, stale: Bool = false, resetUrgency: ResetUrgency? = nil) {
         let nextTitle = title ?? titleLabel.stringValue
         let nextPlaceholder = unknownPlaceholder ?? self.unknownPlaceholder
         let nextPct = max(0, min(100, percentage ?? 0))
         let nextKnown = percentage != nil
         let nextReset = InterfaceText.countdown(resetText)
         let nextUrgency = resetUrgency ?? self.resetUrgency
-        let normalizedHintPct: Double? = (otherClientHintPct ?? 0) >= 1.0 ? otherClientHintPct : nil
-        let hintMatches = (self.otherClientHintPct == nil && normalizedHintPct == nil)
-            || (self.otherClientHintPct != nil && normalizedHintPct != nil && abs(self.otherClientHintPct! - normalizedHintPct!) < 0.05)
         let titleChanged = titleLabel.stringValue != nextTitle
         if !titleChanged
             && self.unknownPlaceholder == nextPlaceholder
@@ -356,13 +311,10 @@ final class QuotaBarView: NSView {
             && self.percentageKnown == nextKnown
             && self.staleData == stale
             && self.resetUrgency == nextUrgency
-            && hintMatches
             && resetLabel.stringValue == nextReset
             && icon == nil {
             return
         }
-        self.otherClientHintPct = normalizedHintPct
-        applyOtherClientHint()
         if self.resetUrgency != nextUrgency {
             self.resetUrgency = nextUrgency
         }
@@ -404,8 +356,8 @@ final class QuotaBarView: NSView {
     }
 }
 
-func quotaBar(title: String = "", percentage: Int? = nil, resetText: String = "", icon: String = "hexagon", unknownPlaceholder: String? = nil, stale: Bool = false, otherClientHintPct: Double? = nil) -> QuotaBarView {
-    QuotaBarView(title: title, percentage: percentage, resetText: resetText, icon: icon, unknownPlaceholder: unknownPlaceholder, stale: stale, otherClientHintPct: otherClientHintPct)
+func quotaBar(title: String = "", percentage: Int? = nil, resetText: String = "", icon: String = "hexagon", unknownPlaceholder: String? = nil, stale: Bool = false) -> QuotaBarView {
+    QuotaBarView(title: title, percentage: percentage, resetText: resetText, icon: icon, unknownPlaceholder: unknownPlaceholder, stale: stale)
 }
 
 /// F12/G02: 图表与表格参考线的自适应低对比色。避免 `separatorColor` 在浅色下解析成白线不可见、

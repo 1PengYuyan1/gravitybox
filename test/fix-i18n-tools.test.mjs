@@ -422,14 +422,9 @@ test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称�
   assert.equal(Object.hasOwn(en.backend, 'usage.unattributed_accounts'), false);
   assert.equal(Object.hasOwn(zh.backend, 'usage.unattributed_accounts'), false);
 
-  // 4) IT-13: 1.3.0 周配额中文术语统一与 HUD Token 大小写对齐
-  assert.equal(zh.app['weekly_attribution.hint.tooltip'].includes('「用量」'), true);
-  assert.equal(zh.app['weekly_attribution.hint.tooltip'].includes('用量统计'), false);
-  assert.equal(zh.app['weekly_attribution.collapsed.summary_single'], '本端已观测 {localPct}% · 暂未发现明显其他端消耗');
-  assert.equal(zh.app['weekly_attribution.collapsed.summary_other'], '本端已观测 {localPct}% · 确定其他端 ≥{otherPct}%');
-  assert.equal(zh.app['weekly_attribution.history.toggle_collapsed'], '▸ 历史周周期（{count} 期）');
-  assert.equal(zh.app['weekly_attribution.history.toggle_expanded'], '▾ 历史周周期（{count} 期）');
-  assert.equal(zh.app['weekly_attribution.history.others_used'], '其他端 {pct}%');
+  // 4) IT-13: HUD Token 大小写与提示一致性对齐
+  assert.equal(Object.hasOwn(en.app, 'weekly_attribution.card.title'), false);
+  assert.equal(Object.hasOwn(zh.app, 'weekly_attribution.card.title'), false);
   assert.equal(zh.hud.lblTtft, '首 Token 平均（TTFT）');
   assert.equal(HUD_I18N['zh-Hans'].lblTtft, '首 Token 平均（TTFT）');
   assert.deepEqual(HUD_I18N['zh-Hans'], zh.hud);

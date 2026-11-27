@@ -49,7 +49,7 @@ GravityBox 高度重视用户的数据安全与隐私保护。作为一款涉及
 
 GravityBox 在架构层遵循以下核心安全保障机制：
 
-- **零外部遥测与外联声明**：应用绝不在后台发起未经许可的第三方遥测、分析或数据收集请求；自动更新与模型价格同步默认关闭，仅在用户明确启用或手动点击检查时请求 GitHub Releases 及公开价格源（GitHub Raw 与 `cdn.jsdelivr.net` 回退域名）。
+- **零外部遥测与外联声明**：应用绝不在后台发起未经许可的第三方遥测、分析或数据收集请求；自动更新、模型价格同步与词典/版本指纹热同步均默认关闭，仅在用户明确启用或手动点击检查时请求 GitHub Releases 及公开只读仓库源（GitHub Raw、`cdn.jsdelivr.net` 与 `api.github.com` 对应公开文件，严禁下发可执行代码且不上传任何用户或设备标识）。
 - **本机凭据存储与访问限制**：
   - **macOS 主线**：账号库位于 `~/Library/Application Support/GravityBox`。账号文件 `accounts/<id>.json` 包含未加密的 OAuth 凭据（包括 Access Token、Refresh Token）；应用以 `0600` 权限创建账号文件及相关原子写入文件，限制为当前用户可读写。macOS Keychain 用于读取或写入 Antigravity 登录态，并非账号库凭据的唯一存储位置。文件权限不等同于加密，也不能阻止以当前用户身份运行且具有文件访问权限的程序或管理员读取凭据。
   - **Windows x64 社区端**：持久数据位于 `%APPDATA%\GravityBox`（缓存位于 `%LOCALAPPDATA%\GravityBox\Cache`，日志位于 `%LOCALAPPDATA%\GravityBox\Logs`）；OAuth 凭据通过 Windows Credential Manager（受 `2560` 字节容量边界校验与缓冲区清零约束）及 `gravitybox-win-helper.exe` 严格按当前用户上下文读写；回收站清理经 COM `IFileOperation` 移入回收站并拦截盘符根目录、系统目录、通配符与 UNC 路径；进程优雅退出遵循 UIPI 与同用户 SID 边界，默认不强杀官方进程。
