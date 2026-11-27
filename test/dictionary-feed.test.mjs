@@ -535,6 +535,94 @@ describe('词典与指纹纯数据热同步 · dictionary-feed', { concurrency: 
     }
   });
 
+  test('预发布防护收敛：远端清单早于内置版本时不写入缓存且返回已是最新；若后续镜像有新版仍优先采纳', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-feed-older-'));
+    const stateDir = join(dir, 'state');
+    const baseDir = join(dir, 'base');
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(baseDir, { recursive: true });
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(makeSampleEntries(100)));
+
+    const builtinLatest = getLatestSupportedBundleVersion();
+    const olderManifest = JSON.stringify({
+      schema: 1,
+      versions: {
+        '2.34.0': {
+          bundleSha256: SUPPORTED_BUNDLES.get('2.34.0') ?? '4'.repeat(64),
+          byteVerifiedAt: '2026-11-23T00:00:00Z',
+        },
+      },
+    });
+    const newerManifest = JSON.stringify({
+      schema: 1,
+      versions: {
+        '99.6.0': {
+          bundleSha256: '5'.repeat(64),
+          byteVerifiedAt: '2026-11-27T13:00:00Z',
+        },
+      },
+    });
+    const dictBody = JSON.stringify(makeSampleEntries(100, { NewerMirrorWord: '更新镜像词' }));
+
+    const originalFetch = globalThis.fetch;
+    let mode = 'all_older';
+    globalThis.fetch = async url => {
+      const href = String(url);
+      if (mode === 'api_newer' && href.startsWith('https://api.github.com/')) {
+        return new Response(href.includes('ui-extraction-manifest.json') ? newerManifest : dictBody, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(href.includes('ui-extraction-manifest.json') ? olderManifest : dictBody, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    try {
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        onApplied: async () => {},
+      });
+      await mgr.hydrateOnStartup(false);
+
+      // Scenario A: all mirrors only serve older manifest (2.34.0 < builtin) -> peaceful upToDateWithBuiltin
+      const olderRes = await mgr.syncNow({ force: true });
+      assert.equal(olderRes.synced, true);
+      assert.equal(olderRes.unchanged, true);
+      assert.equal(olderRes.upToDateWithBuiltin, true);
+      assert.equal(olderRes.builtinNewerThanRemote, true);
+      assert.equal(olderRes.active, false);
+      assert.equal(olderRes.latestAntigravityVersion, builtinLatest);
+      assert.equal(olderRes.builtinAntigravityVersion, builtinLatest);
+      assert.equal(olderRes.entryCount, 100);
+      assert.equal(olderRes.remoteBundleCount, 0);
+
+      const status = mgr.getStatus();
+      assert.equal(status.lastCheckSuccess, true);
+      assert.equal(status.lastSyncSuccess, true);
+      assert.equal(status.lastSyncError, null);
+      assert.equal(status.active, false);
+      assert.deepEqual({ ...getRemoteBundleFingerprintsSnapshot() }, {});
+      await assert.rejects(() => readFile(mgr.cachePath, 'utf8'));
+
+      // Scenario B: raw/cdn lag behind (2.34.0), api.github.com has 99.6.0 -> adopts 99.6.0
+      mode = 'api_newer';
+      const upgradedRes = await mgr.syncNow({ force: true });
+      assert.equal(upgradedRes.synced, true);
+      assert.equal(upgradedRes.active, true);
+      assert.equal(upgradedRes.latestAntigravityVersion, '99.6.0');
+      assert.equal(upgradedRes.entryCount, 101);
+      assert.equal(isSupportedBundleHash('99.6.0', '5'.repeat(64)), true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      clearRemoteBundleFingerprints();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('真实后端 IPC 集成：默认关闭自动同步、忽略恶意 feedUrl、304 复用与一键恢复内置', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'gb-feed-ipc-'));
     const profileDir = join(dir, 'profile');

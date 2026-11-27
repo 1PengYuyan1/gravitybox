@@ -1271,7 +1271,11 @@ import Cocoa
         check(assistant.targetApplication.bundleIdentifier == "com.google.antigravity", "Native target must be stable")
         check(DesktopApplicationTarget.installedChannels() == ["stable"], "Insiders must not be discoverable")
         let stableSettings = PreferencesController(app: assistant)
-        check(!allTextValues(stableSettings.view).contains { $0.localizedCaseInsensitiveContains("Insiders") || $0.contains("目标应用") }, "Settings UI must not display target application switcher or Insiders text")
+        let stableSettingsTexts = allTextValues(stableSettings.view)
+        check(!stableSettingsTexts.contains { $0.localizedCaseInsensitiveContains("Insiders") || $0.contains("目标应用") }, "Settings UI must not display target application switcher or Insiders text")
+        check(stableSettingsTexts.contains("刷新与同步") && !stableSettingsTexts.contains("配额与计价"), "Settings UI must rename 配额与计价 section to 刷新与同步")
+        check(findEnclosingBox(stableSettings.dictionarySyncCheckBtn) === findEnclosingBox(stableSettings.pricingSyncCheckBtn), "Dictionary sync row must live in the 刷新与同步 card alongside pricing sync")
+        check(findEnclosingBox(stableSettings.dictionarySyncCheckBtn) !== findEnclosingBox(stableSettings.hudSwitch), "Dictionary sync row must be moved out of the Antigravity 增强 card")
         check(stableSettings.manageCacheBtn.title == "管理存储…", "Storage settings row button must display 管理存储…")
         check(stableSettings.pricingSyncCheckBtn.title == "立即检查" && stableSettings.pricingSyncCheckBtn.intrinsicContentSize.height == 28, "Pricing check button must use fixed-width InlineRefreshButton matching global 28pt height")
         stableSettings.pricingSyncCheckBtn.setBusy(true, available: true)
@@ -1300,11 +1304,36 @@ import Cocoa
             let savedDictFixtureReply = assistant.bridge.fixtureReply
             defer { assistant.bridge.fixtureReply = savedDictFixtureReply }
             var seenDictCommands: [String] = []
+            var dictCheckMode = "up_to_date"
             assistant.bridge.fixtureReply = { payload in
                 let cmd = payload["command"] as? String ?? ""
                 seenDictCommands.append(cmd)
                 switch cmd {
                 case "dictionary_sync_check":
+                    if dictCheckMode == "up_to_date" {
+                        return [
+                            "ok": true,
+                            "synced": true,
+                            "unchanged": true,
+                            "upToDateWithBuiltin": true,
+                            "builtinNewerThanRemote": true,
+                            "active": false,
+                            "entryCount": 5757,
+                            "latestAntigravityVersion": "2.35.2",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 0,
+                            "status": [
+                                "autoSyncEnabled": false,
+                                "active": false,
+                                "lastCheckAt": 1795755509044.0,
+                                "lastCheckSuccess": true,
+                                "entryCount": 5757,
+                                "latestAntigravityVersion": "2.35.2",
+                                "builtinAntigravityVersion": "2.35.2",
+                                "remoteBundleCount": 0
+                            ]
+                        ]
+                    }
                     return [
                         "ok": true,
                         "synced": true,
@@ -1352,18 +1381,43 @@ import Cocoa
             }
             stableSettings.checkDictionarySync(); pump()
             check(seenDictCommands.contains("dictionary_sync_check"), "checkDictionarySync must send dictionary_sync_check command")
+            check(assistant.lastOperationError == nil, "upToDateWithBuiltin dictionary check must not trigger alert/error state")
+            check(stableSettings.dictionarySyncClearBtn.isHidden == true, "upToDateWithBuiltin reply must keep clear button hidden")
+            check(
+                stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("当前内置词典已是最新")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.35.2")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("5757"),
+                "upToDateWithBuiltin reply must update inline subtitle with version and count: \(stableSettings.dictionarySyncSubtitleLabel.stringValue)"
+            )
+
+            dictCheckMode = "remote_active"
+            stableSettings.checkDictionarySync(); pump()
             check(stableSettings.dictionarySyncClearBtn.isHidden == false && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.36.1"), "checkDictionarySync reply must show clear button and updated version")
+
             stableSettings.clearDictionarySync(); pump()
             check(seenDictCommands.contains("dictionary_sync_clear"), "clearDictionarySync must send dictionary_sync_clear command")
+            check(assistant.lastOperationError == nil, "clearDictionarySync must not trigger error state")
             check(stableSettings.dictionarySyncClearBtn.isHidden == true, "clearDictionarySync reply must hide remote clear button")
+            check(
+                stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("已恢复内置词典")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.35.2")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("5757"),
+                "clearDictionarySync reply must update inline subtitle with restored details: \(stableSettings.dictionarySyncSubtitleLabel.stringValue)"
+            )
         }
         let zhDictTitle = L10n.t("settings.dictionary_sync.title")
         check(allTextValues(stableSettings.view).contains(zhDictTitle), "Chinese settings view must display dictionary sync title")
         _ = L10n.shared.setLanguage("en", notify: true); stableSettings.update(); pump()
         let enDictTitle = L10n.t("settings.dictionary_sync.title")
         check(enDictTitle != zhDictTitle && allTextValues(stableSettings.view).contains(enDictTitle), "Dictionary sync title must localize on English switch")
+        check(allTextValues(stableSettings.view).contains("Refresh & Sync"), "English settings view must localize section title to Refresh & Sync")
+        check(
+            stableSettings.dictionarySyncSubtitleLabel.stringValue == "Restored built-in dictionary · up to 2.35.2 (5757 entries)",
+            "English switch must localize dictionary sync inline feedback: \(stableSettings.dictionarySyncSubtitleLabel.stringValue)"
+        )
         check(stableSettings.dictionarySyncCheckBtn.title == "Check Now" && stableSettings.dictionarySyncClearBtn.title == "Use Built-in", "Dictionary sync action buttons must localize in English")
         _ = L10n.shared.setLanguage("zh-Hans", notify: true); stableSettings.update(); pump()
+        check(allTextValues(stableSettings.view).contains("刷新与同步"), "Simplified Chinese switch must restore 刷新与同步 section title")
         check(stableSettings.dictionarySyncCheckBtn.title == "立即检查" && stableSettings.dictionarySyncClearBtn.title == "恢复内置", "Dictionary sync action buttons must restore Simplified Chinese localization")
         check(!allTextValues(stableSettings.view).contains("检查更新") && !allTextValues(stableSettings.view).contains("关于"), "Settings UI must extract 关于 section out into its own top-level sidebar tab")
         assistant.selectPage(4); pump()

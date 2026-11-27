@@ -239,6 +239,21 @@ export interface SanitizedRemoteManifest {
   remoteOnlyBundles: Record<string, string>;
 }
 
+class ManifestOlderThanBuiltinError extends Error {
+  readonly code = 'MANIFEST_OLDER_THAN_BUILTIN';
+  constructor(
+    readonly remoteVersion: string,
+    readonly builtinVersion: string
+  ) {
+    super(
+      bt('dictionary_feed.err.manifest_older', {
+        remoteVersion,
+        builtinVersion,
+      })
+    );
+  }
+}
+
 export function sanitizeRemoteManifest(
   raw: unknown,
   builtinLatestVersion = getLatestSupportedBundleVersion()
@@ -284,12 +299,7 @@ export function sanitizeRemoteManifest(
     throw new Error(bt('dictionary_feed.err.manifest_invalid'));
   }
   if (builtinLatestVersion && compareSemverString(latestVersion, builtinLatestVersion) < 0) {
-    throw new Error(
-      bt('dictionary_feed.err.manifest_older', {
-        remoteVersion: latestVersion,
-        builtinVersion: builtinLatestVersion,
-      })
-    );
+    throw new ManifestOlderThanBuiltinError(latestVersion, builtinLatestVersion);
   }
 
   return {
@@ -402,6 +412,7 @@ export interface DictionarySyncCheckResult {
   synced: boolean;
   unchanged?: boolean;
   upToDateWithBuiltin?: boolean;
+  builtinNewerThanRemote?: boolean;
   active: boolean;
   entryCount: number;
   latestAntigravityVersion: string;
@@ -772,6 +783,7 @@ export class DictionaryFeedManager {
     const pairs = this.getCandidatePairs();
     let lastError: unknown = null;
     let deferredCdnResult: (() => Promise<DictionarySyncCheckResult>) | null = null;
+    let olderThanBuiltinCandidate: { remoteVersion: string; sourceUrl: string } | null = null;
 
     for (let idx = 0; idx < pairs.length; idx += 1) {
       const pair = pairs[idx]!;
@@ -976,6 +988,17 @@ export class DictionaryFeedManager {
         }
         return await finalizeCommit();
       } catch (error) {
+        if (error instanceof ManifestOlderThanBuiltinError) {
+          if (
+            !olderThanBuiltinCandidate ||
+            compareSemverString(error.remoteVersion, olderThanBuiltinCandidate.remoteVersion) > 0
+          ) {
+            olderThanBuiltinCandidate = {
+              remoteVersion: error.remoteVersion,
+              sourceUrl: pair.baseUrl,
+            };
+          }
+        }
         lastError = error;
         continue;
       } finally {
@@ -985,6 +1008,38 @@ export class DictionaryFeedManager {
 
     if (deferredCdnResult) {
       return await deferredCdnResult();
+    }
+
+    if (!this.active && olderThanBuiltinCandidate) {
+      this.nextAutoSyncAt = now + SYNC_COOLDOWN_SUCCESS_MS;
+      this.lastSyncAt = now;
+      this.lastCheckAt = now;
+      this.lastSyncSuccess = true;
+      this.lastCheckSuccess = true;
+      this.lastSyncError = null;
+      this.lastSyncedSourceUrl = olderThanBuiltinCandidate.sourceUrl;
+      if (
+        !this.lastSyncedManifestVersion ||
+        compareSemverString(this.lastSyncedManifestVersion, baseline.latestVersion) < 0
+      ) {
+        this.lastSyncedManifestVersion = baseline.latestVersion;
+      }
+      this.lastSyncedEntryCount = baseline.entryCount;
+      await this.persistSyncState();
+
+      const status = this.getStatus();
+      return {
+        synced: true,
+        unchanged: true,
+        upToDateWithBuiltin: true,
+        builtinNewerThanRemote: true,
+        active: false,
+        entryCount: status.entryCount,
+        latestAntigravityVersion: status.latestAntigravityVersion,
+        builtinAntigravityVersion: status.builtinAntigravityVersion,
+        remoteBundleCount: 0,
+        sourceUrl: olderThanBuiltinCandidate.sourceUrl,
+      };
     }
 
     this.nextAutoSyncAt = now + SYNC_COOLDOWN_FAILURE_MS;
