@@ -1128,6 +1128,27 @@ describe('HR-10 & HR-11: 主题探测(body[style]/alpha/显式 light)、重挂�
       inst.syncTheme();
       assert.equal(inst.host.getAttribute('data-theme-sync'), null);
 
+      // 7. 浅色仅设 --background（无 --onyx-raised / --card）时同样可激活 native 同步
+      doc.documentElement.className = '';
+      doc.body.className = 'theme-light';
+      rootVars.delete('--onyx-raised');
+      rootVars.delete('--card');
+      rootVars.set('--background', '#FAF4E5');
+      rootVars.set('--foreground', '#435155');
+      inst.syncTheme();
+      assert.equal(inst.host.getAttribute('data-theme'), 'light');
+      assert.equal(inst.host.getAttribute('data-theme-sync'), 'native');
+
+      // 8. 浅色下残留深色 --background (#1A1B26) + 浅色 --onyx-raised (#FFFFFF) 必须被极性守卫拦截
+      doc.documentElement.className = '';
+      doc.body.className = 'theme-light';
+      rootVars.set('--background', '#1A1B26');
+      rootVars.set('--onyx-raised', '#FFFFFF');
+      rootVars.set('--foreground', '#0A0A0C');
+      inst.syncTheme();
+      assert.equal(inst.host.getAttribute('data-theme'), 'light');
+      assert.equal(inst.host.getAttribute('data-theme-sync'), null);
+
       inst.dispose();
     } finally {
       globalThis.document = prevDoc;

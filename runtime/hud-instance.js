@@ -1183,16 +1183,46 @@ export class HudInstance {
   }
 
   evaluateNativeThemeSync(isDark) {
+    const rawBg = this.readRootCssVar('--background');
     const rawCard = this.readRootCssVar('--onyx-raised') || this.readRootCssVar('--card');
-    if (!rawCard) return false;
+    if (isDark ? !rawCard : !rawBg && !rawCard) return false;
 
     const probeCs = this.readThemeProbeStyles();
     let cardRgba = probeCs ? parseCssColor(probeCs.backgroundColor) : null;
     if (!cardRgba || cardRgba.a <= 0) {
-      cardRgba = parseCssColor(rawCard);
+      if (!isDark) {
+        const bgFallback = rawBg ? parseCssColor(rawBg) : null;
+        const raisedFallback = rawCard ? parseCssColor(rawCard) : null;
+        if (bgFallback && raisedFallback && bgFallback.a >= 0.98 && raisedFallback.a >= 0.98) {
+          cardRgba = {
+            r: bgFallback.r * 0.9 + raisedFallback.r * 0.1,
+            g: bgFallback.g * 0.9 + raisedFallback.g * 0.1,
+            b: bgFallback.b * 0.9 + raisedFallback.b * 0.1,
+            a: 1,
+          };
+        } else {
+          cardRgba = bgFallback || raisedFallback;
+        }
+      } else {
+        cardRgba = parseCssColor(rawCard);
+      }
     }
     if (!cardRgba || cardRgba.a < 0.98) {
       return false;
+    }
+
+    if (!isDark) {
+      let bgRgba = probeCs ? parseCssColor(probeCs.borderTopColor) : null;
+      if ((!bgRgba || bgRgba.a <= 0) && rawBg) {
+        bgRgba = parseCssColor(rawBg);
+      }
+      if (bgRgba && bgRgba.a > 0) {
+        if (bgRgba.a < 0.98 || perceivedLuminance(bgRgba) < 128) {
+          return false;
+        }
+      } else if (rawBg) {
+        return false;
+      }
     }
 
     const lum = perceivedLuminance(cardRgba);

@@ -174,18 +174,18 @@ export const HUD_STYLES_CSS = `
 
 /* 原生主题联动：仅当 syncTheme() 通过极性/实色/对比度守卫后注入 data-theme-sync="native" 激活 */
 :host([data-theme="light"][data-theme-sync="native"]) {
-  --hud-popover-bg: var(--onyx-raised, var(--card, #FFFFFF));
-  --hud-popover-border: var(--card-border, var(--border, rgba(10, 10, 12, 0.085)));
-  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 color-mix(in srgb, #ffffff 72%, transparent);
+  --hud-popover-bg: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, #FFFFFF))) 90%, var(--onyx-raised, var(--card, #FFFFFF)));
+  --hud-popover-border: color-mix(in srgb, var(--foreground, #0A0A0C) 11%, transparent);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.13), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 color-mix(in srgb, #ffffff 78%, transparent);
   --hud-text-primary: var(--foreground, #0A0A0C);
   --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #52525B));
   --hud-text-muted: var(--muted-foreground, #71717A);
   --hud-dock-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 3.8%, transparent);
   --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 7.5%, transparent));
   --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 65%, transparent);
-  --hud-bg-hover: color-mix(in srgb, var(--onyx-raised, var(--card, #FFFFFF)) 90%, transparent);
-  --hud-bg-active: var(--onyx-raised, var(--card, #FFFFFF));
-  --hud-border-hover: var(--card-border, var(--border, rgba(10, 10, 12, 0.07)));
+  --hud-bg-hover: color-mix(in srgb, var(--hud-popover-bg) 92%, #ffffff);
+  --hud-bg-active: var(--hud-popover-bg);
+  --hud-border-hover: color-mix(in srgb, var(--foreground, #0A0A0C) 11%, transparent);
   --hud-badge-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 5%, transparent);
   --hud-divider: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 8%, transparent));
   --hud-progress-track: color-mix(in srgb, var(--foreground, #0A0A0C) 7%, transparent);
@@ -1361,6 +1361,10 @@ export const HUD_STYLES_CSS = `
   pointer-events: none;
   background-color: var(--onyx-raised, var(--card, transparent));
   color: var(--foreground, transparent);
+}
+
+:host([data-theme="light"]) .hud-theme-probe {
+  background-color: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, #FFFFFF))) 90%, var(--onyx-raised, var(--card, #FFFFFF)));
 }
 `;
 

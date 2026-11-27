@@ -2537,7 +2537,7 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       assert.ok(Math.round(defLight.popBg.r) === 255 && Math.round(defLight.popBg.g) === 255 && Math.round(defLight.popBg.b) === 255);
       assert.ok(Math.round(defLight.popColor.r) === 10 && Math.round(defLight.popColor.g) === 10 && Math.round(defLight.popColor.b) === 12);
 
-      // 2. Solarized Light (含 color-mix)
+      // 2. Solarized Light (Antigravity --background 90% + --onyx-raised 10% 保真混合，不被漂白成纯白)
       const solLight = await runCase(`
         const rs = document.documentElement.style;
         rs.setProperty('--background', '#FAF4E5');
@@ -2553,8 +2553,38 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       `);
       assert.equal(solLight.dataTheme, 'light');
       assert.equal(solLight.dataThemeSync, 'native');
-      assert.ok(Math.abs(solLight.popBg.r - 253.5) <= 2 && Math.abs(solLight.popBg.g - 251.7) <= 2 && Math.abs(solLight.popBg.b - 247.2) <= 2, `Solarized Light 卡片背景应跟随 color-mix，实得 ${solLight.popBgRaw}`);
+      assert.ok(
+        Math.abs(solLight.popBg.r - 250.35) <= 2 &&
+          Math.abs(solLight.popBg.g - 244.77) <= 2 &&
+          Math.abs(solLight.popBg.b - 230.82) <= 2 &&
+          solLight.popBg.b <= 235,
+        `Solarized Light 卡片背景应保真跟随暖米色主题，不能被漂白为近纯白，实得 ${solLight.popBgRaw}`
+      );
       assert.ok(Math.round(solLight.popColor.r) === 67 && Math.round(solLight.popColor.g) === 81 && Math.round(solLight.popColor.b) === 85);
+
+      // 2b. Catppuccin Latte (柔和冷灰蓝浅色保真联动)
+      const catLight = await runCase(`
+        const rs = document.documentElement.style;
+        rs.setProperty('--background', '#EAECF0');
+        rs.setProperty('--card', 'color-mix(in srgb, #EAECF0 30%, #ffffff)');
+        rs.setProperty('--onyx-raised', 'color-mix(in srgb, #EAECF0 30%, #ffffff)');
+        rs.setProperty('--card-border', 'color-mix(in srgb, #4C4F69 12%, var(--card))');
+        rs.setProperty('--border', 'rgba(0, 0, 0, 0.08)');
+        rs.setProperty('--foreground', '#4C4F69');
+        rs.setProperty('--secondary-foreground', 'color-mix(in srgb, #4C4F69 78%, #EAECF0)');
+        rs.setProperty('--muted-foreground', 'color-mix(in srgb, #4C4F69 57%, #EAECF0)');
+        document.body.classList.remove('theme-dark', 'dark');
+        document.body.classList.add('theme-light');
+      `);
+      assert.equal(catLight.dataTheme, 'light');
+      assert.equal(catLight.dataThemeSync, 'native');
+      assert.ok(
+        Math.abs(catLight.popBg.r - 235.47) <= 2 &&
+          Math.abs(catLight.popBg.g - 237.33) <= 2 &&
+          Math.abs(catLight.popBg.b - 241.05) <= 2,
+        `Catppuccin Latte 卡片背景应匹配柔和冷灰蓝，实得 ${catLight.popBgRaw}`
+      );
+      assert.ok(Math.round(catLight.popColor.r) === 76 && Math.round(catLight.popColor.g) === 79 && Math.round(catLight.popColor.b) === 105);
 
       // 3. Tokyo Night Dark (含深色 1px 顶部内高光)
       const tokyoDark = await runCase(`
@@ -2623,6 +2653,20 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       `);
       assert.equal(contrastGuard.dataThemeSync, null);
       assert.ok(Math.round(contrastGuard.popColor.r) === 244 && Math.round(contrastGuard.popColor.g) === 244 && Math.round(contrastGuard.popColor.b) === 246);
+
+      // 6b. 浅色切换过渡态残留深色 --background + 浅色 --onyx-raised 必须被极性守卫撤销并回退纯白
+      const staleLightBgGuard = await runCase(`
+        document.documentElement.classList.remove('dark');
+        document.body.classList.remove('theme-dark', 'dark');
+        document.body.classList.add('theme-light');
+        const rs = document.documentElement.style;
+        rs.setProperty('--background', '#1A1B26');
+        rs.setProperty('--onyx-raised', '#FFFFFF');
+        rs.setProperty('--foreground', '#0A0A0C');
+      `);
+      assert.equal(staleLightBgGuard.dataTheme, 'light');
+      assert.equal(staleLightBgGuard.dataThemeSync, null);
+      assert.ok(Math.round(staleLightBgGuard.popBg.r) === 255 && Math.round(staleLightBgGuard.popBg.g) === 255 && Math.round(staleLightBgGuard.popBg.b) === 255);
 
       // 7. 清除所有宿主变量后自动退回默认浅色
       const cleared = await runCase(`
