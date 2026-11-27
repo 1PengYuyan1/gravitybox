@@ -192,9 +192,8 @@ export class Controller {
   private lastInspectedBundle?: { sha: string; extracted: ExtractedString[] };
   private inspectingBundle = false;
   private adaptiveFullTranslationByBundle = new Map<string, boolean>();
-  private unverifiedWindowRetries = 0;
-  private sshProbeRetries = 0;
-  private pendingRemoteTargets = new Map<string, number>();
+  private unverifiedLocalRetries = new Map<string, number>();
+  private pendingRemoteTargets = new Map<string, { url: string; tries: number; exhausted: boolean }>();
   private localBrowserContextIds = new Set<string>();
   private remoteSessions = new Map<string, RemoteSessionState>();
   private remoteProbeInFlight = new Map<string, Promise<void>>();
@@ -337,7 +336,7 @@ export class Controller {
           if (String(name) === 'DevToolsActivePort' && !this.stopped) {
             clearTimeout(this.reconnection);
             this.reconnectionDelay = 1000;
-            this.unverifiedWindowRetries = 0;
+            this.unverifiedLocalRetries.clear();
             void this.tryConnect().catch(() => this.retry());
           }
         });
@@ -429,11 +428,10 @@ export class Controller {
       browser.on('Target.targetCreated', () => this.scheduleSync());
       browser.on('Target.targetInfoChanged', () => this.scheduleSync());
       browser.on('Target.targetDestroyed', () => this.scheduleSync());
-      browser.on('disconnected', () => { void this.disconnectPages(); this.browser = undefined; this.pendingRemoteTargets.clear(); this.localBrowserContextIds.clear(); if (!this.stopped) { this.reconnectionDelay = 1000; this.unverifiedWindowRetries = 0; this.sshProbeRetries = 0; this.publish('waiting', this.t('status.reconnecting')); this.retry(); } });
+      browser.on('disconnected', () => { void this.disconnectPages(); this.browser = undefined; this.pendingRemoteTargets.clear(); this.unverifiedLocalRetries.clear(); this.localBrowserContextIds.clear(); if (!this.stopped) { this.reconnectionDelay = 1000; this.publish('waiting', this.t('status.reconnecting')); this.retry(); } });
       await browser.send('Target.setDiscoverTargets', { discover: true });
       this.reconnectionDelay = 1000;
-      this.unverifiedWindowRetries = 0;
-      this.sshProbeRetries = 0;
+      this.unverifiedLocalRetries.clear();
       await this.sync();
     } catch (error) {
       this.browser?.close(); this.browser = undefined;
@@ -511,6 +509,9 @@ export class Controller {
       for (const pendingId of [...this.pendingRemoteTargets.keys()]) {
         if (!permittedIds.has(pendingId)) this.pendingRemoteTargets.delete(pendingId);
       }
+      for (const retryId of [...this.unverifiedLocalRetries.keys()]) {
+        if (!permittedIds.has(retryId)) this.unverifiedLocalRetries.delete(retryId);
+      }
 
       for (const [id, session] of this.pages) {
         const target = permitted.find(target => target.id === id);
@@ -581,6 +582,11 @@ export class Controller {
                 this.status.errors.push(this.t('controller.err.window_unverified'));
                 continue;
               }
+              const prevPending = this.pendingRemoteTargets.get(target.id);
+              if (prevPending && prevPending.url === target.url && prevPending.exhausted) {
+                this.status.errors.push(this.t('controller.err.window_unverified'));
+                continue;
+              }
               const socketURL = assertLoopback(target.webSocketDebuggerUrl);
               if (Number(socketURL.port) !== this.endpoint.port) throw new Error(this.t('controller.err.window_port_mismatch'));
               tempCdp = new CDP(socketURL.href);
@@ -603,12 +609,15 @@ export class Controller {
                 tempCdp.close();
                 tempCdp = undefined;
                 if (verification.status === 'pending') {
-                  const tries = (this.pendingRemoteTargets.get(target.id) ?? 0) + 1;
-                  this.pendingRemoteTargets.set(target.id, tries);
-                  if (tries <= 30) {
+                  const tries = (prevPending && prevPending.url === target.url ? prevPending.tries : 0) + 1;
+                  const exhausted = tries >= 30;
+                  this.pendingRemoteTargets.set(target.id, { url: target.url, tries, exhausted });
+                  if (!exhausted) {
                     hasPendingRemoteProbe = true;
                     continue;
                   }
+                  this.status.errors.push(this.t('controller.err.window_unverified'));
+                  continue;
                 }
                 this.pendingRemoteTargets.delete(target.id);
                 this.status.errors.push(this.t('controller.err.window_unverified'));
@@ -724,22 +733,37 @@ export class Controller {
           this.status.errors.push((error as Error).message === this.t('controller.err.unrecognized_structure') ? (error as Error).message : this.t('controller.err.window_inject_failed'));
         }
       }
-      const hasUnreadyPage = [...this.pages.values()].some(session => !session.detaching && session.contextId === undefined);
-      if (!this.stopped && hasPendingRemoteProbe) {
-        if (this.sshProbeRetries < 30) {
-          this.sshProbeRetries++;
-          this.scheduleSync(300);
+      const localRetryTargetIds: string[] = [];
+      for (const target of permitted) {
+        const session = this.pages.get(target.id);
+        if (session) {
+          if (!session.detaching && session.contextId === undefined) {
+            localRetryTargetIds.push(target.id);
+          } else {
+            this.unverifiedLocalRetries.delete(target.id);
+          }
+          continue;
         }
-      } else {
-        this.sshProbeRetries = 0;
+        const pendingInfo = this.pendingRemoteTargets.get(target.id);
+        if (pendingInfo && pendingInfo.url === target.url) {
+          continue;
+        }
+        localRetryTargetIds.push(target.id);
       }
-      if (!this.stopped && !hasPendingRemoteProbe && permitted.length > 0 && (this.pages.size < permitted.length || hasUnreadyPage)) {
-        if (this.unverifiedWindowRetries < 20) {
-          this.unverifiedWindowRetries++;
+      if (!this.stopped && hasPendingRemoteProbe) {
+        this.scheduleSync(300);
+      } else if (!this.stopped && localRetryTargetIds.length > 0) {
+        let shouldScheduleLocalRetry = false;
+        for (const retryId of localRetryTargetIds) {
+          const tries = this.unverifiedLocalRetries.get(retryId) ?? 0;
+          if (tries < 20) {
+            this.unverifiedLocalRetries.set(retryId, tries + 1);
+            shouldScheduleLocalRetry = true;
+          }
+        }
+        if (shouldScheduleLocalRetry) {
           this.scheduleSync(1500);
         }
-      } else if (!hasPendingRemoteProbe) {
-        this.unverifiedWindowRetries = 0;
       }
       const isVerified = this.effectiveVerifiedStatus();
       const defaultMode = this.paused
@@ -1701,7 +1725,8 @@ export class Controller {
     const wasPaused = this.paused;
     this.paused = false;
     this.reconnectionDelay = 1000;
-    this.unverifiedWindowRetries = 0;
+    this.unverifiedLocalRetries.clear();
+    this.pendingRemoteTargets.clear();
     this.bootCache.clear();
     if (wasPaused && this.pages.size) {
       for (const [id, session] of [...this.pages.entries()]) {

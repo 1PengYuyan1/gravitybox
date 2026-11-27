@@ -982,7 +982,7 @@ final class AccountsPage: NSObject {
             card.refreshErrorLabel.toolTip = nil
             card.refreshErrorLabel.isHidden = false
         } else if !singleNotice.isEmpty {
-            card.refreshErrorLabel.stringValue = singleNotice
+            card.refreshErrorLabel.stringValue = app.maskSensitiveText(singleNotice)
             card.refreshErrorLabel.textColor = .secondaryLabelColor
             card.refreshErrorLabel.toolTip = nil
             card.refreshErrorLabel.isHidden = false
@@ -2103,7 +2103,7 @@ final class AccountsPage: NSObject {
                 }
             }
         }
-        alert.beginSheetModal(for: window) { [weak self] result in
+        app.presentSheetAlert(alert) { [weak self] result in
             guard let self, result == .alertFirstButtonReturn else { return }
             self.rollbackButton.isEnabled = false
             if hasDetachedOnly {
@@ -2249,14 +2249,9 @@ final class AccountsPage: NSObject {
         surface.addSubview(stack)
         pin(stack, to: surface, inset: 20)
 
-        #if NATIVE_UI_TEST
-        Assistant.configureHeadlessWindowIfNeeded(window)
-        Assistant.configureHeadlessWindowIfNeeded(sheet)
-        #endif
-        window.beginSheet(sheet) { [weak self] resp in
+        app.presentRetainedSheet(controller: handler, sheet: sheet, in: window) { [weak self] resp in
             if let obs = handler.observer { NotificationCenter.default.removeObserver(obs) }
             NotificationCenter.default.removeObserver(privacyObs)
-            withExtendedLifetime(handler) {}
             guard resp == .OK else { return }
             let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.count <= 80 && trimmed != oldName else { return }
@@ -2284,7 +2279,7 @@ final class AccountsPage: NSObject {
         alert.addButton(withTitle: L10n.t("accounts.delete.confirm_action"))
         alert.addButton(withTitle: L10n.t("common.cancel"))
 
-        alert.beginSheetModal(for: window) { [weak self] resp in
+        app.presentSheetAlert(alert) { [weak self] resp in
             guard let self, resp == .alertFirstButtonReturn else { return }
             guard !self.deletingAccountIds.contains(id) else { return }
             self.deletingAccountIds.insert(id)

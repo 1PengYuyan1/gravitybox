@@ -2307,7 +2307,10 @@ final class UsagePage: NSObject {
         if selected == "custom", snapshot["customRange"] == nil && snapshot["custom_range"] == nil {
             snapshot["customRange"] = ["startDate": customStartDate, "endDate": customEndDate]
         }
-        saveUsageJSON(snapshot, name: L10n.t("usage.models.export_filename", ["period": selected]), window: window, app: app)
+        let exportPeriodSlug = (selected == "custom" && !customStartDate.isEmpty && !customEndDate.isEmpty)
+            ? "custom-\(customStartDate)-to-\(customEndDate)"
+            : selected
+        saveUsageJSON(snapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
     }
 
 }

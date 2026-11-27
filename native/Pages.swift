@@ -1949,7 +1949,7 @@ final class DashboardPage: NSObject {
     // account identity; the usage KPI area is rendered independently below.
     private func renderAccountsError(_ error: String, bothFailed: Bool) {
         clearCompanionSection()
-        let detail = Self.shortError(error)
+        let detail = Self.shortError(app.maskSensitiveText(error))
         self.activeAccountLabel.stringValue = bothFailed ? L10n.t("overview.status.error_both") : L10n.t("overview.status.error_accounts")
         self.privacyEyeButton.isHidden = true
         self.tierBadge.isHidden = true
@@ -1976,7 +1976,7 @@ final class DashboardPage: NSObject {
     }
     // B12: usage half failed. Show an explicit error instead of 0 / $0.00 / 0 次.
     private func renderUsageError(_ error: String) {
-        let detail = Self.shortError(error)
+        let detail = Self.shortError(app.maskSensitiveText(error))
         let retryDetail = L10n.t("overview.status.retry_later", ["detail": detail])
         usageQualityLabel.isHidden = false
         usageQualityLabel.stringValue = L10n.t("overview.status.usage_error_banner"); usageQualityLabel.textColor = accessibleWarningColor()

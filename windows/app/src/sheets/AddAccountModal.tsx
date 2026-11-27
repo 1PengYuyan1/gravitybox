@@ -599,7 +599,7 @@ export function AddAccountModal({
                   ? locale === 'en'
                     ? 'Authorize an additional Google account directly in your browser without switching Antigravity first.'
                     : '直接在浏览器中完成 Google 授权并保存，无需先在 Antigravity 内切换登录。'
-                  : t('oauth.err.missing_client')}
+                  : t('oauth.err.missing_client.win')}
               </div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, flexShrink: 0 }}>

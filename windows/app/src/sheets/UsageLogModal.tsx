@@ -356,9 +356,13 @@ export function UsageLogModal({
   const handleExport = async () => {
     if (exporting) return;
     const chosenPeriod = activeRequestPeriod;
+    const periodSlug =
+      chosenPeriod === 'custom' && customRange?.startDate && customRange?.endDate
+        ? `custom-${customRange.startDate}-to-${customRange.endDate}`
+        : chosenPeriod;
     const targetPath = await pickSaveJsonPath(
       t('usage_log.title'),
-      t('usage_log.export.filename', { period: chosenPeriod }),
+      t('usage_log.export.filename', { period: periodSlug }),
     );
     if (!targetPath) return;
     setExporting(true);
@@ -672,7 +676,7 @@ export function UsageLogModal({
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
-                      <BrandIcons fallbackName={model} size={14} isDark={isDark} />
+                      <BrandIcons modelId={rawModelId} fallbackName={model} size={14} isDark={isDark} />
                       <span
                         style={{
                           fontSize: 12.5,

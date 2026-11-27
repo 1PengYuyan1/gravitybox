@@ -45,7 +45,14 @@ import {
   sortModelsByUsage,
 } from '../lib/format';
 import { formatBarTitle, parseQuotaContract } from '../lib/quota';
-import { normalizeSshEnvironment, sshStateI18nKey, sshStatePillClass, sshStateSortOrder } from '../lib/ssh';
+import {
+  fuseAccountWithSshHosts,
+  normalizeSshEnvironment,
+  sshStateI18nKey,
+  sshStatePillClass,
+  sshStateSortOrder,
+  type NormalizedSshEnv,
+} from '../lib/ssh';
 import { hideTrayWindow, quitApp, setTrayAutohideSuppressed, showMainWindow } from '../lib/tauri';
 import type { FixedUsagePeriodKey, LanguageSetting, UsageSummaryReply } from '../lib/types';
 
@@ -123,18 +130,25 @@ export function TrayWindow() {
     () => (quotaEnvId !== 'local' ? normalizedSshHosts.find((h) => h.id === quotaEnvId) ?? null : null),
     [normalizedSshHosts, quotaEnvId],
   );
-  const unmanagedSshHosts = useMemo(
-    () =>
-      normalizedSshHosts.filter(
-        (h) =>
-          !accounts.some(
-            (a) =>
-              (h.matchedLocalAccountId && a.id === h.matchedLocalAccountId) ||
-              (h.email && a.email.toLowerCase() === h.email.toLowerCase()),
-          ),
-      ),
-    [accounts, normalizedSshHosts],
-  );
+  const { sshByLocalId, unmanagedSshHosts } = useMemo(() => {
+    const byLocal = new Map<string, NormalizedSshEnv[]>();
+    const unmanaged: NormalizedSshEnv[] = [];
+    for (const host of normalizedSshHosts) {
+      const local = accounts.find(
+        (a) =>
+          (host.matchedLocalAccountId && a.id === host.matchedLocalAccountId) ||
+          (host.email && a.email.toLowerCase() === host.email.toLowerCase()),
+      );
+      if (local) {
+        const list = byLocal.get(local.id) ?? [];
+        list.push(host);
+        byLocal.set(local.id, list);
+      } else {
+        unmanaged.push(host);
+      }
+    }
+    return { sshByLocalId: byLocal, unmanagedSshHosts: unmanaged };
+  }, [accounts, normalizedSshHosts]);
 
   useEffect(() => {
     if (quotaEnvId !== 'local' && !normalizedSshHosts.some((h) => h.id === quotaEnvId)) {
@@ -193,11 +207,12 @@ export function TrayWindow() {
   }, []);
 
   useEffect(() => {
-    void setTrayAutohideSuppressed(Boolean(confirmDialog));
+    const busyOrConfirm = Boolean(confirmDialog || switchingAccount || relaunching);
+    void setTrayAutohideSuppressed(busyOrConfirm, Boolean(confirmDialog));
     return () => {
       void setTrayAutohideSuppressed(false);
     };
-  }, [confirmDialog]);
+  }, [confirmDialog, relaunching, switchingAccount]);
 
   const selectTab = (idx: number) => {
     setTab(idx);
@@ -331,8 +346,21 @@ export function TrayWindow() {
     return accounts[0] ?? null;
   }, [accounts, activeAccountId]);
 
+  const activeAccountFusion = useMemo(() => {
+    if (!activeAccount) return null;
+    return fuseAccountWithSshHosts(activeAccount, sshByLocalId.get(activeAccount.id), locale);
+  }, [activeAccount, locale, sshByLocalId]);
+  const effectiveActiveAccount = activeAccountFusion?.fused ?? activeAccount;
+  const activeQuotaFromHost = useMemo(() => {
+    if (selectedQuotaSshHost) return null;
+    if (activeAccountFusion?.quotaFromHost) return activeAccountFusion.quotaFromHost;
+    const srcEnvId = String(dashboard?.accounts?.quotaSourceEnvironmentId ?? '').trim();
+    if (!srcEnvId || srcEnvId === 'local') return null;
+    return normalizedSshHosts.find((h) => h.id === srcEnvId)?.hostLabel ?? null;
+  }, [activeAccountFusion?.quotaFromHost, dashboard?.accounts?.quotaSourceEnvironmentId, normalizedSshHosts, selectedQuotaSshHost]);
+
   const quotaSource = (
-    selectedQuotaSshHost ? selectedQuotaSshHost.raw : (activeAccount ?? dashboard?.accounts)
+    selectedQuotaSshHost ? selectedQuotaSshHost.raw : (effectiveActiveAccount ?? dashboard?.accounts)
   ) as Record<string, unknown> | null;
   const quotaContract = useMemo(
     () => parseQuotaContract(quotaSource, locale, { compact: true }),
@@ -341,8 +369,9 @@ export function TrayWindow() {
   const quotaUpdatedTs = selectedQuotaSshHost
     ? selectedQuotaSshHost.quotaLastUpdated
     : Number(
-        activeAccount?.quota_last_updated ??
-          activeAccount?.quotaLastUpdated ??
+        (effectiveActiveAccount?.quota as { last_updated?: number } | null)?.last_updated ??
+          effectiveActiveAccount?.quota_last_updated ??
+          effectiveActiveAccount?.quotaLastUpdated ??
           dashboard?.accounts?.quotaLastUpdated ??
           0,
       );
@@ -780,7 +809,7 @@ export function TrayWindow() {
                       <div key={item.model} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                            <BrandIcons fallbackName={name} size={14} isDark={isDark} />
+                            <BrandIcons modelId={item.modelId} fallbackName={name} size={14} isDark={isDark} />
                             <span
                               style={{
                                 fontSize: 12,
@@ -923,7 +952,7 @@ export function TrayWindow() {
                   const displayTier = normalizeTier(
                     selectedQuotaSshHost
                       ? selectedQuotaSshHost.tier
-                      : (activeAccount?.subscription_tier ?? dashboard?.accounts?.activeTier),
+                      : (effectiveActiveAccount?.subscription_tier ?? dashboard?.accounts?.activeTier),
                     locale,
                   );
                   return (
@@ -1023,9 +1052,14 @@ export function TrayWindow() {
                   )}
                 </div>
 
-                {quotaUpdatedTs > 0 && (
+                {(quotaUpdatedTs > 0 || activeQuotaFromHost) && (
                   <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)', textAlign: 'right' }}>
-                    {t('common.updated_at', { time: formatShortTime(quotaUpdatedTs) })}
+                    {[
+                      quotaUpdatedTs > 0 ? t('common.updated_at', { time: formatShortTime(quotaUpdatedTs) }) : '',
+                      activeQuotaFromHost ? t('accounts.ssh.quota_from_remote', { host: activeQuotaFromHost }) : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </div>
                 )}
               </>
@@ -1086,14 +1120,24 @@ export function TrayWindow() {
               </div>
             ) : (
               accounts.map((acc) => {
+                const { fused: effectiveAcc, quotaFromHost } = fuseAccountWithSshHosts(
+                  acc,
+                  sshByLocalId.get(acc.id),
+                  locale,
+                );
                 const isActive = acc.id === activeAccountId;
                 const isRecommended = acc.id === recommendedId && !isActive;
-                const needsAuth = acc.credentialReadiness?.state === 'needs_authorization';
+                const needsAuth = effectiveAcc.credentialReadiness?.state === 'needs_authorization';
                 const expanded = expandedAccountIds.has(acc.id);
-                const contract = parseQuotaContract(acc as Record<string, unknown>, locale, { compact: true });
-                const tier = normalizeTier(acc.subscription_tier, locale);
-                const updatedTs = Number(acc.quota_last_updated ?? acc.quotaLastUpdated ?? 0);
-                const identity = displayAccountIdentity(acc.name, acc.email, locale, masked);
+                const contract = parseQuotaContract(effectiveAcc as Record<string, unknown>, locale, { compact: true });
+                const tier = normalizeTier(effectiveAcc.subscription_tier, locale);
+                const updatedTs = Number(
+                  (effectiveAcc.quota as { last_updated?: number } | null)?.last_updated ??
+                    effectiveAcc.quota_last_updated ??
+                    effectiveAcc.quotaLastUpdated ??
+                    0,
+                );
+                const identity = displayAccountIdentity(effectiveAcc.name, effectiveAcc.email, locale, masked);
                 const singleRefreshing = quotaRefreshing || refreshingAccountIds.has(acc.id);
 
                 return (
@@ -1135,7 +1179,7 @@ export function TrayWindow() {
                               {t('menu_panel.account_card.recommended')}
                             </span>
                           )}
-                          {(needsAuth || acc.quota_refresh_error) && !expanded && (
+                          {(needsAuth || effectiveAcc.quota_refresh_error) && !expanded && (
                             <span className="gb-pill gb-pill-warning" style={{ height: 18, fontSize: 9.5 }}>
                               !
                             </span>
@@ -1174,14 +1218,19 @@ export function TrayWindow() {
                             {t('menu_panel.quota.reauth_needed')}
                           </div>
                         )}
-                        {acc.quota_refresh_error && (
+                        {effectiveAcc.quota_refresh_error && (
                           <div style={{ fontSize: 11, color: 'var(--warning)' }}>
-                            {maskText(acc.quota_refresh_error)}
+                            {maskText(effectiveAcc.quota_refresh_error)}
                           </div>
                         )}
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 2 }}>
                           <span className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
-                            {updatedTs > 0 ? t('common.updated_at', { time: formatShortTime(updatedTs) }) : ''}
+                            {[
+                              updatedTs > 0 ? t('common.updated_at', { time: formatShortTime(updatedTs) }) : '',
+                              quotaFromHost ? t('accounts.ssh.quota_from_remote', { host: quotaFromHost }) : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
                           </span>
                           {isActive ? (
                             <button
@@ -1281,7 +1330,9 @@ export function TrayWindow() {
           type="button"
           className="gb-btn gb-btn-sm gb-btn-pill"
           onClick={() => {
-            void hideTrayWindow();
+            if (status.mode !== 'debug-port-missing') {
+              void hideTrayWindow();
+            }
             void openAntigravity();
           }}
         >

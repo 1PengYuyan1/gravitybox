@@ -821,11 +821,15 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                             "snapshotId": snapshotID ?? "",
                             "rows": collected
                         ]
+                        var exportPeriodSlug = chosenPeriod
                         if chosenCustom, let s = customStartDate, let e = customEndDate {
                             exportDoc["startDate"] = s
                             exportDoc["endDate"] = e
+                            if !s.isEmpty && !e.isEmpty {
+                                exportPeriodSlug = "custom-\(s)-to-\(e)"
+                            }
                         }
-                        saveUsageJSON(exportDoc, name: L10n.t("usage_log.export.filename", ["period": chosenPeriod]), window: self.sheet, app: currentApp) { [weak self] saved in
+                        saveUsageJSON(exportDoc, name: L10n.t("usage_log.export.filename", ["period": exportPeriodSlug]), window: self.sheet, app: currentApp) { [weak self] saved in
                             guard let self, !self.closed else { return }
                             finishExport()
                             if saved {

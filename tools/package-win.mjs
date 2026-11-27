@@ -15,7 +15,7 @@ import {
   verifySha256Sidecar,
   fileSha256,
 } from './release-integrity.mjs';
-import { buildInfoPayload, describeValidationScope, resolvePackagingScope } from './release-scope.mjs';
+import { VALIDATION_SCOPE_ALL, buildInfoPayload, describeValidationScope, resolvePackagingScope } from './release-scope.mjs';
 import { scanDirectoryForPrivacy } from './check-privacy.mjs';
 
 const run = promisify(execFile);
@@ -327,7 +327,7 @@ async function main() {
       artifacts: null,
     };
     scope = {
-      mode: 'full',
+      mode: VALIDATION_SCOPE_ALL,
       targetAppVersions: supportedVersions,
       historicalUnverified: [],
     };

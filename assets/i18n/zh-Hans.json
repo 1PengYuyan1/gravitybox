@@ -816,6 +816,7 @@
     "maintenance.simple.undo_done_title": "上次清理内容已还原（{time}）",
     "maintenance.simple.btn_undo": "撤回上次清理",
     "maintenance.simple.btn_show_finder": "在访达中查看",
+    "maintenance.simple.btn_show_finder.win": "在资源管理器中查看",
     "maintenance.simple.confirm_running_title": "自动重启 Antigravity 并释放 {size} 空间？",
     "maintenance.simple.confirm_running_body": "确认后将自动关闭 Antigravity 完成安全清理并立即重开。账号登录、聊天记录与费用账单完好保留。",
     "maintenance.simple.confirm_restart_and_clean": "重启并清理",

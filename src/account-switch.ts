@@ -1,6 +1,7 @@
 import { type ApplicationChannel, type ApplicationTarget, applicationTarget } from './application-target.js';
 import { sampleAntigravityProcesses, type AntigravityProcessClassification } from './antigravity-processes.js';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { readFile, mkdir, lstat, unlink, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
@@ -100,6 +101,7 @@ interface DatabaseTransactionBackend {
 // stdin, so neither tokens nor database values appear in command arguments or diagnostics.
 class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
   private child;
+  private readonly stdoutDecoder = new StringDecoder('utf8');
   private output = '';
   private pending?: { marker: string; resolve: (s: string) => void; reject: (e: Error) => void };
   private failed = false;
@@ -112,7 +114,7 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
     this.child.on('error', () => this.fail());
     this.child.on('exit', () => this.fail());
     this.child.stdout.on('data', chunk => {
-      this.output += chunk.toString();
+      this.output += Buffer.isBuffer(chunk) ? this.stdoutDecoder.write(chunk) : String(chunk);
       if (this.output.length > 4_000_000) return this.fail();
       const marker = this.pending?.marker;
       if (marker && this.output.includes(marker)) {
@@ -120,6 +122,10 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
         this.output = this.output.slice(this.output.indexOf(marker) + marker.length).trimStart();
         const pending = this.pending!; this.pending = undefined; pending.resolve(reply);
       }
+    });
+    this.child.stdout.on('end', () => {
+      const tail = this.stdoutDecoder.end();
+      if (tail) this.output += tail;
     });
   }
   private fail() { this.failed = true; this.pending?.reject(new Error(bt('switch.err.db_tx_failed'))); this.pending = undefined; }

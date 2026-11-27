@@ -31,6 +31,7 @@ import {
   restartBackend,
   safeRelaunchAntigravity,
   saveUiConfig,
+  setTrayAutohideSuppressed,
   setWindowDarkMode,
   syncTrayLanguage,
 } from '../lib/tauri';
@@ -83,6 +84,7 @@ const DEFAULT_CONFIG: UiConfig = {
   quotaRefreshMinutes: 0,
   hudEnabled: true,
   autoPricingSyncEnabled: false,
+  autoDictionarySyncEnabled: false,
   launchAntigravityOnStart: false,
   syncAntigravityLifecycle: false,
   autoUpdateEnabled: false,
@@ -161,7 +163,7 @@ interface AppContextValue {
   fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
   applyProxy: (mode: ProxyMode, manualUrl?: string) => Promise<ProxyInfo>;
   refreshRemoteEnvironments: (environmentId?: string) => Promise<void>;
-  refreshAllQuotas: () => Promise<void>;
+  refreshAllQuotas: (opts?: { silent?: boolean }) => Promise<void>;
   refreshSingleAccountQuota: (id: string) => Promise<void>;
   toggleLocalization: (enable: boolean) => Promise<void>;
   toggleHud: (enable: boolean) => Promise<void>;
@@ -245,6 +247,7 @@ export function AppProvider({
   const statusFingerprintRef = useRef('');
   const mountedRef = useRef(true);
   const updateCheckInFlightRef = useRef(false);
+  const quotaRefreshLockRef = useRef(false);
 
   const environments = useMemo<EnvironmentNode[]>(() => {
     const raw =
@@ -348,17 +351,23 @@ export function AppProvider({
     setToast(null);
   }, []);
 
-  const askConfirm = useCallback((opts: Omit<ConfirmDialogState, 'resolve'>) => {
-    return new Promise<boolean>((resolve) => {
-      setConfirmDialog({
-        ...opts,
-        resolve: (confirmed: boolean) => {
-          setConfirmDialog(null);
-          resolve(confirmed);
-        },
+  const askConfirm = useCallback(
+    async (opts: Omit<ConfirmDialogState, 'resolve'>) => {
+      if (windowRole === 'tray') {
+        await setTrayAutohideSuppressed(true, true).catch(() => {});
+      }
+      return new Promise<boolean>((resolve) => {
+        setConfirmDialog({
+          ...opts,
+          resolve: (confirmed: boolean) => {
+            setConfirmDialog(null);
+            resolve(confirmed);
+          },
+        });
       });
-    });
-  }, []);
+    },
+    [windowRole],
+  );
 
   // VC-P1-30 & VC-P3-13 / PE-04: Persist config.themeMode and only touch native DWM after configLoaded on main window
   useEffect(() => {
@@ -887,8 +896,10 @@ export function AppProvider({
     }
   }, [fetchStatus, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
 
-  const refreshAllQuotas = useCallback(async () => {
-    if (quotaRefreshing || !reachable) return;
+  const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean }) => {
+    if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) return;
+    const silent = Boolean(opts?.silent);
+    quotaRefreshLockRef.current = true;
     setQuotaRefreshing(true);
     try {
       const start = await backendRequest<{ taskId?: string }>({ command: 'quota_refresh_start' });
@@ -908,16 +919,18 @@ export function AppProvider({
           if (!list) continue;
           const task = list.tasks?.find((item) => item.id === taskId);
           if (!task || task.state !== 'running') {
-            if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
-              showToast(task.error || task.message || t('assistant.quota_refresh_incomplete'), true);
-            } else if (task?.message) {
-              showToast(task.message);
+            if (!silent) {
+              if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
+                showToast(task.error || task.message || t('assistant.quota_refresh_incomplete'), true);
+              } else if (task?.message) {
+                showToast(task.message);
+              }
             }
             completed = true;
             break;
           }
         }
-        if (!completed && mountedRef.current) {
+        if (!completed && mountedRef.current && !silent) {
           showToast(t('assistant.quota_refresh_timeout'), true);
         }
       } else {
@@ -927,10 +940,11 @@ export function AppProvider({
         await Promise.all([fetchDashboard(true), fetchAccounts(), fetchAutoSwitch()]);
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && !silent) {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
     } finally {
+      quotaRefreshLockRef.current = false;
       if (mountedRef.current) {
         setQuotaRefreshing(false);
       }
@@ -1296,7 +1310,15 @@ export function AppProvider({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'm') {
         const target = e.target as HTMLElement | null;
-        if (target?.isContentEditable) return;
+        const tag = target?.tagName;
+        if (
+          target?.isContentEditable ||
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT'
+        ) {
+          return;
+        }
         e.preventDefault();
         void updateConfig({ privacyMaskAccounts: !configRef.current.privacyMaskAccounts });
       }
@@ -1310,6 +1332,8 @@ export function AppProvider({
   refreshAllQuotasRef.current = refreshAllQuotas;
   const accountsRef = useRef(accounts);
   accountsRef.current = accounts;
+  const switchingAccountRef = useRef(switchingAccount);
+  switchingAccountRef.current = switchingAccount;
 
   useEffect(() => {
     const mins = config.quotaRefreshMinutes;
@@ -1317,30 +1341,39 @@ export function AppProvider({
     const intervalMs = mins * 60_000;
     const guardThresholdMs = Math.max(60_000, intervalMs - 60_000);
     const id = window.setInterval(() => {
-      const enabled = accountsRef.current.filter((a) => !a.disabled && !a.validation_blocked);
-      if (enabled.length > 0) {
-        let oldestMs = Number.POSITIVE_INFINITY;
-        let allHaveTimestamp = true;
-        for (const acc of enabled) {
-          const rawTs = Number(
+      if (quotaRefreshLockRef.current || switchingAccountRef.current) return;
+      const eligible = accountsRef.current.filter((a) => {
+        if (a.disabled || a.validation_blocked) return false;
+        if (a.credentialReadiness?.state === 'needs_authorization') return false;
+        const standbyMode = a.standbyRefreshStatus?.mode;
+        if (standbyMode === 'snapshot_cooling' || standbyMode === 'snapshot_cooldown_elapsed') {
+          return false;
+        }
+        return true;
+      });
+      if (eligible.length === 0) return;
+      let oldestMs = Number.POSITIVE_INFINITY;
+      let allHaveTimestamp = true;
+      for (const acc of eligible) {
+        const rawTs = Number(
+          acc.persisted_quota_last_updated ??
+            (acc.quota as { last_updated?: number } | null)?.last_updated ??
             acc.quota_last_updated ??
-              acc.quotaLastUpdated ??
-              (acc.quota as { last_updated?: number } | null)?.last_updated ??
-              0,
-          );
-          if (!Number.isFinite(rawTs) || rawTs <= 0) {
-            allHaveTimestamp = false;
-            break;
-          }
-          const ms = rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs;
-          if (ms < oldestMs) oldestMs = ms;
+            acc.quotaLastUpdated ??
+            0,
+        );
+        if (!Number.isFinite(rawTs) || rawTs <= 0) {
+          allHaveTimestamp = false;
+          break;
         }
-        // Backend already runs its own periodic quota refresh; skip if all enabled accounts are fresh
-        if (allHaveTimestamp && oldestMs < Number.POSITIVE_INFINITY && Date.now() - oldestMs < guardThresholdMs) {
-          return;
-        }
+        const ms = rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs;
+        if (ms < oldestMs) oldestMs = ms;
       }
-      void refreshAllQuotasRef.current();
+      // Backend already runs its own periodic quota refresh; skip if all eligible accounts are fresh
+      if (allHaveTimestamp && oldestMs < Number.POSITIVE_INFINITY && Date.now() - oldestMs < guardThresholdMs) {
+        return;
+      }
+      void refreshAllQuotasRef.current({ silent: true });
     }, intervalMs);
     return () => window.clearInterval(id);
   }, [config.quotaRefreshMinutes, reachable, windowRole]);

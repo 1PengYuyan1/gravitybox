@@ -207,6 +207,24 @@ struct NativeCoreFixesDriver {
             check(abs((foldedWeighted[0]["avgOutputTps"] as? Double ?? 0) - 100.0) < 0.01, "foldThinkingVariants must combine weighted throughput (200+800)/(4+6) = 100.0")
             check((foldedWeighted[0]["speedSampleCount"] as? Int) == 6, "foldThinkingVariants must sum weighted speedSampleCount to 6")
 
+            // P1-04: Single-row foldThinkingVariants must still compute weighted TPS and normalize pricing state
+            let singleVariant: [[String: Any]] = [
+                [
+                    "model": "claude-sonnet-4-6-high",
+                    "totalTokens": 1000,
+                    "estimatedUsd": 0.0,
+                    "unpricedTokens": 0,
+                    "speedSampleCount": 2,
+                    "speedOutputTokens": 900,
+                    "speedDurationSeconds": 10.0
+                ]
+            ]
+            let foldedSingle = ModelUsageFold.foldThinkingVariants(singleVariant)
+            check(foldedSingle.count == 1, "P1-04: foldThinkingVariants single-row count")
+            check((foldedSingle[0]["model"] as? String) == "claude-sonnet-4-6", "P1-04: foldThinkingVariants single-row strips thinking suffix")
+            check(abs((foldedSingle[0]["avgOutputTps"] as? Double ?? 0) - 90.0) < 0.01, "P1-04: foldThinkingVariants single-row computes weighted avgOutputTps 90.0")
+            check((foldedSingle[0]["priced"] as? Bool) == false, "P1-04: foldThinkingVariants single-row normalizes priced state")
+
             // Compact count & compact USD formatting
             check(InterfaceText.formatCompactCount(999) == "999", "formatCompactCount keeps small numbers exact")
             check(InterfaceText.formatCompactCount(9999) == "9,999", "formatCompactCount keeps 4-digit numbers below 10K threshold")
@@ -581,6 +599,240 @@ struct NativeCoreFixesDriver {
             assistant.reachable = false
             mpc.syncHeaderRefreshState()
             check(mpc.headerRefreshButton.isEnabled, "VC-P3-02: offline headerRefreshButton must remain enabled for manual reconnect")
+        }
+
+        // 10. M-01: cleanupObsoleteUpdateArtifacts evicts rolled-back backup & txDir while keeping latest confirmed backup
+        do {
+            let m1State = workRoot.appendingPathComponent("m1-rollback-cleanup", isDirectory: true)
+            let m1TxRoot = m1State.appendingPathComponent("updates/transactions", isDirectory: true)
+            let m1Apps = workRoot.appendingPathComponent("M1Apps", isDirectory: true)
+            try fm.createDirectory(at: m1TxRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: m1Apps, withIntermediateDirectories: true)
+            let m1Target = m1Apps.appendingPathComponent("GravityBox.app")
+            try fm.createDirectory(at: m1Target, withIntermediateDirectories: true)
+            let confirmedBackup = m1Apps.appendingPathComponent(".GravityBox-backup-confirmed.app")
+            let rolledBackBackup = m1Apps.appendingPathComponent(".GravityBox-backup-rolledback.app")
+            try fm.createDirectory(at: confirmedBackup, withIntermediateDirectories: true)
+            try fm.createDirectory(at: rolledBackBackup, withIntermediateDirectories: true)
+            let confirmedTx = m1TxRoot.appendingPathComponent("install-confirmed", isDirectory: true)
+            let rolledBackTx = m1TxRoot.appendingPathComponent("install-rolledback", isDirectory: true)
+            try fm.createDirectory(at: confirmedTx, withIntermediateDirectories: true)
+            try fm.createDirectory(at: rolledBackTx, withIntermediateDirectories: true)
+            try UpdateInstallReceipt(
+                schema: 1,
+                phase: "confirmed",
+                token: "tok-conf",
+                targetPath: m1Target.path,
+                backupPath: confirmedBackup.path,
+                expectedVersion: "1.3.0",
+                newAppHash: "hash-conf",
+                oldAppHash: nil,
+                dmgPath: "/tmp/conf.dmg"
+            ).save(to: confirmedTx.appendingPathComponent(UpdateInstaller.receiptName))
+            try UpdateInstallReceipt(
+                schema: 1,
+                phase: "rolled-back",
+                token: "tok-rb",
+                targetPath: m1Target.path,
+                backupPath: rolledBackBackup.path,
+                expectedVersion: "1.3.1",
+                newAppHash: "hash-rb",
+                oldAppHash: nil,
+                dmgPath: "/tmp/rb.dmg"
+            ).save(to: rolledBackTx.appendingPathComponent(UpdateInstaller.receiptName))
+            let m1Assistant = Assistant(state: m1State)
+            m1Assistant.configuration = try ConfigurationStore(state: m1State)
+            m1Assistant.bridge = BackendBridge(resources: workRoot, state: m1State)
+            _ = m1Assistant.updateManager.cleanupObsoleteUpdateArtifacts(successfulLaunchConfirmed: true, currentVersionOverride: "1.3.0")
+            check(!fm.fileExists(atPath: rolledBackBackup.path), "M-01: rolled-back backup bundle must be cleaned")
+            check(!fm.fileExists(atPath: rolledBackTx.path), "M-01: rolled-back transaction directory must be cleaned")
+            check(fm.fileExists(atPath: confirmedBackup.path), "M-01: latest confirmed backup must remain protected")
+        }
+
+        // 11. M-02: applyLocalizedChrome defers page teardown during active modal sheet and flushes on close
+        do {
+            final class M2DummyController: NSObject {}
+            let m2State = workRoot.appendingPathComponent("m2-sheet-defer", isDirectory: true)
+            try fm.createDirectory(at: m2State, withIntermediateDirectories: true)
+            let prevLang = L10n.shared.configuredLanguage
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            let m2Assistant = Assistant(state: m2State)
+            m2Assistant.configuration = try ConfigurationStore(state: m2State)
+            m2Assistant.configuration.value.appLanguage = "zh-Hans"
+            m2Assistant.bridge = BackendBridge(resources: workRoot, state: m2State)
+            m2Assistant.reachable = true
+            m2Assistant.statusValue = LiveStatus(["mode": "adaptive", "windows": 0, "entries": 0, "appVersion": "2.35.0", "pid": -1, "configuredLanguage": "zh-Hans", "locale": "zh-Hans", "translationEnabled": true])
+            m2Assistant.showPanel(); pump()
+            defer {
+                m2Assistant.window?.orderOut(nil)
+                m2Assistant.window?.close()
+                _ = L10n.shared.setLanguage(prevLang, notify: false)
+            }
+            guard let m2Window = m2Assistant.window else {
+                check(false, "M-02: missing Assistant window")
+                return
+            }
+            m2Assistant.selectPage(1); pump()
+            let origAccountsPage = m2Assistant.accountsPage
+            check(origAccountsPage != nil, "M-02: AccountsPage must be instantiated")
+            let modalCtrl = M2DummyController()
+            let modalSheet = NSWindow(
+                contentRect: NSRect(x: -24000, y: -24000, width: 320, height: 180),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            m2Assistant.presentRetainedSheet(controller: modalCtrl, sheet: modalSheet, in: m2Window)
+            pump()
+            check(m2Window.activeSheetWindow === modalSheet, "M-02: modal sheet must be attached")
+            _ = L10n.shared.setLanguage("en", notify: false)
+            m2Assistant.applyLocalizedChrome(); pump()
+            check(m2Assistant.accountsPage === origAccountsPage, "M-02: applyLocalizedChrome must keep AccountsPage alive while sheet is open")
+            check(m2Assistant.pendingLocalizedRebuildAfterMaintenance, "M-02: pendingLocalizedRebuildAfterMaintenance must be true during active modal sheet")
+            check(m2Window.activeSheetWindow === modalSheet, "M-02: modal sheet must remain open across applyLocalizedChrome")
+            m2Window.endSheet(modalSheet, returnCode: .cancel)
+            pump(0.12)
+            check(m2Window.activeSheetWindow == nil, "M-02: modal sheet must detach cleanly")
+            check(!m2Assistant.pendingLocalizedRebuildAfterMaintenance, "M-02: pendingLocalizedRebuildAfterMaintenance must flush after sheet closes")
+            check(m2Assistant.accountsPage !== origAccountsPage, "M-02: deferred applyLocalizedChrome must rebuild AccountsPage once sheet closes")
+        }
+
+        // 12. M-03: noProxy exceptions list & proxy-only percent-decoded challenge handling
+        do {
+            final class DummyAuthSender: NSObject, URLAuthenticationChallengeSender {
+                func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
+                func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
+                func cancel(_ challenge: URLAuthenticationChallenge) {}
+            }
+            let m3Cfg = URLSessionConfiguration.ephemeral
+            AppUpdateManager.applyProxy(
+                .active(httpUrl: "http://127.0.0.1:7890", httpsUrl: "http://127.0.0.1:7891", noProxy: "127.0.0.1, .corp.local", displayUrl: "http://127.0.0.1:7890"),
+                to: m3Cfg
+            )
+            let exc = m3Cfg.connectionProxyDictionary?[kCFNetworkProxiesExceptionsList as String] as? [String]
+            check(exc == ["127.0.0.1", ".corp.local"], "M-03: applyProxy must write kCFNetworkProxiesExceptionsList")
+
+            let authDelegate = AppUpdateManager.HttpsOnlyRedirectDelegate(
+                proxyResolution: .active(
+                    httpUrl: "http://alice%40corp:p%40ss%231@example.invalid:7890",
+                    httpsUrl: "",
+                    noProxy: "",
+                    displayUrl: ""
+                )
+            )
+            let dummyTask = URLSession.shared.dataTask(with: URL(string: "https://example.invalid")!)
+            let sender = DummyAuthSender()
+            let proxySpace = URLProtectionSpace(
+                proxyHost: "example.invalid",
+                port: 7890,
+                type: NSURLProtectionSpaceHTTPProxy,
+                realm: nil,
+                authenticationMethod: NSURLAuthenticationMethodHTTPBasic
+            )
+            let proxyChallenge = URLAuthenticationChallenge(
+                protectionSpace: proxySpace,
+                proposedCredential: nil,
+                previousFailureCount: 0,
+                failureResponse: nil,
+                error: nil,
+                sender: sender
+            )
+            var gotProxyDisp: URLSession.AuthChallengeDisposition?
+            var gotProxyCred: URLCredential?
+            authDelegate.urlSession(URLSession.shared, task: dummyTask, didReceive: proxyChallenge) { disp, cred in
+                gotProxyDisp = disp
+                gotProxyCred = cred
+            }
+            check(gotProxyDisp == .useCredential && gotProxyCred?.user == "alice@corp" && gotProxyCred?.password == "p@ss#1", "M-03: must provide percent-decoded proxy credentials for matching isProxy challenge")
+
+            let retryChallenge = URLAuthenticationChallenge(
+                protectionSpace: proxySpace,
+                proposedCredential: nil,
+                previousFailureCount: 1,
+                failureResponse: nil,
+                error: nil,
+                sender: sender
+            )
+            var gotRetryDisp: URLSession.AuthChallengeDisposition?
+            var gotRetryCred: URLCredential?
+            authDelegate.urlSession(URLSession.shared, task: dummyTask, didReceive: retryChallenge) { disp, cred in
+                gotRetryDisp = disp
+                gotRetryCred = cred
+            }
+            check(gotRetryDisp == .performDefaultHandling && gotRetryCred == nil, "M-03: must not retry proxy credentials when previousFailureCount > 0")
+
+            let originSpace = URLProtectionSpace(
+                host: "example.invalid",
+                port: 7890,
+                protocol: "https",
+                realm: nil,
+                authenticationMethod: NSURLAuthenticationMethodHTTPBasic
+            )
+            let originChallenge = URLAuthenticationChallenge(
+                protectionSpace: originSpace,
+                proposedCredential: nil,
+                previousFailureCount: 0,
+                failureResponse: nil,
+                error: nil,
+                sender: sender
+            )
+            var gotOriginDisp: URLSession.AuthChallengeDisposition?
+            var gotOriginCred: URLCredential?
+            authDelegate.urlSession(URLSession.shared, task: dummyTask, didReceive: originChallenge) { disp, cred in
+                gotOriginDisp = disp
+                gotOriginCred = cred
+            }
+            check(gotOriginDisp == .performDefaultHandling && gotOriginCred == nil, "M-03: must never send proxy credentials to origin server challenges")
+        }
+
+        // 13. M-04: DashboardPage error banners & AccountsPage singleNotice mask emails under privacy mode
+        do {
+            func collectStrings(_ v: NSView) -> [String] {
+                var out: [String] = []
+                if let tf = v as? NSTextField { out.append(tf.stringValue) }
+                for sub in v.subviews { out.append(contentsOf: collectStrings(sub)) }
+                return out
+            }
+            let m4State = workRoot.appendingPathComponent("m4-privacy-mask", isDirectory: true)
+            try fm.createDirectory(at: m4State, withIntermediateDirectories: true)
+            let m4Assistant = Assistant(state: m4State)
+            m4Assistant.configuration = try ConfigurationStore(state: m4State)
+            m4Assistant.bridge = BackendBridge(resources: workRoot, state: m4State)
+            let prevMask = m4Assistant.privacyMaskAccounts
+            m4Assistant.setPrivacyMaskAccounts(true)
+            defer { m4Assistant.setPrivacyMaskAccounts(prevMask) }
+
+            let m4Dash = DashboardPage(app: m4Assistant)
+            m4Dash.view.frame = NSRect(x: 0, y: 0, width: 920, height: 760)
+            m4Dash.renderSummary(
+                [
+                    "accountsError": "auth failed for leakdash@example.invalid",
+                    "usageError": "db error for leakusage@example.invalid"
+                ],
+                isStaleFallback: false
+            )
+            m4Dash.view.layoutSubtreeIfNeeded(); pump()
+            let dashJoined = collectStrings(m4Dash.view).joined(separator: "\\n")
+            check(!dashJoined.contains("leakdash@example.invalid") && !dashJoined.contains("leakusage@example.invalid"), "M-04: DashboardPage error banners must not leak raw emails")
+            check(
+                dashJoined.contains(m4Assistant.maskSensitiveText("leakdash@example.invalid")) &&
+                dashJoined.contains(m4Assistant.maskSensitiveText("leakusage@example.invalid")),
+                "M-04: DashboardPage error banners must display masked emails"
+            )
+
+            let prevNotices = m4Assistant.singleAccountRefreshNotices
+            m4Assistant.singleAccountRefreshNotices["a1"] = "retry queued for alice@example.invalid"
+            defer { m4Assistant.singleAccountRefreshNotices = prevNotices }
+            let m4Acc = AccountsPage(app: m4Assistant)
+            m4Acc.view.frame = NSRect(x: 0, y: 0, width: 920, height: 760)
+            m4Acc.fetch([
+                "accounts": [["id": "a1", "email": "alice@example.invalid", "name": "Alice", "subscription_tier": "PRO", "revision": "r1"]],
+                "activeId": "a1"
+            ])
+            m4Acc.view.layoutSubtreeIfNeeded(); pump()
+            let accJoined = collectStrings(m4Acc.view).joined(separator: "\\n")
+            check(!accJoined.contains("alice@example.invalid"), "M-04: AccountsPage singleNotice must mask sensitive emails")
+            check(accJoined.contains(m4Assistant.maskSensitiveText("retry queued for alice@example.invalid")), "M-04: AccountsPage singleNotice must display masked text")
         }
 
         print("NATIVE_CORE_FIXES_ALL_PASSED")

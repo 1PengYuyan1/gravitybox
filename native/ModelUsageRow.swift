@@ -26,7 +26,7 @@ final class ModelUsageRow: NSView {
         costLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let icon = symbol("hexagon", size: 15, color: Design.secondary)
-        if let brand = ModelIcons.brands(for: name).first, let image = ModelIcons.image(brand) {
+        if let brand = ModelIcons.brands(for: copyId).first ?? ModelIcons.brands(for: name).first, let image = ModelIcons.image(brand) {
             icon.image = image
             icon.contentTintColor = ModelIcons.tintColor(for: image)
         }

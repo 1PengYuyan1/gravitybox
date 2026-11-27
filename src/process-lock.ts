@@ -1,6 +1,6 @@
-import { open, lstat, readFile, unlink, link, rename } from 'node:fs/promises';
+import { open, lstat, readFile, readdir, unlink, link, rename } from 'node:fs/promises';
 import { readFileSync, renameSync, unlinkSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
@@ -15,6 +15,45 @@ const WINDOWS_LOCK_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 export type ProcessLease = { release(): Promise<void>; releaseSync(): void };
 
 const statLockFile = (lockPath: string) => (isWindows() ? lstat(lockPath, { bigint: true }) : lstat(lockPath));
+
+const ORPHAN_LOCK_CLEANUP_AGE_MS = 10 * 60_000;
+
+/** Best-effort removal of stale `.orphan-*` and `.rel-*` lock remnants older than `maxAgeMs`. */
+export async function cleanupStaleOrphanLocks(
+  lockPath: string,
+  maxAgeMs = ORPHAN_LOCK_CLEANUP_AGE_MS,
+): Promise<number> {
+  const dir = dirname(lockPath);
+  const lockBase = basename(lockPath);
+  const orphanPrefix = `${lockBase}.orphan-`;
+  const relPrefix = `${lockBase}.rel-`;
+  const now = Date.now();
+  let removed = 0;
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(orphanPrefix) && !name.startsWith(relPrefix)) continue;
+    const candidate = resolve(dir, name);
+    const info = await statLockFile(candidate).catch(() => null);
+    if (!info || !info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser({ uid: Number(info.uid) })) {
+      continue;
+    }
+    if (now - Number(info.mtimeMs) <= maxAgeMs) continue;
+    try {
+      if (isWindows()) {
+        await unlinkWithRetry(candidate, { maxRetries: 2, baseDelayMs: 15 });
+      } else {
+        await unlink(candidate);
+      }
+      removed++;
+    } catch {}
+  }
+  return removed;
+}
 
 /** Same-user exclusive lease. Only a provably dead owner may be reclaimed. */
 export async function acquireProcessLease(path: string, timeoutMs = 15000, busyMessage = bt('lock.busy')): Promise<ProcessLease> {
@@ -38,6 +77,7 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
         finally {await file.close().catch(()=>{});await unlink(temporary).catch(()=>{});}
       }
       const owns = (text: string) => { try { return JSON.parse(text).nonce === nonce; } catch { return false; } };
+      void cleanupStaleOrphanLocks(path).catch(() => {});
       return {
         async release() {
           try {
@@ -116,7 +156,7 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
         let dead = false;
         try { process.kill(pid, 0); } catch (failure) {
           const killCode = (failure as NodeJS.ErrnoException).code;
-          dead = killCode === 'ESRCH' || (isWindows() && killCode === 'EPERM' && Date.now() - Number(info.mtimeMs) > 60_000);
+          dead = killCode === 'ESRCH';
         }
         if (dead) {
           const reclaimPath = path + '.reclaim';

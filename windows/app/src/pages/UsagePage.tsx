@@ -488,11 +488,22 @@ export function UsagePage() {
     effectiveUnpricedCount > 0 ||
     filteredPricingWarnings.length > 0;
 
-  const canExport = Boolean(report) && !loading && !isCustomInvalid && (!isScoped || scopedQueryKey === currentQueryKey);
+  const hasSnapshotId = Boolean(report && (report.snapshotId || report.snapshot_id));
+  const canExport =
+    Boolean(report) &&
+    hasSnapshotId &&
+    !isUnavailable &&
+    !loading &&
+    !isCustomInvalid &&
+    (!isScoped || scopedQueryKey === currentQueryKey);
 
   const handleExport = async () => {
     if (!canExport || !report) return;
-    const defaultName = t('usage.models.export_filename', { period });
+    const periodSlug =
+      period === 'custom' && customStartDate && customEndDate
+        ? `custom-${customStartDate}-to-${customEndDate}`
+        : period;
+    const defaultName = t('usage.models.export_filename', { period: periodSlug });
     const path = await pickSaveJsonPath(t('usage.title'), defaultName);
     if (!path) return;
     try {
@@ -1200,7 +1211,7 @@ export function UsagePage() {
                           flexShrink: 0,
                         }}
                       >
-                        <BrandIcons fallbackName={name} size={16} isDark={isDark} />
+                        <BrandIcons modelId={item.modelId} fallbackName={name} size={16} isDark={isDark} />
                       </div>
                       <div style={{ minWidth: 0 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>

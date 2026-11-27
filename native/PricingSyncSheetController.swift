@@ -1000,7 +1000,10 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             statusIconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
             statusIconView.contentTintColor = accessibleWarningColor()
             titleLabel.stringValue = L10n.t("pricing_sheet.sync_incomplete")
-            subtitleLabel.stringValue = (err?.isEmpty == false) ? L10n.t("pricing_sheet.check_hint", ["error": err!]) : L10n.t("pricing_sheet.remote_unreachable")
+            let safeErr = (err?.isEmpty == false)
+                ? AccountIdentity.maskEmailsInText(err!, masked: AccountIdentity.isPrivacyMaskEnabled)
+                : ""
+            subtitleLabel.stringValue = !safeErr.isEmpty ? L10n.t("pricing_sheet.check_hint", ["error": safeErr]) : L10n.t("pricing_sheet.remote_unreachable")
             subtitleLabel.isHidden = false
             summaryPill.tint = accessibleWarningColor()
         }

@@ -76,6 +76,16 @@ pub fn hide_tray_window(app: &AppHandle) {
     }
 }
 
+pub fn ensure_tray_visible_and_focused(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("tray") {
+        mark_tray_shown_now();
+        if !win.is_visible().unwrap_or(false) {
+            let _ = win.show();
+        }
+        let _ = win.set_focus();
+    }
+}
+
 #[cfg(windows)]
 fn get_cursor_pos() -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;

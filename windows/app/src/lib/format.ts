@@ -390,14 +390,17 @@ export function formatAccountOptionLabel(
   const rawEmail = (opt.email ?? '').trim();
   const rawName = (opt.name ?? '').trim();
   if (!masked) {
-    return rawLabel || rawEmail || opt.id;
+    return rawLabel || rawEmail || rawName || opt.id;
   }
   if (rawName && rawEmail && rawName.toLowerCase() !== rawEmail.toLowerCase()) {
     return `${maskDisplayName(rawName)} (${maskEmail(rawEmail)})`;
   }
   if (rawEmail) return maskEmail(rawEmail);
-  if (rawLabel) return maskDisplayName(rawLabel);
-  return opt.id;
+  if (rawName) return maskDisplayName(rawName);
+  if (rawLabel) {
+    return rawLabel.includes('@') ? maskEmailsInText(rawLabel, [], true) : maskDisplayName(rawLabel);
+  }
+  return opt.id.includes('@') ? maskEmail(opt.id) : maskDisplayName(opt.id);
 }
 
 function escapeRegExp(str: string): string {

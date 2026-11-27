@@ -16,6 +16,15 @@ function terminateWorkerSafely(worker: Worker): Promise<number | undefined> {
   return worker.terminate().catch(() => undefined);
 }
 
+/** Terminate all idle pooled SQLite read workers and clear their keepalive timers. */
+export async function closeSqliteReadPool(): Promise<void> {
+  const entries = idleWorkers.splice(0, idleWorkers.length);
+  for (const entry of entries) {
+    entry.cleanup();
+  }
+  await Promise.allSettled(entries.map((entry) => terminateWorkerSafely(entry.worker)));
+}
+
 function acquirePooledWorker(path: string): Worker {
   while (idleWorkers.length > 0) {
     const entry = idleWorkers.pop()!;

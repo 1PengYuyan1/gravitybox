@@ -24,10 +24,24 @@ use windows_sys::Win32::System::Threading::{
     OpenProcess, PEB, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE, PROCESS_VM_READ, QueryFullProcessImageNameW, TerminateProcess,
 };
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
     WM_CLOSE,
 };
+
+const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH_NT: i32 = 0xC000_0004u32 as i32;
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(
+        system_information_class: i32,
+        system_information: *mut c_void,
+        system_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
 
 use crate::error::HelperError;
 use crate::util::{
@@ -677,6 +691,97 @@ fn should_fail_on_access_denied(prefixes: &[String], err: u32, exe_name: &str) -
     blocked_core || blocked_scoped
 }
 
+fn snapshot_process_sessions() -> HashMap<u32, u32> {
+    let mut map = HashMap::new();
+    let mut cap_words = (64 * 1024usize).div_ceil(size_of::<usize>());
+    let max_words = (16 * 1024 * 1024usize).div_ceil(size_of::<usize>());
+
+    for _ in 0..8 {
+        let mut buf: Vec<usize> = vec![0; cap_words];
+        let byte_cap = (buf.len() * size_of::<usize>()).min(u32::MAX as usize) as u32;
+        let mut return_length: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION_CLASS,
+                buf.as_mut_ptr() as *mut c_void,
+                byte_cap,
+                &mut return_length,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH_NT {
+            let needed = (return_length as usize)
+                .max(buf.len() * size_of::<usize>() * 2)
+                .saturating_add(16 * 1024);
+            let next_words = needed.div_ceil(size_of::<usize>()).min(max_words);
+            if next_words <= cap_words {
+                break;
+            }
+            cap_words = next_words;
+            continue;
+        }
+        if status < 0 {
+            return map;
+        }
+
+        let valid_bytes = if return_length > 0 && (return_length as usize) <= byte_cap as usize {
+            return_length as usize
+        } else {
+            byte_cap as usize
+        };
+        let base_ptr = buf.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        while offset.saturating_add(size_of::<SYSTEM_PROCESS_INFORMATION>()) <= valid_bytes {
+            let info = unsafe {
+                std::ptr::read_unaligned(
+                    base_ptr.add(offset) as *const SYSTEM_PROCESS_INFORMATION,
+                )
+            };
+            let pid_raw = info.UniqueProcessId as usize;
+            if let Ok(pid) = u32::try_from(pid_raw) {
+                if pid != 0 {
+                    map.insert(pid, info.SessionId);
+                }
+            }
+            if info.NextEntryOffset == 0 {
+                break;
+            }
+            let step = info.NextEntryOffset as usize;
+            if step < size_of::<SYSTEM_PROCESS_INFORMATION>()
+                || offset.saturating_add(step) > valid_bytes
+            {
+                break;
+            }
+            offset += step;
+        }
+        return map;
+    }
+
+    map
+}
+
+fn is_other_session(
+    process_sessions: &HashMap<u32, u32>,
+    current_session_id: Option<u32>,
+    pid: u32,
+) -> bool {
+    match (current_session_id, process_sessions.get(&pid).copied()) {
+        (Some(self_session), Some(proc_session)) => proc_session != self_session,
+        _ => false,
+    }
+}
+
+fn should_fail_on_access_denied_for_session(
+    prefixes: &[String],
+    err: u32,
+    exe_name: &str,
+    other_session: bool,
+) -> bool {
+    if other_session {
+        return false;
+    }
+    should_fail_on_access_denied(prefixes, err, exe_name)
+}
+
 fn classify_app_process_role(
     pid: u32,
     exe_path: &str,
@@ -728,6 +833,10 @@ fn classify_app_process_role(
 
 pub fn app_processes(prefixes: &[String]) -> Result<AppProcessesResponse, HelperError> {
     let entries = snapshot_processes()?;
+    let process_sessions = snapshot_process_sessions();
+    let current_session_id = process_sessions.get(&std::process::id()).copied();
+    let self_user = TokenUserBuffer::from_current_process().ok();
+    let self_sid = self_user.as_ref().and_then(|user| user.sid_ptr());
     let mut parent_map: HashMap<u32, u32> = HashMap::with_capacity(entries.len());
     let mut exe_name_map: HashMap<u32, String> = HashMap::with_capacity(entries.len());
     for entry in &entries {
@@ -743,10 +852,19 @@ pub fn app_processes(prefixes: &[String]) -> Result<AppProcessesResponse, Helper
         if pid == 0 {
             continue;
         }
+        let other_session = is_other_session(&process_sessions, current_session_id, pid);
+        if other_session {
+            continue;
+        }
         let (handle, has_vm_read) = match open_process_for_inspect_checked(pid) {
             Ok(pair) => pair,
             Err(err) => {
-                if should_fail_on_access_denied(prefixes, err, &entry.exe_name) {
+                if should_fail_on_access_denied_for_session(
+                    prefixes,
+                    err,
+                    &entry.exe_name,
+                    other_session,
+                ) {
                     return Err(HelperError::new(
                         "ACCESS_DENIED",
                         format!("access denied opening matching process pid {pid} ({})", entry.exe_name),
@@ -755,6 +873,11 @@ pub fn app_processes(prefixes: &[String]) -> Result<AppProcessesResponse, Helper
                 continue;
             }
         };
+        if let Some(sid_ptr) = self_sid {
+            if !process_has_same_user_sid(handle.as_raw(), sid_ptr) {
+                continue;
+            }
+        }
         let Some(exe_path) = query_process_exe_path(handle.as_raw()) else {
             continue;
         };
@@ -931,6 +1054,8 @@ fn find_matching_processes(
 ) -> Result<Vec<MatchedProcess>, HelperError> {
     let self_pid = std::process::id();
     let entries = snapshot_processes()?;
+    let process_sessions = snapshot_process_sessions();
+    let current_session_id = process_sessions.get(&self_pid).copied();
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
 
@@ -939,11 +1064,18 @@ fn find_matching_processes(
         if pid == 0 || pid == self_pid || !seen.insert(pid) {
             continue;
         }
+        let other_session = is_other_session(&process_sessions, current_session_id, pid);
+        if other_session {
+            continue;
+        }
         let handle = match OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) {
             Some(h) => h,
             None => {
                 let err = unsafe { GetLastError() };
-                if err == ERROR_ACCESS_DENIED && is_antigravity_related_exe_name(&entry.exe_name) {
+                if !other_session
+                    && err == ERROR_ACCESS_DENIED
+                    && is_antigravity_related_exe_name(&entry.exe_name)
+                {
                     return Err(HelperError::new(
                         "ACCESS_DENIED",
                         format!("access denied opening matching process pid {pid} ({})", entry.exe_name),
@@ -1944,5 +2076,46 @@ mod tests {
         .expect("1000ms timeout must reach stage 2/3");
         assert!(res_short.ok && res_short.closed);
         assert_eq!(res_short.reason.as_deref(), Some("background_terminated"));
+    }
+
+    #[test]
+    fn session_filter_skips_other_sessions_but_fails_closed_for_same_or_unknown_session() {
+        let mut sessions = HashMap::new();
+        sessions.insert(100, 1);
+        sessions.insert(200, 1);
+        sessions.insert(300, 2);
+
+        assert!(!is_other_session(&sessions, Some(1), 200));
+        assert!(is_other_session(&sessions, Some(1), 300));
+        assert!(!is_other_session(&sessions, Some(1), 999));
+        assert!(!is_other_session(&sessions, None, 300));
+
+        assert!(!should_fail_on_access_denied_for_session(
+            &[],
+            ERROR_ACCESS_DENIED,
+            "Antigravity.exe",
+            true
+        ));
+        assert!(should_fail_on_access_denied_for_session(
+            &[],
+            ERROR_ACCESS_DENIED,
+            "Antigravity.exe",
+            false
+        ));
+        assert!(should_fail_on_access_denied_for_session(
+            &[],
+            ERROR_ACCESS_DENIED,
+            "language_server_windows_x64.exe",
+            false
+        ));
+    }
+
+    #[test]
+    fn snapshot_process_sessions_records_current_process() {
+        let sessions = snapshot_process_sessions();
+        assert!(
+            sessions.contains_key(&std::process::id()),
+            "expected NtQuerySystemInformation to include current test pid"
+        );
     }
 }

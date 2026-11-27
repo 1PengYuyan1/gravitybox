@@ -682,5 +682,35 @@ test('P0-03 & P1-09: 首次切号/双 CLI 不同账号恢复、外部重登冲�
   }
 });
 
+test('P1-01: DatabaseTransaction 跨管道块读取超长多字节 UTF-8 不产生解码损坏', async () => {
+  const env = await setupSandbox();
+  try {
+    const chunk = '中文状态🚀测试';
+    const largeUtf8 = 'x' + chunk.repeat(4500);
+    const dbConn = new DatabaseSync(env.db);
+    try {
+      dbConn.prepare('INSERT INTO ItemTable(key, value) VALUES(?, ?)').run(
+        'antigravityUnifiedStateSync.userStatus',
+        largeUtf8
+      );
+    } finally {
+      dbConn.close();
+    }
+
+    const tx = new DatabaseTransaction(env.db);
+    try {
+      await tx.begin();
+      const rows = await tx.rows();
+      await tx.finish(false);
+      assert.equal(rows['antigravityUnifiedStateSync.userStatus'], largeUtf8);
+      assert.equal(rows['antigravityUnifiedStateSync.userStatus'].includes('\uFFFD'), false);
+    } finally {
+      await tx.close();
+    }
+  } finally {
+    await rm(env.root, { recursive: true, force: true });
+  }
+});
+
 
 

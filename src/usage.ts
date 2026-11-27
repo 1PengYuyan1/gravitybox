@@ -26,7 +26,9 @@ import {
   type ApiPricingEntry,
   type ApiPricingInterval,
 } from './pricing.js';
+import { getModelMappingEpoch } from './model-catalog.js';
 import {
+  hasUnresolvedModelName,
   isFileCacheEntryReusable,
   ledgerEventsEqual,
   normalizeEventEnvironment,
@@ -114,6 +116,7 @@ export class UsageStatsManager {
   private scanAbort?: AbortController;
   private fileCache = new Map<string, FileCacheEntry>();
   private totalCachedEvents = 0;
+  private lastScanMappingEpoch = getModelMappingEpoch();
 
   private persistCachePath?: string;
   private persistLoaded = false;
@@ -565,7 +568,7 @@ export class UsageStatsManager {
       const raw = JSON.parse(await readFile(this.persistCachePath, 'utf8'));
       if (raw && raw.version === 3 && typeof raw.entries === 'object' && raw.entries !== null) {
         for (const [k, v] of Object.entries(raw.entries as Record<string, any>)) {
-          if (v && typeof v.mtimeMs === 'number' && typeof v.size === 'number' && Array.isArray(v.events) && v.events.every((e: GenerationEvent) => typeof e.event_key === 'string' && !/\borchestrator\b|^gemini-flash-worker|^MODEL_PLACEHOLDER_M\d+$|^Gemini\s+Flash$/i.test(e.model)) && isFileCacheEntryReusable(v) && !this.fileCache.has(k)) {
+          if (v && typeof v.mtimeMs === 'number' && typeof v.size === 'number' && Array.isArray(v.events) && v.events.every((e: GenerationEvent) => typeof e.event_key === 'string' && !hasUnresolvedModelName(e.model)) && isFileCacheEntryReusable(v) && !this.fileCache.has(k)) {
             this.setFileCacheEntry(k, {
               ...v,
               skippedLargeRecords: Number.isFinite(v.skippedLargeRecords) ? Number(v.skippedLargeRecords) : 0,
@@ -581,7 +584,7 @@ export class UsageStatsManager {
     this.fileCacheDirty = false;
     const entries: Record<string, any> = {};
     for (const [k, v] of this.fileCache.entries()) {
-      if (isFileCacheEntryReusable(v)) entries[k] = v;
+      if (isFileCacheEntryReusable(v) && !v.events.some(e => hasUnresolvedModelName(e.model))) entries[k] = v;
     }
     const targetPath = this.persistCachePath;
     this.persistSaveChain = this.persistSaveChain
@@ -1437,6 +1440,53 @@ export class UsageStatsManager {
   }
 
   /**
+   * Evict in-memory fileCache entries containing unresolved placeholder/orchestrator models so
+   * newly observed IDE or remote model mappings re-resolve historical sessions without restarting.
+   */
+  public invalidateUnresolvedModelCache(): number {
+    let invalidated = 0;
+    for (const [dbPath, entry] of [...this.fileCache.entries()]) {
+      const hasStaleModel = entry.events.some(
+        (ev) => hasUnresolvedModelName(ev.model) || resolveDatabaseModelFullName(ev.model, null) !== ev.model
+      );
+      if (!hasStaleModel) continue;
+      this.fileCache.delete(dbPath);
+      this.totalCachedEvents = Math.max(0, this.totalCachedEvents - entry.events.length);
+      invalidated++;
+    }
+    if (invalidated > 0) {
+      this.fileCacheDirty = true;
+      this.clearSummaryCache();
+      this.lastLargeLedgerScanAtMs = 0;
+      this.lastLargeLedgerScanMeta = null;
+    }
+    return invalidated;
+  }
+
+  /** Drain in-flight ledger/cache persistence queues and close the SQLite ledger worker on shutdown. */
+  async shutdown(timeoutMs = 3000): Promise<void> {
+    const waitMs = Math.max(0, Math.floor(timeoutMs));
+    this.cancelRead();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([
+          this.ledgerSaveQueue.catch(() => {}),
+          this.persistSaveChain.catch(() => {}),
+          this.pricingMutation ? this.pricingMutation.catch(() => {}) : Promise.resolve(),
+        ]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    await this.ledger.close(Math.min(2000, waitMs)).catch(() => {});
+  }
+
+  /**
    * 在存储维护将非活跃 Subagent / 孤儿会话 .db 移入废纸篓前，
    * 先将其中的 Token 生成事件与锁定费率固化至 GravityBox 本地归档账本，确保历史账单零丢失。
    */
@@ -1952,7 +2002,7 @@ export class UsageStatsManager {
     const end = new Date(summary.generated_at*1000); end.setHours(24,0,0,0);
     const upper = period === 'custom' && effectiveCustomRange ? effectiveCustomRange.endExclusiveSec : (end.getTime()/1000);
     const matcher = createModelQueryMatcher(query);
-    let events = snapshot.events.filter(e => (period === 'all' || (e.timestamp_seconds >= cutoff && e.timestamp_seconds < upper)) && matcher(e.model));
+    let events = snapshot.events.filter(e => (period === 'all' || (e.timestamp_seconds >= cutoff && e.timestamp_seconds < upper)) && matcher(e.model, e.thinking_effort));
     if (effectiveAccountId === 'unattributed') {
       events = events.filter(e => !e.account_id && !e.account_email);
     } else if (effectiveAccountId && effectiveAccountId !== 'all') {
@@ -2061,6 +2111,14 @@ export class UsageStatsManager {
     try{return await work;}finally{clearTimeout(timer);if(this.inFlight===work){this.inFlight=undefined;this.scanAbort=undefined;this.inFlightForced=false;this.inFlightAccountKey='all';this.inFlightEnvironmentKey='all';this.inFlightCustomRangeKey='';}}
   }
   private async collectUsage(forceRefresh: boolean, signal: AbortSignal, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
+    const currentMappingEpoch = getModelMappingEpoch();
+    if (currentMappingEpoch !== this.lastScanMappingEpoch) {
+      this.lastScanMappingEpoch = currentMappingEpoch;
+      this.invalidateUnresolvedModelCache();
+      this.clearSummaryCache();
+      this.lastLargeLedgerScanAtMs = 0;
+      this.lastLargeLedgerScanMeta = null;
+    }
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
     const customKey = customRange ? `${customRange.startDate}:${customRange.endDate}` : '';

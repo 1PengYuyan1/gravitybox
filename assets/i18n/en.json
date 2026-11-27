@@ -816,6 +816,7 @@
     "maintenance.simple.undo_done_title": "Last cleanup restored ({time})",
     "maintenance.simple.btn_undo": "Undo Last Cleanup",
     "maintenance.simple.btn_show_finder": "Show in Finder",
+    "maintenance.simple.btn_show_finder.win": "Show in File Explorer",
     "maintenance.simple.confirm_running_title": "Restart Antigravity to free {size}?",
     "maintenance.simple.confirm_running_body": "Antigravity will close briefly for safe cleanup and reopen automatically. Sign-ins, chats, and billing stay intact.",
     "maintenance.simple.confirm_restart_and_clean": "Restart & Clean",

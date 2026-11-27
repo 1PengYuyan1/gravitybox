@@ -262,6 +262,7 @@ export interface LedgerSnapshot {
     rateRevision: number;
     snapshotId?: string;
     customRange?: CustomDateRange;
+    liveFiles?: string[];
 }
 function period(): TokenUsagePeriod {
     return {
@@ -919,6 +920,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         environmentId: selectedEnvId,
         rateRevision,
         ...(customRange ? { customRange } : {}),
+        ...(liveFileSet && liveFileSet.size > 0 ? { liveFiles: [...liveFileSet].sort() } : {}),
     };
     const tzOffset = today.getTimezoneOffset();
     const customHashPart = customRange ? [`custom:${customRange.startDate}:${customRange.endDate}`] : [];
@@ -947,16 +949,51 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         databases_scanned: 0, generations_scanned: 0, skipped_large_records: 0, generated_at: now, snapshot_id: hash,
         availability: unknownCount ? 'partial' : 'complete', ledger_snapshot: snapshot, healed_unpriced_count: healedUnpricedCount };
 }
-export function createModelQueryMatcher(rawQuery: string): (candidate: string) => boolean {
-    const qLower = rawQuery.trim().toLowerCase();
+function parseModelQueryEffort(rawQuery: string): {
+    qLower: string;
+    qNorm: string;
+    qCleanNorm: string;
+    standaloneEffort?: ThinkingEffortLevel;
+    explicitEffort?: ThinkingEffortLevel;
+} {
+    const qTrim = rawQuery.trim();
+    const qLower = qTrim.toLowerCase();
     const qNorm = qLower ? normalizeModelId(rawQuery) : '';
     const qCleanNorm = qNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
-    return (candidate: string): boolean => {
+    const standaloneEffort = qTrim ? normalizeThinkingEffort(qTrim) : undefined;
+    const explicitEffort = !standaloneEffort && qTrim ? extractThinkingEffort(qTrim) : undefined;
+    return { qLower, qNorm, qCleanNorm, standaloneEffort, explicitEffort };
+}
+
+export function createModelQueryMatcher(rawQuery: string): (candidate: string, candidateEffort?: string | null) => boolean {
+    const { qLower, qNorm, qCleanNorm, standaloneEffort, explicitEffort } = parseModelQueryEffort(rawQuery);
+    return (candidate: string, candidateEffort?: string | null): boolean => {
         if (!qLower) return true;
         const candLower = candidate.toLowerCase();
         const resolvedLower = resolveDatabaseModelFullName(candidate, null).toLowerCase();
         const candNorm = normalizeModelId(candidate);
         const resolvedNorm = normalizeModelId(resolvedLower);
+        const candEffort = normalizeThinkingEffort(candidateEffort) ?? extractThinkingEffort(candidate);
+
+        if (standaloneEffort) {
+            if (candEffort === standaloneEffort) return true;
+            return candLower.includes(qLower) || resolvedLower.includes(qLower);
+        }
+
+        if (explicitEffort) {
+            if (candEffort !== explicitEffort) return false;
+            const candBaseNorm = candNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
+            const resolvedBaseNorm = resolvedNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
+            const baseTarget = qCleanNorm || qNorm;
+            if (!baseTarget) return true;
+            return (
+                candBaseNorm.includes(baseTarget) ||
+                resolvedBaseNorm.includes(baseTarget) ||
+                candNorm.includes(qNorm) ||
+                resolvedNorm.includes(qNorm)
+            );
+        }
+
         if (candLower.includes(qLower) || resolvedLower.includes(qLower)) return true;
         if (qNorm && (candNorm.includes(qNorm) || resolvedNorm.includes(qNorm))) return true;
         if (qCleanNorm && (candNorm.includes(qCleanNorm) || resolvedNorm.includes(qCleanNorm))) return true;
@@ -974,6 +1011,7 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     accountId?: string;
     environmentId?: string;
     customRange?: CustomDateRange;
+    liveFiles?: string[];
 }) {
     const { snapshot } = options;
     if (!snapshot.snapshotId || !db.prepare('SELECT 1 AS pinned FROM snapshot_pins WHERE snapshot_id=? AND expires>=?').get(snapshot.snapshotId, Date.now()))
@@ -1006,40 +1044,76 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     const end = new Date(snapshot.generatedAt * 1000);
     end.setHours(24, 0, 0, 0);
     const rawQuery = options.query ?? '';
-    const qLower = rawQuery.trim().toLowerCase();
-    const qNorm = qLower ? normalizeModelId(rawQuery) : '';
-    const qCleanNorm = qNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
+    const { qLower, qCleanNorm, standaloneEffort, explicitEffort } = parseModelQueryEffort(rawQuery);
     const modelMatchesQuery = createModelQueryMatcher(rawQuery);
     const aliasMatchSet = new Set<string>();
+    const exactModelEffortPairs: Array<{ modelLower: string; effortLower: string }> = [];
+    const exactPairSeen = new Set<string>();
     if (qLower) {
-        for (const candidate of [...getEffectiveModelAliasKeys(), ...Object.keys(DEFAULT_API_PRICES)]) {
-            if (modelMatchesQuery(candidate)) {
-                aliasMatchSet.add(candidate.toLowerCase());
-                aliasMatchSet.add(resolveDatabaseModelFullName(candidate, null).toLowerCase());
-                const norm = normalizeModelId(candidate);
-                if (norm) aliasMatchSet.add(norm);
+        if (!explicitEffort) {
+            for (const candidate of [...getEffectiveModelAliasKeys(), ...Object.keys(DEFAULT_API_PRICES)]) {
+                if (modelMatchesQuery(candidate)) {
+                    aliasMatchSet.add(candidate.toLowerCase());
+                    aliasMatchSet.add(resolveDatabaseModelFullName(candidate, null).toLowerCase());
+                    const norm = normalizeModelId(candidate);
+                    if (norm) aliasMatchSet.add(norm);
+                }
+            }
+            if (modelMatchesQuery('未知模型') || modelMatchesQuery('Unknown Model')) {
+                aliasMatchSet.add('未知模型');
+                aliasMatchSet.add('unknown model');
             }
         }
-        if (modelMatchesQuery('未知模型') || modelMatchesQuery('Unknown Model')) {
-            aliasMatchSet.add('未知模型');
-            aliasMatchSet.add('unknown model');
-        }
-        for (const row of db.prepare("SELECT DISTINCT json_extract(payload,'$.model') AS m FROM event_revisions WHERE seq<=?").all(snapshot.revision)) {
-            if (typeof row.m === 'string' && row.m && modelMatchesQuery(row.m)) {
+        for (const row of db.prepare("SELECT DISTINCT json_extract(payload,'$.model') AS m, COALESCE(json_extract(payload,'$.thinking_effort'), '') AS eff FROM event_revisions WHERE seq<=?").all(snapshot.revision)) {
+            if (typeof row.m !== 'string' || !row.m) continue;
+            const rawEff = typeof row.eff === 'string' ? row.eff : '';
+            if (!modelMatchesQuery(row.m, rawEff || undefined)) continue;
+            if (explicitEffort) {
+                const pairKey = `${row.m.toLowerCase()}\0${rawEff.toLowerCase()}`;
+                if (!exactPairSeen.has(pairKey) && exactModelEffortPairs.length < 500) {
+                    exactPairSeen.add(pairKey);
+                    exactModelEffortPairs.push({ modelLower: row.m.toLowerCase(), effortLower: rawEff.toLowerCase() });
+                }
+            } else if (aliasMatchSet.size < 500) {
                 aliasMatchSet.add(row.m.toLowerCase());
-                if (aliasMatchSet.size >= 500) break;
             }
         }
     }
     const aliasMatches = [...aliasMatchSet];
     const likePatterns = ['%' + rawQuery.replace(/[\\%_]/g, '\\$&') + '%'];
-    if (qCleanNorm && qCleanNorm !== qLower) {
+    if (!explicitEffort && qCleanNorm && qCleanNorm !== qLower) {
         likePatterns.push('%' + qCleanNorm.replace(/[\\%_]/g, '\\$&') + '%');
     }
     const likeClauses = likePatterns.map(() => "json_extract(r.payload,'$.model') LIKE ? ESCAPE '\\'").join(' OR ');
-    const modelClause = aliasMatches.length > 0
-        ? `(${likeClauses} OR lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')}))`
-        : `(${likeClauses})`;
+    let modelClause: string;
+    const modelClauseParams: Array<string | number> = [];
+    if (explicitEffort) {
+        if (exactModelEffortPairs.length === 0) {
+            modelClause = '1=0';
+        } else {
+            modelClause = `(${exactModelEffortPairs.map(() => "(lower(json_extract(r.payload,'$.model'))=? AND lower(COALESCE(json_extract(r.payload,'$.thinking_effort'),''))=?)").join(' OR ')})`;
+            for (const pair of exactModelEffortPairs) {
+                modelClauseParams.push(pair.modelLower, pair.effortLower);
+            }
+        }
+    } else {
+        const parts = [likeClauses];
+        modelClauseParams.push(...likePatterns);
+        if (aliasMatches.length > 0) {
+            parts.push(`lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')})`);
+            modelClauseParams.push(...aliasMatches);
+        }
+        if (standaloneEffort) {
+            parts.push("lower(COALESCE(json_extract(r.payload,'$.thinking_effort'),''))=?");
+            modelClauseParams.push(standaloneEffort);
+        }
+        modelClause = `(${parts.join(' OR ')})`;
+    }
+    const effectiveLiveFiles = [...new Set(
+        (options.liveFiles ?? snapshot.liveFiles ?? []).filter(
+            (f): f is string => typeof f === 'string' && f.trim().length > 0
+        )
+    )];
     const conditions = [
         'r.seq<=?',
         'NOT EXISTS(SELECT 1 FROM event_revisions n WHERE n.event_key=r.event_key AND n.seq>r.seq AND n.seq<=?)',
@@ -1050,9 +1124,14 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     const params: Array<string | number> = [
         snapshot.revision,
         snapshot.revision,
-        ...likePatterns,
-        ...aliasMatches,
+        ...modelClauseParams,
     ];
+    if (effectiveLiveFiles.length > 0) {
+        conditions.push(
+            `(NULLIF(COALESCE(json_extract(r.payload,'$.source_id'),''),'') IS NOT NULL OR COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN (${effectiveLiveFiles.map(() => '?').join(',')}))`
+        );
+        params.push(...effectiveLiveFiles);
+    }
     if (options.period === 'custom' && effectiveCustomRange) {
         conditions.push('r.timestamp>=? AND r.timestamp<?');
         params.push(effectiveCustomRange.startSec, effectiveCustomRange.endExclusiveSec);

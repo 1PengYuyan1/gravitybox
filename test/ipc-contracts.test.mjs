@@ -706,4 +706,63 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('B-02: stop 命令先排空账本与读池并先回包后释放 backend.lock，立即同目录重启无锁竞争', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-ipc-stop-drain-'));
+  await mkdir(join(dir, '词典'), { recursive: true });
+  await mkdir(join(dir, 'profile'), { recursive: true });
+  await mkdir(join(dir, 'home'), { recursive: true });
+  await mkdir(join(dir, 'appsupport'), { recursive: true });
+  await mkdir(join(dir, 'gemini'), { recursive: true });
+  const { existsSync } = await import('node:fs');
+  const spawnStopFixture = async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../dist/main.js', import.meta.url)),
+        '--state-dir', dir,
+        '--app', '/nonexistent',
+        '--profile', join(dir, 'profile'),
+        '--gemini-dir', join(dir, 'gemini'),
+        '--home-dir', join(dir, 'home'),
+        '--app-support-dir', join(dir, 'appsupport'),
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false' } }
+    );
+    let stderr = '';
+    child.stderr.on('data', (bytes) => { stderr += String(bytes); });
+    await until(async () => {
+      try {
+        return (await rpc(dir, { command: 'status', includeTasks: false })).ok;
+      } catch {
+        return false;
+      }
+    }, 15000);
+    return { child, stderr: () => stderr };
+  };
+  let first = null;
+  let second = null;
+  try {
+    first = await spawnStopFixture();
+    const usageRes = await rpc(dir, { command: 'usage_summary', period: 'today' });
+    assert.equal(usageRes.ok, true);
+    const stopRes = await rpc(dir, { command: 'stop' });
+    assert.equal(stopRes.ok, true);
+    await until(async () => first.child.exitCode !== null, 10000);
+    assert.equal(first.child.exitCode, 0);
+    assert.equal(first.stderr(), '');
+    assert.equal(existsSync(join(dir, 'usage-ledger-v2.sqlite.lock')), false);
+
+    second = await spawnStopFixture();
+    const statusRes = await rpc(dir, { command: 'status', includeTasks: false });
+    assert.equal(statusRes.ok, true);
+    assert.equal(second.stderr(), '');
+    await rpc(dir, { command: 'stop' });
+    await until(async () => second.child.exitCode === 0, 10000);
+  } finally {
+    if (first?.child) await stopBackendChild(first.child);
+    if (second?.child) await stopBackendChild(second.child);
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
 });

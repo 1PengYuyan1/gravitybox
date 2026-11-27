@@ -224,4 +224,36 @@ export class UsageLedger {
         }
         return this.request('save', eventList, options);
     }
+
+    /** Drain queued ledger mutations up to `timeoutMs` and terminate the worker cleanly. */
+    async close(timeoutMs = 3000): Promise<void> {
+        const waitMs = Math.max(0, Math.floor(timeoutMs));
+        let queueTimer: NodeJS.Timeout | undefined;
+        try {
+            await Promise.race([
+                this.workerQueue.catch(() => {}),
+                new Promise<void>((resolve) => {
+                    queueTimer = setTimeout(resolve, waitMs);
+                    queueTimer.unref?.();
+                }),
+            ]);
+        } finally {
+            if (queueTimer) clearTimeout(queueTimer);
+        }
+        this.destroyWorker();
+        if (this.pendingTerminate) {
+            let termTimer: NodeJS.Timeout | undefined;
+            try {
+                await Promise.race([
+                    this.pendingTerminate.catch(() => {}),
+                    new Promise<void>((resolve) => {
+                        termTimer = setTimeout(resolve, Math.min(1000, waitMs));
+                        termTimer.unref?.();
+                    }),
+                ]);
+            } finally {
+                if (termTimer) clearTimeout(termTimer);
+            }
+        }
+    }
 }

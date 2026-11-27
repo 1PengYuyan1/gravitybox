@@ -297,7 +297,8 @@ final class UsageEventCard: NSView {
         let stamp = doubleVal(event,"timestamp_seconds")
         timeLabel.stringValue = stamp > 0 ? Self.dateFormat.string(from:Date(timeIntervalSince1970:stamp)) : L10n.t("usage_event.time_unknown")
         inputLabel.stringValue = InterfaceText.formatInteger(intVal(event, "input_tokens")); outputLabel.stringValue = InterfaceText.formatInteger(intVal(event, "output_tokens")); cacheLabel.stringValue = InterfaceText.formatInteger(intVal(event, "cached_tokens")); cacheWriteLabel.stringValue = InterfaceText.formatInteger(intVal(event, "cache_write_tokens"))
-        if let brand = ModelIcons.brands(for:model).first,let image = ModelIcons.image(brand) { modelIcon.image = image; modelIcon.contentTintColor = ModelIcons.tintColor(for: image) }
+        let iconBrand = rawModelId.flatMap { ModelIcons.brands(for: $0).first } ?? ModelIcons.brands(for: model).first
+        if let brand = iconBrand, let image = ModelIcons.image(brand) { modelIcon.image = image; modelIcon.contentTintColor = ModelIcons.tintColor(for: image) }
         else { modelIcon.image = NSImage(systemSymbolName:"hexagon",accessibilityDescription:nil); modelIcon.contentTintColor = Design.secondary }
 
         let rawEnvKind = ((event["environment_kind"] as? String) ?? (event["environmentKind"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

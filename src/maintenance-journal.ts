@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, rename, readFile, readdir, open } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { atomicJson } from './files.js';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows } from './platform/index.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser } from './platform/index.js';
 export interface JournalMove {
     from: string;
     to: string;
@@ -27,11 +27,7 @@ const SAMPLE_CHUNK_BYTES = 64 * 1024;
 const MAX_DIR_FINGERPRINT_ENTRIES = 5000;
 
 async function defaultMovePath(from: string, to: string): Promise<void> {
-    if (isWindows()) {
-        await atomicRenameWithRetry(from, to, { allowCrossDevice: true });
-    } else {
-        await rename(from, to);
-    }
+    await atomicRenameWithRetry(from, to, { allowCrossDevice: true });
 }
 
 async function hashFileContent(filePath: string, size: number): Promise<string> {
@@ -127,7 +123,7 @@ async function computePathFingerprint(targetPath: string): Promise<{ size: numbe
 
 async function identity(path: string): Promise<string | null> {
     try {
-        const stat = await (isWindows() ? lstat(path, { bigint: true }) : lstat(path));
+        const stat = await (process.platform === 'win32' ? lstat(path, { bigint: true }) : lstat(path));
         if (stat.isSymbolicLink())
             throw Error(bt('maintenance.journal.err.symlink'));
         return `${stat.dev}:${stat.ino}`;

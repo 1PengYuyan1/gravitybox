@@ -15,6 +15,8 @@
   const normalize = s => s.replace(/\s+/g, ' ').trim();
   const nodeSlots = new WeakMap();
   let settingsPaneCache = null;
+  let settingsLookupDirty = true;
+  let settingsLookupHref = '';
   function settingsDialogRoot(el) {
     const root=el?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]');
     if(!root)return null;
@@ -23,16 +25,27 @@
     return hasHeader?root:null;
   }
   function systemSettingsPane() {
-    const query=new URL(location.href).searchParams;
+    const href = location.href;
+    if (href !== settingsLookupHref) {
+      settingsLookupHref = href;
+      settingsLookupDirty = true;
+    }
+    if (!settingsPaneCache && !settingsLookupDirty) {
+      return null;
+    }
+    const query=new URL(href).searchParams;
     const screen=query.get('settingsScreen');
-    if(screen&&!SETTINGS_SCREEN_RE.test(screen)){settingsPaneCache=null;return null;}
+    if(screen&&!SETTINGS_SCREEN_RE.test(screen)){settingsPaneCache=null;settingsLookupDirty=false;return null;}
     const cached = settingsPaneCache;
     // React can mount before updating the URL, and retain the dialog during its exit animation.
     // A validated, connected pane remains the same scope until it is replaced or detached.
     if(cached&&cached.path===location.pathname&&(!screen||screen===cached.screen)
       &&cached.root.isConnected&&cached.pane.isConnected&&cached.heading.isConnected
       &&cached.root.contains(cached.header)&&cached.pane.contains(cached.heading)&&!cached.pane.contains(cached.header))return cached.pane;
+    if (cached) settingsLookupDirty = true;
     settingsPaneCache=null;
+    if (!settingsLookupDirty) return null;
+    settingsLookupDirty = false;
     const clean=e=>(e?.textContent||'').replace(/\s+/g,' ').trim();
     const rawLabel=e=>normalize(originalText(e))||clean(e);
     const isNavMatch=e=>{const raw=rawLabel(e).toLowerCase(),cur=clean(e).toLowerCase();return SETTINGS_NAV_SET.has(raw)||SETTINGS_NAV_SET.has(cur);};
@@ -3386,7 +3399,12 @@
           pending.add(node);
           hasAdded = true;
         }
-        if (mutation.removedNodes.length) reconcileRequested = true;
+        if (mutation.removedNodes.length) {
+          reconcileRequested = true;
+          if (settingsPaneCache && (!settingsPaneCache.root.isConnected || !settingsPaneCache.pane.isConnected)) {
+            settingsLookupDirty = true;
+          }
+        }
         if (inlineGroups.has(mutation.target)) refreshInlineGroup(mutation.target, ++scanCount);
         if (!projectSearchDirty && mutation.target.nodeType === Node.ELEMENT_NODE && (matches(mutation.target, '[data-testid="project-header"],[data-testid*="project-selector"]') || mutation.target.closest('[data-testid="project-header"],[data-testid*="project-selector"]'))) projectSearchDirty = true;
       } else if (mutation.type === 'characterData') {
@@ -3405,8 +3423,15 @@
         if (attr === 'href' && mutation.target.tagName !== 'A') continue;
         if (inStaticProtected && staticRoot !== mutation.target && !nodeSlots.has(mutation.target)) continue;
         if (PROTECTION_ATTR_SET.has(attr)) {
+          if (attr === 'role' || attr === 'data-testid') {
+            if (settingsPaneCache !== null || targetEl?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]') || targetEl?.getAttribute?.('role') === 'dialog') {
+              settingsLookupDirty = true;
+            }
+          }
           if (!protectionChanged(mutation.target)) continue;
           reconcileRequested = true;
+        } else if (attr === 'aria-label' && (settingsPaneCache !== null || targetEl?.getAttribute?.('role') === 'dialog' || targetEl?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]'))) {
+          settingsLookupDirty = true;
         }
         pending.add(mutation.target);
       }
@@ -3417,6 +3442,7 @@
       const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
       return el?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]') || el?.querySelector?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]');
     }));
+    if (maybeSettings) settingsLookupDirty = true;
     const settingsPane = maybeSettings ? systemSettingsPane() : null;
     const settingsRoot = settingsPane ? settingsPaneCache?.root : null;
     const settingsChanged = (settingsRoot || settingsPane) && [...pending].some(node => (settingsRoot || settingsPane).contains(node));
@@ -3432,6 +3458,7 @@
     refresh() {
       if (!active) return api.state();
       checkRoute();
+      settingsLookupDirty = true;
       const pane = systemSettingsPane();
       if (pane) {
         pending.add(settingsPaneCache?.root || pane);
@@ -3444,6 +3471,7 @@
     update(next) {
       if (!active || !next || next.schema !== 1 || typeof next.version !== 'string' || !next.entries) throw new Error('Invalid dictionary');
       checkRoute();
+      settingsLookupDirty = true;
       const changed = next.version !== dictionary.version || JSON.stringify(next.templateRules ?? null) !== JSON.stringify(dictionary?.templateRules ?? null);
       if (!changed) return api.refresh();
       rebuildIndex(next);

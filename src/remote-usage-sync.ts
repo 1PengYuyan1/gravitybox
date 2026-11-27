@@ -1676,6 +1676,7 @@ export class RemoteUsageSyncCoordinator {
   private readonly orphanParentNotFoundCountsByEnv = new Map<string, Map<string, number>>();
   private inFlight?: Promise<RemoteSyncRoundResult>;
   private revision = 0;
+  private stopped = false;
 
   constructor(options: RemoteUsageSyncCoordinatorOptions) {
     this.getTargets = options.getTargets;
@@ -1732,7 +1733,7 @@ export class RemoteUsageSyncCoordinator {
    * 触发后台非阻塞同步；若已有轮次在途则直接复用，不重复拉起。
    */
   triggerSync(options?: { force?: boolean; nowMs?: number; signal?: AbortSignal }): boolean {
-    if (this.inFlight) return false;
+    if (this.stopped || this.inFlight) return false;
     void this.syncNow(options).catch(() => {});
     return true;
   }
@@ -1742,6 +1743,18 @@ export class RemoteUsageSyncCoordinator {
    */
   syncNow(options?: { force?: boolean; nowMs?: number; signal?: AbortSignal }): Promise<RemoteSyncRoundResult> {
     if (this.inFlight) return this.inFlight;
+    if (this.stopped) {
+      return Promise.resolve({
+        ok: true,
+        revision: this.revision,
+        targetCount: 0,
+        eventsSaved: 0,
+        receiptsUpdated: 0,
+        authExpiredTargets: [],
+        abortedByBudget: false,
+        errors: [],
+      });
+    }
     const task = this.runRound(options).finally(() => {
       if (this.inFlight === task) {
         this.inFlight = undefined;
@@ -1749,6 +1762,26 @@ export class RemoteUsageSyncCoordinator {
     });
     this.inFlight = task;
     return task;
+  }
+
+  /** Wait for any in-flight sync round up to `timeoutMs` and flush observations to disk. */
+  async shutdown(timeoutMs = 2000): Promise<void> {
+    this.stopped = true;
+    if (this.inFlight) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          this.inFlight.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(0, Math.floor(timeoutMs)));
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    await this.observationStore.flush().catch(() => {});
   }
 
   private recordKnownParentExecutionIds(envId: string, executionIds: ReadonlySet<string>): void {

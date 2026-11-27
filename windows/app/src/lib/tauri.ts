@@ -80,6 +80,7 @@ const ALLOWED_EXTERNAL_HOSTS = new Set([
   'raw.githubusercontent.com',
   'cdn.jsdelivr.net',
   'accounts.google.com',
+  'aistudio.google.com',
   'cloud.google.com',
   'platform.claude.com',
   'developers.openai.com',
@@ -124,9 +125,12 @@ export async function openRecycleBin(): Promise<void> {
   await invoke('open_recycle_bin');
 }
 
-export async function setTrayAutohideSuppressed(suppressed: boolean): Promise<void> {
+export async function setTrayAutohideSuppressed(
+  suppressed: boolean,
+  ensureVisible = false,
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke('set_tray_autohide_suppressed', { suppressed });
+  await invoke('set_tray_autohide_suppressed', { suppressed, ensureVisible });
 }
 
 export async function getAutostart(): Promise<boolean> {
@@ -147,6 +151,7 @@ export async function loadUiConfig(): Promise<UiConfig> {
       quotaRefreshMinutes: 0,
       hudEnabled: true,
       autoPricingSyncEnabled: false,
+      autoDictionarySyncEnabled: false,
       launchAntigravityOnStart: false,
       syncAntigravityLifecycle: false,
       autoUpdateEnabled: false,

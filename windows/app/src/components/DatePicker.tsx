@@ -105,16 +105,18 @@ export function DatePicker({
   }, [clearRepeatTimers, disabled, setOpen]);
 
   const parsedValue = useMemo(() => parseIsoDay(value) ?? new Date(), [value]);
-  const [viewYear, setViewYear] = useState(() => parsedValue.getFullYear());
-  const [viewMonth0, setViewMonth0] = useState(() => parsedValue.getMonth());
+  const [viewYM, setViewYM] = useState<{ year: number; month0: number }>(() => ({
+    year: parsedValue.getFullYear(),
+    month0: parsedValue.getMonth(),
+  }));
+  const { year: viewYear, month0: viewMonth0 } = viewYM;
   const [focusedIso, setFocusedIso] = useState(value);
   const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
 
   useEffect(() => {
     if (isOpen) {
       const dt = parseIsoDay(value) ?? new Date();
-      setViewYear(dt.getFullYear());
-      setViewMonth0(dt.getMonth());
+      setViewYM({ year: dt.getFullYear(), month0: dt.getMonth() });
       setFocusedIso(value || todayIsoDay());
     }
   }, [isOpen, value]);
@@ -222,12 +224,11 @@ export function DatePicker({
   };
 
   const stepMonth = useCallback((delta: number) => {
-    setViewMonth0((prevM) => {
-      const nextDate = new Date(viewYear, prevM + delta, 1, 12, 0, 0, 0);
-      setViewYear(nextDate.getFullYear());
-      return nextDate.getMonth();
+    setViewYM((prev) => {
+      const nextDate = new Date(prev.year, prev.month0 + delta, 1, 12, 0, 0, 0);
+      return { year: nextDate.getFullYear(), month0: nextDate.getMonth() };
     });
-  }, [viewYear]);
+  }, []);
 
   const pickDate = useCallback(
     (iso: string) => {
@@ -264,8 +265,7 @@ export function DatePicker({
       setFocusedIso(nextIso);
       const nextDate = parseIsoDay(nextIso);
       if (nextDate && (nextDate.getFullYear() !== viewYear || nextDate.getMonth() !== viewMonth0)) {
-        setViewYear(nextDate.getFullYear());
-        setViewMonth0(nextDate.getMonth());
+        setViewYM({ year: nextDate.getFullYear(), month0: nextDate.getMonth() });
       }
     }
   };

@@ -220,6 +220,15 @@ fn query_ipv6_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
     Ok(rows)
 }
 
+fn is_default_language_server_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    lower == "language_server.exe"
+        || lower
+            .strip_prefix("language_server_windows_")
+            .and_then(|rest| rest.strip_suffix(".exe"))
+            .is_some_and(|arch| !arch.is_empty())
+}
+
 pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperError> {
     let filter_trimmed = exe_filter.map(str::trim).filter(|s| !s.is_empty());
 
@@ -252,8 +261,8 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
         if pid == 0 {
             continue;
         }
-        // Fast pre-filter when using default `language_server.exe` mode
-        if filter_trimmed.is_none() && !entry.exe_name.eq_ignore_ascii_case("language_server.exe") {
+        // Fast pre-filter when using default `language_server.exe` / `language_server_windows_*.exe` mode
+        if filter_trimmed.is_none() && !is_default_language_server_exe_name(&entry.exe_name) {
             continue;
         }
 
@@ -268,7 +277,7 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
         };
 
         let matched = match filter_trimmed {
-            None => path_file_name_lower(&exe_path) == "language_server.exe",
+            None => is_default_language_server_exe_name(&path_file_name_lower(&exe_path)),
             Some(filter) => exe_matches_filter(&exe_path, filter),
         };
         if !matched {
@@ -408,12 +417,9 @@ mod tests {
         assert!(res.ok);
         for proc_info in &res.processes {
             assert!(proc_info.pid > 0);
-            assert!(
-                proc_info
-                    .exe_path
-                    .to_ascii_lowercase()
-                    .ends_with("language_server.exe")
-            );
+            assert!(is_default_language_server_exe_name(&path_file_name_lower(
+                &proc_info.exe_path
+            )));
             // If Antigravity language_server.exe is active on this machine, verify ports & non-empty csrfToken boolean
             if !proc_info.ports.is_empty() {
                 assert!(
@@ -423,5 +429,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn default_language_server_exe_name_covers_windows_arch_variants() {
+        assert!(is_default_language_server_exe_name("language_server.exe"));
+        assert!(is_default_language_server_exe_name("language_server_windows_x64.exe"));
+        assert!(is_default_language_server_exe_name("LANGUAGE_SERVER_WINDOWS_ARM64.EXE"));
+        assert!(!is_default_language_server_exe_name("language_server_windows_.exe"));
+        assert!(!is_default_language_server_exe_name("antigravity.exe"));
     }
 }

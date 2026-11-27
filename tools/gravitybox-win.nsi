@@ -89,8 +89,15 @@ LangString ERR_RequireX64 ${LANG_SIMPCHINESE} "GravityBox 仅支持 64 位 Windo
 
 Function .onInit
   ${IfNot} ${RunningX64}
+!ifdef IsNativeARM64
+    ${IfNot} ${IsNativeARM64}
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_RequireX64)" /SD IDOK
+      Abort
+    ${EndIf}
+!else
     MessageBox MB_OK|MB_ICONSTOP "$(ERR_RequireX64)" /SD IDOK
     Abort
+!endif
   ${EndIf}
 FunctionEnd
 

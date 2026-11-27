@@ -476,7 +476,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 proxyInspectInFlight = false
                 lastProxyInspectTriggeredAt = .distantPast
                 lastInspectedProxyState = nil
-                proxySubtitleLabel.stringValue = err
+                proxySubtitleLabel.stringValue = AccountIdentity.maskEmailsInText(err, masked: AccountIdentity.isPrivacyMaskEnabled)
                 proxySubtitleLabel.textColor = accessibleDangerColor()
                 proxyRelaunchBtn.isHidden = true
                 return
@@ -620,7 +620,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             lastInspectedProxyState = nil
             proxySubtitleLabel.stringValue = message.isEmpty
                 ? L10n.t("settings.proxy.status.invalid_manual", fallback: "代理地址格式无效，请输入 http://host:port 或 https://host:port")
-                : message
+                : AccountIdentity.maskEmailsInText(message, masked: AccountIdentity.isPrivacyMaskEnabled)
             proxySubtitleLabel.textColor = accessibleDangerColor()
             proxyRelaunchBtn.isHidden = true
         }
@@ -854,10 +854,11 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         dictionarySyncClearBtn?.isHidden = !active
         if active, entryCount > 0, !latestVersion.isEmpty {
             if case .failed(let message) = dictionarySyncFeedback {
+                let safeMsg = AccountIdentity.maskEmailsInText(message, masked: AccountIdentity.isPrivacyMaskEnabled)
                 dictionarySyncSubtitleLabel.stringValue = L10n.t(
                     "settings.dictionary_sync.check_failed",
-                    ["error": message],
-                    fallback: "检查提示：\(message)"
+                    ["error": safeMsg],
+                    fallback: "检查提示：\(safeMsg)"
                 )
             } else {
                 dictionarySyncFeedback = nil
@@ -905,10 +906,11 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 )
             }
         case .failed(let message):
+            let safeMsg = AccountIdentity.maskEmailsInText(message, masked: AccountIdentity.isPrivacyMaskEnabled)
             dictionarySyncSubtitleLabel.stringValue = L10n.t(
                 "settings.dictionary_sync.check_failed",
-                ["error": message],
-                fallback: "检查提示：\(message)"
+                ["error": safeMsg],
+                fallback: "检查提示：\(safeMsg)"
             )
         case nil:
             if lastCheckAt > 0, lastCheckSuccess, entryCount > 0, !builtinVersion.isEmpty {
@@ -997,10 +999,11 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 if let lastPayload = self.lastDictionarySyncStatusPayload {
                     self.applyDictionarySyncStatus(lastPayload)
                 } else {
+                    let safeErr = AccountIdentity.maskEmailsInText(errStr, masked: AccountIdentity.isPrivacyMaskEnabled)
                     self.dictionarySyncSubtitleLabel.stringValue = L10n.t(
                         "settings.dictionary_sync.check_failed",
-                        ["error": errStr],
-                        fallback: "检查提示：\(errStr)"
+                        ["error": safeErr],
+                        fallback: "检查提示：\(safeErr)"
                     )
                 }
                 self.app.showMessage(

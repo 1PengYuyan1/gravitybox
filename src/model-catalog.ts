@@ -78,6 +78,11 @@ const remoteModelSpecs: Record<string, RemoteModelMetadataSpec> = Object.create(
 let remoteActiveModelKeys: readonly string[] | null = null;
 let remoteFeedModelKeys: readonly string[] | null = null;
 let remoteAliasesTakeover = false;
+let modelMappingEpoch = 0;
+
+export function getModelMappingEpoch(): number {
+  return modelMappingEpoch;
+}
 
 function isSafeCatalogKey(raw: unknown): raw is string {
   return typeof raw === 'string' && raw.length > 0 && raw.length <= 128 && !FORBIDDEN_KEYS.has(raw);
@@ -155,28 +160,41 @@ export function sanitizeRemoteModelMetadata(raw: unknown): {
   };
 }
 
-export function registerRemoteModelMetadata(
+function applyRemoteModelMetadata(
   raw: unknown,
   options?: { onlyNewEntries?: boolean; authoritativeSnapshot?: boolean }
-): void {
+): boolean {
   const sanitized = sanitizeRemoteModelMetadata(raw);
   const onlyNew = options?.onlyNewEntries === true;
   const authoritative = options?.authoritativeSnapshot === true && !onlyNew;
+  let mappingChanged = false;
   if (sanitized.aliases) {
-    if (authoritative) {
+    if (authoritative && !remoteAliasesTakeover) {
       remoteAliasesTakeover = true;
+      mappingChanged = true;
     }
     for (const [aliasKey, target] of Object.entries(sanitized.aliases)) {
       if (onlyNew && Object.hasOwn(MODEL_PRICE_ALIASES, aliasKey)) continue;
+      const lowerKey = aliasKey.toLowerCase();
+      if (
+        (Object.hasOwn(remoteAliases, aliasKey) ? remoteAliases[aliasKey] : undefined) !== target ||
+        (Object.hasOwn(remoteAliases, lowerKey) ? remoteAliases[lowerKey] : undefined) !== target
+      ) {
+        mappingChanged = true;
+      }
       remoteAliases[aliasKey] = target;
-      remoteAliases[aliasKey.toLowerCase()] = target;
+      remoteAliases[lowerKey] = target;
     }
   }
   if (sanitized.models) {
     for (const [modelKey, spec] of Object.entries(sanitized.models)) {
       if (onlyNew && Object.hasOwn(MODEL_NAMES, modelKey)) continue;
+      const prevSpec = Object.hasOwn(remoteModelSpecs, modelKey) ? remoteModelSpecs[modelKey] : undefined;
+      if (spec.displayName !== undefined && prevSpec?.displayName !== spec.displayName) {
+        mappingChanged = true;
+      }
       remoteModelSpecs[modelKey] = {
-        ...(remoteModelSpecs[modelKey] ?? {}),
+        ...(prevSpec ?? {}),
         ...spec,
       };
     }
@@ -187,12 +205,27 @@ export function registerRemoteModelMetadata(
   if (sanitized.feedModels && sanitized.feedModels.length > 0 && !onlyNew) {
     remoteFeedModelKeys = Object.freeze([...sanitized.feedModels]);
   }
+  return mappingChanged;
+}
+
+export function registerRemoteModelMetadata(
+  raw: unknown,
+  options?: { onlyNewEntries?: boolean; authoritativeSnapshot?: boolean }
+): void {
+  if (applyRemoteModelMetadata(raw, options)) {
+    modelMappingEpoch += 1;
+  }
 }
 
 export function resetAndRegisterRemoteModelMetadata(
   raw: unknown,
   options?: { onlyNewEntries?: boolean; authoritativeSnapshot?: boolean }
 ): void {
+  const prevAliases = Object.entries(remoteAliases).sort(([a], [b]) => a.localeCompare(b));
+  const prevSpecs = Object.entries(remoteModelSpecs)
+    .map(([k, v]) => [k, v?.displayName ?? ''] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const prevTakeover = remoteAliasesTakeover;
   for (const key of Object.keys(remoteAliases)) {
     delete remoteAliases[key];
   }
@@ -202,7 +235,20 @@ export function resetAndRegisterRemoteModelMetadata(
   remoteActiveModelKeys = null;
   remoteFeedModelKeys = null;
   remoteAliasesTakeover = false;
-  registerRemoteModelMetadata(raw, options);
+  applyRemoteModelMetadata(raw, options);
+  const nextAliases = Object.entries(remoteAliases).sort(([a], [b]) => a.localeCompare(b));
+  const nextSpecs = Object.entries(remoteModelSpecs)
+    .map(([k, v]) => [k, v?.displayName ?? ''] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const changed =
+    prevTakeover !== remoteAliasesTakeover ||
+    prevAliases.length !== nextAliases.length ||
+    prevSpecs.length !== nextSpecs.length ||
+    prevAliases.some(([k, v], i) => nextAliases[i]?.[0] !== k || nextAliases[i]?.[1] !== v) ||
+    prevSpecs.some(([k, v], i) => nextSpecs[i]?.[0] !== k || nextSpecs[i]?.[1] !== v);
+  if (changed) {
+    modelMappingEpoch += 1;
+  }
 }
 
 export function getEffectiveActiveModelKeys(): readonly string[] {
@@ -313,6 +359,7 @@ function shouldPreferBaseObservedEntry(
 
 export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntry[]): void {
   if (!Array.isArray(entries) || entries.length === 0) return;
+  let mappingChanged = false;
   for (const raw of entries) {
     if (!raw || typeof raw !== 'object') continue;
     const rawId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
@@ -355,8 +402,17 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
       ? normWithoutDisabled.replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '')
       : '';
 
-    const mergedByEnum = modelEnum !== null ? mergeObservedEntry(observedByEnum.get(modelEnum), entry) : entry;
+    const prevByEnum = modelEnum !== null ? observedByEnum.get(modelEnum) : undefined;
+    const mergedByEnum = modelEnum !== null ? mergeObservedEntry(prevByEnum, entry) : entry;
     if (modelEnum !== null) {
+      if (
+        !prevByEnum ||
+        prevByEnum.modelId !== mergedByEnum.modelId ||
+        prevByEnum.modelOrAlias !== mergedByEnum.modelOrAlias ||
+        prevByEnum.displayName !== mergedByEnum.displayName
+      ) {
+        mappingChanged = true;
+      }
       observedByEnum.set(modelEnum, mergedByEnum);
     }
 
@@ -391,6 +447,7 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
     let preferIncomingBase = false;
     if (!isWrapperOrPlaceholder && isSafeCatalogKey(baseModelId)) {
       const prevBase = observedByBaseKey.get(baseModelId);
+      if (!prevBase) mappingChanged = true;
       preferIncomingBase = shouldPreferBaseObservedEntry(prevBase, mergedByEnum);
       const nextBase = preferIncomingBase
         ? mergeObservedEntry(prevBase, mergedByEnum)
@@ -426,20 +483,41 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
         ?? (!remoteAliasesTakeover && Object.hasOwn(MODEL_PRICE_ALIASES, baseModelId) ? MODEL_PRICE_ALIASES[baseModelId] : undefined)
         ?? baseModelId;
       if (aliasTarget && isSafeCatalogKey(aliasTarget) && !PLACEHOLDER_ENUM_RE.test(aliasTarget)) {
+        const lowerAliasKey = aliasKey.toLowerCase();
+        if (
+          (Object.hasOwn(observedAliases, aliasKey) ? observedAliases[aliasKey] : undefined) !== aliasTarget ||
+          (Object.hasOwn(observedAliases, lowerAliasKey) ? observedAliases[lowerAliasKey] : undefined) !== aliasTarget
+        ) {
+          mappingChanged = true;
+        }
         observedAliases[aliasKey] = aliasTarget;
-        observedAliases[aliasKey.toLowerCase()] = aliasTarget;
+        observedAliases[lowerAliasKey] = aliasTarget;
       }
     }
 
     // Display name mapping (skip raw-id-as-label, internal, non-chat & deprecated models)
     if (displayName && entry.isInternal !== true && entry.nonChatSpecialized !== true && entry.deprecated !== true) {
       if (displayName.toLowerCase() !== modelId.toLowerCase()) {
+        const lowerModelId = modelId.toLowerCase();
+        if (
+          (Object.hasOwn(observedDisplayNames, modelId) ? observedDisplayNames[modelId] : undefined) !== displayName ||
+          (Object.hasOwn(observedDisplayNames, lowerModelId) ? observedDisplayNames[lowerModelId] : undefined) !== displayName
+        ) {
+          mappingChanged = true;
+        }
         observedDisplayNames[modelId] = displayName;
-        observedDisplayNames[modelId.toLowerCase()] = displayName;
+        observedDisplayNames[lowerModelId] = displayName;
       }
       if (aliasKey && displayName.toLowerCase() !== aliasKey.toLowerCase()) {
+        const lowerAliasKey = aliasKey.toLowerCase();
+        if (
+          (Object.hasOwn(observedDisplayNames, aliasKey) ? observedDisplayNames[aliasKey] : undefined) !== displayName ||
+          (Object.hasOwn(observedDisplayNames, lowerAliasKey) ? observedDisplayNames[lowerAliasKey] : undefined) !== displayName
+        ) {
+          mappingChanged = true;
+        }
         observedDisplayNames[aliasKey] = displayName;
-        observedDisplayNames[aliasKey.toLowerCase()] = displayName;
+        observedDisplayNames[lowerAliasKey] = displayName;
       }
       if (!isWrapperOrPlaceholder && !isOrchestratorDisplayName(displayName) && isSafeCatalogKey(baseModelId)) {
         const cleanBaseDisp = stripDisplayEffortSuffix(displayName);
@@ -448,10 +526,16 @@ export function registerObservedIdeModels(entries: readonly ObservedIdeModelEntr
           cleanBaseDisp.toLowerCase() !== baseModelId.toLowerCase() &&
           (!Object.hasOwn(observedDisplayNames, baseModelId) || preferIncomingBase)
         ) {
+          if ((Object.hasOwn(observedDisplayNames, baseModelId) ? observedDisplayNames[baseModelId] : undefined) !== cleanBaseDisp) {
+            mappingChanged = true;
+          }
           observedDisplayNames[baseModelId] = cleanBaseDisp;
         }
       }
     }
+  }
+  if (mappingChanged) {
+    modelMappingEpoch += 1;
   }
 }
 
@@ -508,6 +592,13 @@ export function resolveObservedModelByIdOrAlias(raw: string): ObservedIdeModelEn
 }
 
 export function clearObservedIdeModelsForTest(): void {
+  const hadAny =
+    observedByEnum.size > 0 ||
+    observedByExactKey.size > 0 ||
+    observedByBaseKey.size > 0 ||
+    observedByDisplayName.size > 0 ||
+    Object.keys(observedAliases).length > 0 ||
+    Object.keys(observedDisplayNames).length > 0;
   observedByEnum.clear();
   observedByExactKey.clear();
   observedByBaseKey.clear();
@@ -517,6 +608,9 @@ export function clearObservedIdeModelsForTest(): void {
   }
   for (const key of Object.keys(observedDisplayNames)) {
     delete observedDisplayNames[key];
+  }
+  if (hadAny) {
+    modelMappingEpoch += 1;
   }
 }
 

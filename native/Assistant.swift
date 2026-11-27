@@ -773,6 +773,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 self?.releaseSheetController(for: sheetWindow)
             }
             completionHandler?(response)
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingLocalizedRebuildIfReady()
+            }
         }
     }
 
@@ -1474,10 +1477,23 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
     }
 
+    func flushPendingLocalizedRebuildIfReady() {
+        guard pendingLocalizedRebuildAfterMaintenance else { return }
+        guard window?.activeSheetWindow == nil,
+              preferencesController?.maintenanceSheet == nil,
+              preferencesController?.pricingSheet == nil,
+              cachePage?.busy != true else {
+            return
+        }
+        pendingLocalizedRebuildAfterMaintenance = false
+        applyLocalizedChrome()
+    }
+
     func applyLocalizedChrome() {
         installApplicationMenu()
         if window != nil {
-            let deferPrefsSheetRebuild = preferencesController?.maintenanceSheet != nil || preferencesController?.pricingSheet != nil
+            let hasActiveSheet = window?.activeSheetWindow != nil
+            let deferPrefsSheetRebuild = hasActiveSheet || preferencesController?.maintenanceSheet != nil || preferencesController?.pricingSheet != nil
             let deferStorageCacheRebuild = deferPrefsSheetRebuild || cachePage?.busy == true
             sidebar.setAccessibilityLabel(L10n.t("nav.accessibility", fallback: "导航"))
             sidebar.reloadData()
@@ -1487,29 +1503,34 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             updateNavigationAppearance()
             installUpdateButton?.setDisplayTitle(L10n.t("sidebar.install_update", fallback: "安装更新"))
             launchApplicationButton?.setDisplayTitle(L10n.t("sidebar.open_antigravity", fallback: "打开 Antigravity"))
-            if let usagePage {
-                usageSelectedPeriod = usagePage.periodSegment.selectedSegment
-                usageSelectedEnvironment = usagePage.selectedEnvironmentId
-                usageSelectedAccount = usagePage.selectedAccountId
-                if let scroll = usagePage.view as? NSScrollView {
-                    usageScrollOrigin = scroll.contentView.bounds.origin
-                }
-            }
-            overview = nil
-            accountsPage = nil
-            usagePage = nil
-            if !deferStorageCacheRebuild {
-                cachePage = nil
-            }
-            if !deferPrefsSheetRebuild {
-                pendingLocalizedRebuildAfterMaintenance = deferStorageCacheRebuild
-                preferencesController = nil
-            } else {
+            if hasActiveSheet {
                 pendingLocalizedRebuildAfterMaintenance = true
                 preferencesController?.update()
+            } else {
+                if let usagePage {
+                    usageSelectedPeriod = usagePage.periodSegment.selectedSegment
+                    usageSelectedEnvironment = usagePage.selectedEnvironmentId
+                    usageSelectedAccount = usagePage.selectedAccountId
+                    if let scroll = usagePage.view as? NSScrollView {
+                        usageScrollOrigin = scroll.contentView.bounds.origin
+                    }
+                }
+                overview = nil
+                accountsPage = nil
+                usagePage = nil
+                if !deferStorageCacheRebuild {
+                    cachePage = nil
+                }
+                if !deferPrefsSheetRebuild {
+                    pendingLocalizedRebuildAfterMaintenance = deferStorageCacheRebuild
+                    preferencesController = nil
+                } else {
+                    pendingLocalizedRebuildAfterMaintenance = true
+                    preferencesController?.update()
+                }
+                aboutPage = nil
+                navigate(currentPage, force: true)
             }
-            aboutPage = nil
-            navigate(currentPage, force: true)
         }
         menuPanelResizeMotion?.cancel()
         menuPanelResizeMotion = nil
@@ -2735,7 +2756,12 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         #else
         Design.activateApplicationForcingFront()
         #endif
-        alert.beginSheetModal(for: parent, completionHandler: completion)
+        alert.beginSheetModal(for: parent) { [weak self] response in
+            completion(response)
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingLocalizedRebuildIfReady()
+            }
+        }
     }
 }
 

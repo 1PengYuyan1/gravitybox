@@ -1335,3 +1335,195 @@ test('v1.2.2 Windows 细节修复回归: EXDEV rmSync 重试参数、detachedOnl
     );
   }
 });
+
+test('B-03: detectActivePbConversationWrite 在低 CPU 与 Windows 场景下通过 .pb 活跃窗口与体积增长识别流式写入', async (t) => {
+  const { detectActivePbConversationWrite } = await import('../dist/main.js');
+  const dir = await mkdtemp(join(tmpdir(), 'gb-pb-probe-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const convDir = join(dir, 'antigravity', 'conversations');
+  await mkdir(convDir, { recursive: true });
+  const stalePb = join(convDir, 'stale.pb');
+  await writeFile(stalePb, 'old-data');
+  const tenSecAgo = new Date(Date.now() - 10_000);
+  await utimes(stalePb, tenSecAgo, tenSecAgo);
+  assert.equal(await detectActivePbConversationWrite(dir, { lsAlive: true, maxLsCpu: 0, sampleDelayMs: 25 }), false);
+
+  const growthPb = join(convDir, 'growing.pb');
+  await writeFile(growthPb, 'seed');
+  const twoSecAgo = new Date(Date.now() - 2_200);
+  await utimes(growthPb, twoSecAgo, twoSecAgo);
+  assert.equal(await detectActivePbConversationWrite(dir, { lsAlive: true, maxLsCpu: 0, sampleDelayMs: 30 }), false);
+
+  // 重置为 2.2s 前并在 200ms 复测窗口内追加写入：应触发体积增长命中
+  await utimes(growthPb, twoSecAgo, twoSecAgo);
+  const [detectedGrowth] = await Promise.all([
+    detectActivePbConversationWrite(dir, { lsAlive: true, maxLsCpu: 0, sampleDelayMs: 200 }),
+    new Promise((r) => setTimeout(r, 40)).then(() => writeFile(growthPb, 'seed-appended-delta')),
+  ]);
+  assert.equal(detectedGrowth, true);
+  assert.equal(await detectActivePbConversationWrite(dir, { lsAlive: false, maxLsCpu: 90, sampleDelayMs: 25 }), false);
+});
+
+test('B-05: atomicRenameWithRetry EXDEV 跨盘兜底支持源清理重试与 destCommitted 标记', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-exdev-retry-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+  const src1 = join(dir, 'src-1.txt');
+  const dest1 = join(dir, 'dest-1.txt');
+  await writeFile(src1, 'payload-1');
+  let rmCalls1 = 0;
+  await atomicRenameWithRetry(src1, dest1, {
+    allowCrossDevice: true,
+    platform: 'win32',
+    baseDelayMs: 5,
+    maxRetries: 3,
+    renameFn: (from, to) => {
+      if (from === src1 && to === dest1) {
+        const err = new Error('cross-device link');
+        err.code = 'EXDEV';
+        throw err;
+      }
+      rmSync(from, { force: true }); // unused branch
+    },
+    rmFn: (target, opts) => {
+      if (target === src1 && rmCalls1++ === 0) {
+        const err = new Error('resource busy');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      rmSync(target, opts);
+    },
+  });
+  assert.equal(rmCalls1, 2);
+  assert.equal(await readFile(dest1, 'utf8'), 'payload-1');
+  await assert.rejects(access(src1));
+
+  // 使用真实同盘 Staging 测一次完整 EXDEV -> rm(src) 持久化失败带 destCommitted 标记
+  const src2 = join(dir, 'src-2.txt');
+  const dest2 = join(dir, 'dest-2.txt');
+  await writeFile(src2, 'payload-2');
+  const { renameSync } = await import('node:fs');
+  await assert.rejects(
+    () =>
+      atomicRenameWithRetry(src2, dest2, {
+        allowCrossDevice: true,
+        platform: 'win32',
+        baseDelayMs: 5,
+        maxRetries: 1,
+        renameFn: (from, to) => {
+          if (from === src2 && to === dest2) {
+            const err = new Error('cross-device link');
+            err.code = 'EXDEV';
+            throw err;
+          }
+          renameSync(from, to);
+        },
+        rmFn: (target, opts) => {
+          if (target === src2) {
+            const err = new Error('source locked');
+            err.code = 'EPERM';
+            throw err;
+          }
+          rmSync(target, opts);
+        },
+      }),
+    (err) => err?.code === 'EPERM' && err?.destCommitted === true
+  );
+  assert.equal(await readFile(dest2, 'utf8'), 'payload-2');
+});
+
+test('Windows 批次修复回归 (W-01..W-05前半 & B-10前半): 会话隔离、词典自动同步、托盘防误隐藏、外链白名单与 ARM64 NSIS', async () => {
+  const [
+    processRs,
+    networkRs,
+    configRs,
+    trayRs,
+    commandsRs,
+    typesTs,
+    tauriTs,
+    appCtxTsx,
+    trayWindowTsx,
+    settingsTsx,
+    nsiScript,
+    catalogJson,
+    pricingJson,
+  ] = await Promise.all([
+    readFile(new URL('../windows/win-helper/src/process.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/win-helper/src/network.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src-tauri/src/config.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src-tauri/src/tray.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src-tauri/src/commands.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/lib/types.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/lib/tauri.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/context/AppContext.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/windows/TrayWindow.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/pages/SettingsPage.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../tools/gravitybox-win.nsi', import.meta.url), 'utf8'),
+    readFile(new URL('../assets/model-catalog.json', import.meta.url), 'utf8'),
+    readFile(new URL('../assets/pricing-feed.json', import.meta.url), 'utf8'),
+  ]);
+
+  // W-01: 多用户会话识别与跨会话 ERROR_ACCESS_DENIED 跳过、同会话/未知会话 fail-closed
+  assert.match(processRs, /NtQuerySystemInformation/);
+  assert.match(processRs, /SYSTEM_PROCESS_INFORMATION/);
+  assert.match(processRs, /fn snapshot_process_sessions\(/);
+  assert.match(processRs, /fn is_other_session\(/);
+  assert.match(processRs, /fn should_fail_on_access_denied_for_session\(/);
+  assert.match(processRs, /if other_session \{\s*continue;\s*\}/);
+  assert.match(processRs, /process_has_same_user_sid\(handle\.as_raw\(\), sid_ptr\)/);
+
+  // W-02: 云端词典自动同步完整配置/IPC/UI 闭环
+  assert.match(configRs, /pub auto_dictionary_sync_enabled: bool/);
+  assert.match(configRs, /auto_dictionary_sync_enabled: false/);
+  assert.match(commandsRs, /"dictionary_sync_set"\s*\|\s*"dictionary_sync_check"\s*\|\s*"dictionary_sync_clear"/);
+  assert.match(commandsRs, /cmd\.starts_with\("dictionary_sync_"\) && cmd != "dictionary_sync_status"/);
+  assert.match(typesTs, /autoDictionarySyncEnabled: boolean;/);
+  assert.match(typesTs, /export interface DictionarySyncStatus/);
+  assert.match(typesTs, /export interface DictionarySyncReply/);
+  assert.match(tauriTs, /autoDictionarySyncEnabled: false,/);
+  assert.match(appCtxTsx, /autoDictionarySyncEnabled: false,/);
+  for (const needle of [
+    'dictionary_sync_status',
+    'dictionary_sync_set',
+    'dictionary_sync_check',
+    'dictionary_sync_clear',
+    'autoDictionarySyncEnabled',
+    'settings.dictionary_sync.title',
+    'settings.dictionary_sync.check_now',
+    'settings.dictionary_sync.restore_builtin',
+  ]) {
+    assert.ok(settingsTsx.includes(needle), `SettingsPage.tsx 缺少词典同步逻辑或文案键: ${needle}`);
+  }
+
+  // W-03: Tray 交互确认弹窗与切换期间禁止失焦自动隐藏，debug-port-missing 启动不再先隐藏托盘
+  assert.match(trayRs, /pub fn ensure_tray_visible_and_focused\(/);
+  assert.match(commandsRs, /ensure_visible:\s*Option<bool>/);
+  assert.match(commandsRs, /ensure_tray_visible_and_focused\(&app\)/);
+  assert.match(tauriTs, /setTrayAutohideSuppressed\(\s*suppressed: boolean,\s*ensureVisible = false/);
+  assert.match(appCtxTsx, /if \(windowRole === 'tray'\) \{\s*await setTrayAutohideSuppressed\(true, true\)/);
+  assert.match(trayWindowTsx, /confirmDialog \|\| switchingAccount \|\| relaunching/);
+  assert.match(trayWindowTsx, /if \(status\.mode !== 'debug-port-missing'\) \{\s*void hideTrayWindow\(\);/);
+
+  // W-04: 模型目录与远端定价表中的所有 https:// sourceUrl 主机名必须双端白名单放行
+  const hosts = new Set(['aistudio.google.com']);
+  for (const raw of [catalogJson, pricingJson]) {
+    for (const match of raw.matchAll(/"sourceUrl"\s*:\s*"(https:\/\/[^"]+)"/g)) {
+      hosts.add(new URL(match[1]).hostname.toLowerCase());
+    }
+  }
+  const commandsWhitelistBlock = commandsRs.match(/const ALLOWED_EXTERNAL_HOSTS:[^=]*=\s*&\[([\s\S]*?)\];/)?.[1] ?? '';
+  const tauriWhitelistBlock = tauriTs.match(/const ALLOWED_EXTERNAL_HOSTS = new Set\(\[([\s\S]*?)\]\);/)?.[1] ?? '';
+  for (const host of hosts) {
+    assert.ok(commandsWhitelistBlock.includes(`"${host}"`), `commands.rs 白名单缺少主机: ${host}`);
+    assert.ok(tauriWhitelistBlock.includes(`'${host}'`), `tauri.ts 白名单缺少主机: ${host}`);
+  }
+
+  // W-05 (前半): ls_inspect 默认过滤兼容 language_server.exe 与 language_server_windows_<arch>.exe
+  assert.match(networkRs, /fn is_default_language_server_exe_name\(/);
+  assert.match(networkRs, /language_server_windows_/);
+  assert.match(networkRs, /!is_default_language_server_exe_name\(&entry\.exe_name\)/);
+  assert.match(networkRs, /None => is_default_language_server_exe_name\(&path_file_name_lower\(&exe_path\)\)/);
+
+  // B-10 (前半): NSIS 安装包 .onInit 兼容 Windows 11 ARM64
+  assert.match(nsiScript, /Function \.onInit[\s\S]*?\$\{RunningX64\}[\s\S]*?!ifdef IsNativeARM64[\s\S]*?\$\{IsNativeARM64\}[\s\S]*?FunctionEnd/);
+});

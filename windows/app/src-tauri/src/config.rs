@@ -21,6 +21,8 @@ pub struct UiConfig {
     #[serde(default)]
     pub auto_pricing_sync_enabled: bool,
     #[serde(default)]
+    pub auto_dictionary_sync_enabled: bool,
+    #[serde(default)]
     pub launch_antigravity_on_start: bool,
     #[serde(default)]
     pub sync_antigravity_lifecycle: bool,
@@ -80,6 +82,7 @@ impl Default for UiConfig {
             quota_refresh_minutes: 0,
             hud_enabled: true,
             auto_pricing_sync_enabled: false,
+            auto_dictionary_sync_enabled: false,
             launch_antigravity_on_start: false,
             sync_antigravity_lifecycle: false,
             auto_update_enabled: false,
@@ -314,6 +317,24 @@ mod tests {
     fn default_ui_config_sets_privacy_mask_accounts_false() {
         let cfg = UiConfig::default();
         assert!(!cfg.privacy_mask_accounts);
+        assert!(!cfg.auto_dictionary_sync_enabled);
+    }
+
+    #[test]
+    fn ui_config_patch_updates_auto_dictionary_sync_enabled() {
+        let dir = temp_state_dir("dict-sync");
+        let saved = save_config_patch(&dir, serde_json::json!({ "autoDictionarySyncEnabled": true }))
+            .expect("save autoDictionarySyncEnabled patch");
+        assert!(saved.auto_dictionary_sync_enabled);
+
+        let loaded = load_config(&dir);
+        assert!(loaded.auto_dictionary_sync_enabled);
+
+        let serialized = serde_json::to_value(&loaded).expect("serialize UiConfig");
+        assert_eq!(serialized.get("autoDictionarySyncEnabled"), Some(&Value::Bool(true)));
+        assert!(serialized.get("auto_dictionary_sync_enabled").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

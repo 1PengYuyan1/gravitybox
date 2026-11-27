@@ -34,6 +34,7 @@ import {
   parseQuotaContract,
 } from '../lib/quota';
 import {
+  fuseAccountWithSshHosts,
   normalizeSshEnvironment,
   sshStateI18nKey,
   sshStatePillClass,
@@ -366,10 +367,11 @@ export function AccountsPage() {
   const staleAccountsCount = useMemo(
     () =>
       accounts.filter((a) => {
-        const sg = a.staleGroups ?? a.stale_groups;
+        const { fused } = fuseAccountWithSshHosts(a, sshByLocalId.get(a.id), locale);
+        const sg = fused.staleGroups ?? fused.stale_groups;
         return Array.isArray(sg) && sg.length > 0;
       }).length,
-    [accounts],
+    [accounts, locale, sshByLocalId],
   );
 
   return (
@@ -580,23 +582,25 @@ export function AccountsPage() {
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           {accounts.map((acc, index) => {
+            const matchedHosts = sshByLocalId.get(acc.id);
+            const { fused: effectiveAcc, quotaFromHost } = fuseAccountWithSshHosts(acc, matchedHosts, locale);
             const isActive = acc.id === activeAccountId;
             const isCollapsed = collapsedIds.has(acc.id);
             const isRecommended = acc.id === recommendedId && !isActive;
             const isRefreshing = refreshingAccountIds.has(acc.id);
             const canSwitch = !isActive && !acc.disabled && !acc.validation_blocked;
-            const identity = displayAccountIdentity(acc.name, acc.email, locale, masked);
+            const identity = displayAccountIdentity(effectiveAcc.name, effectiveAcc.email, locale, masked);
             const displayName = identity.name;
             const displayEmail = identity.email;
-            const tier = normalizeTier(acc.subscription_tier, locale);
-            const contract = parseQuotaContract(acc as Record<string, unknown>, locale);
+            const tier = normalizeTier(effectiveAcc.subscription_tier, locale);
+            const contract = parseQuotaContract(effectiveAcc as Record<string, unknown>, locale);
             const updatedTs = Number(
-              acc.quota_last_updated ??
-                acc.quotaLastUpdated ??
-                (acc.quota as { last_updated?: number } | null)?.last_updated ??
+              effectiveAcc.quota_last_updated ??
+                effectiveAcc.quotaLastUpdated ??
+                (effectiveAcc.quota as { last_updated?: number } | null)?.last_updated ??
                 0,
             );
-            const needsAuth = acc.credentialReadiness?.state === 'needs_authorization';
+            const needsAuth = effectiveAcc.credentialReadiness?.state === 'needs_authorization';
 
             return (
               <div
@@ -828,19 +832,26 @@ export function AccountsPage() {
                       </div>
                     )}
 
-                    {acc.quota_refresh_error && (
+                    {effectiveAcc.quota_refresh_error && (
                       <div style={{ fontSize: 11.5, color: 'var(--warning)' }}>
-                        {maskText(acc.quota_refresh_error)}
+                        {maskText(effectiveAcc.quota_refresh_error)}
                       </div>
                     )}
 
-                    {updatedTs > 0 && (
+                    {(updatedTs > 0 || quotaFromHost) && (
                       <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                        {contract.standbyMode === 'snapshot_cooldown_elapsed'
-                          ? t('accounts.standby.reset_passed')
-                          : contract.standbyMode === 'snapshot_cooling'
-                          ? t('accounts.standby.recorded_at', { time: formatShortDateTime(updatedTs) })
-                          : t('accounts.updated_at', { time: formatShortDateTime(updatedTs) })}
+                        {[
+                          updatedTs > 0
+                            ? contract.standbyMode === 'snapshot_cooldown_elapsed'
+                              ? t('accounts.standby.reset_passed')
+                              : contract.standbyMode === 'snapshot_cooling'
+                              ? t('accounts.standby.recorded_at', { time: formatShortDateTime(updatedTs) })
+                              : t('accounts.updated_at', { time: formatShortDateTime(updatedTs) })
+                            : '',
+                          quotaFromHost ? t('accounts.ssh.quota_from_remote', { host: quotaFromHost }) : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </div>
                     )}
                   </>

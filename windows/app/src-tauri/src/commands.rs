@@ -7,8 +7,9 @@ use crate::backend::BackendManager;
 use crate::config::{atomic_replace_file, load_config, save_config_patch, UiConfig};
 use crate::ipc_pipe::{normalize_windows_path, strip_verbatim_prefix};
 use crate::tray::{
-    hide_tray_window, set_tray_autohide_suppressed as set_tray_autohide_flag,
-    show_main_window_and_focus, update_tray_menu_language,
+    ensure_tray_visible_and_focused, hide_tray_window,
+    set_tray_autohide_suppressed as set_tray_autohide_flag, show_main_window_and_focus,
+    update_tray_menu_language,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -74,6 +75,9 @@ fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
             | "shortcut_set"
             | "pricing_sync_set"
             | "pricing_sync_check"
+            | "dictionary_sync_set"
+            | "dictionary_sync_check"
+            | "dictionary_sync_clear"
             | "api_pricing_revalue"
             | "api_pricing_revalue_rollback"
             | "usage_revalue"
@@ -82,6 +86,7 @@ fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
         || cmd.starts_with("language_")
         || cmd.starts_with("hud_")
         || (cmd.starts_with("pricing_sync_") && cmd != "pricing_sync_status")
+        || (cmd.starts_with("dictionary_sync_") && cmd != "dictionary_sync_status")
         || (cmd.starts_with("usage_revalue") && !cmd.ends_with("_preview"));
 
     if is_mutating { Some(cmd) } else { None }
@@ -191,6 +196,7 @@ const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
     "cdn.jsdelivr.net",
     "accounts.google.com",
+    "aistudio.google.com",
     "cloud.google.com",
     "platform.claude.com",
     "developers.openai.com",
@@ -486,8 +492,15 @@ pub async fn open_recycle_bin() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_tray_autohide_suppressed(suppressed: bool) {
+pub fn set_tray_autohide_suppressed(
+    app: AppHandle,
+    suppressed: bool,
+    ensure_visible: Option<bool>,
+) {
     set_tray_autohide_flag(suppressed);
+    if suppressed && ensure_visible.unwrap_or(false) {
+        ensure_tray_visible_and_focused(&app);
+    }
 }
 
 #[tauri::command]
@@ -640,6 +653,7 @@ mod tests {
         assert!(
             validate_external_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&scope=openid").is_ok()
         );
+        assert!(validate_external_url("https://aistudio.google.com/pricing").is_ok());
         assert!(validate_external_url("https://cloud.google.com/vertex-ai/pricing").is_ok());
         assert!(validate_external_url("https://platform.claude.com/docs/en/about-claude/pricing").is_ok());
         assert!(validate_external_url("https://developers.openai.com/api/docs/pricing").is_ok());
@@ -757,6 +771,7 @@ mod tests {
             "usage_summary",
             "usage_events",
             "pricing_sync_status",
+            "dictionary_sync_status",
             "api_pricing_revalue_preview",
             "release_update_check",
         ] {
@@ -791,6 +806,9 @@ mod tests {
             "hud_set",
             "pricing_sync_check",
             "pricing_sync_set",
+            "dictionary_sync_set",
+            "dictionary_sync_check",
+            "dictionary_sync_clear",
             "api_pricing_revalue",
             "usage_revalue",
         ] {

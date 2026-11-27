@@ -4,6 +4,8 @@ import { GoogleAccountLogin } from './account-oauth.js';
 import { AccountSwitchService } from './account-switch.js';
 import { AccountsManager, accountCredentialReadiness, accountErrorCode, cleanAndLocalizeRefreshError, computeStandbyRefreshStatus, getGoogleClientId, getGoogleClientSecret, hasExpiredQuotaWindow, type Account, type QuotaData } from './accounts.js';
 import { UsageStatsManager } from './usage.js';
+import { getModelMappingEpoch } from './model-catalog.js';
+import { closeSqliteReadPool } from './sqlite-read.js';
 import { parseLocalDateRange } from './usage-speed.js';
 import {
   buildPricingCatalogPayloadSnapshot,
@@ -760,7 +762,11 @@ async function run() {
   let lastLiveSnapshotDedupKey = '';
   async function persistLiveIdeModelsIfPresent(live: Parameters<typeof sanitizeLiveIdeModelsSnapshot>[0]): Promise<void> {
     if (!live?.quota?.models?.length) return;
+    const epochBefore = getModelMappingEpoch();
     registerObservedModelsFromSource(live.quota.models);
+    if (getModelMappingEpoch() !== epochBefore) {
+      usageManager.invalidateUnresolvedModelCache();
+    }
     const appVersion = await readInstalledAppBundleVersion(target.appPath);
     const snapshot = sanitizeLiveIdeModelsSnapshot(live, appVersion);
     if (!snapshot) return;
@@ -1520,7 +1526,7 @@ async function run() {
     return accountsManager.selectBestAccount(config, { currentId, currentEmail: detectedEmail ?? undefined, currentQuota: live?.quota });
   }
   let shutdownPromise: Promise<void> | null = null;
-  const runShutdownCleanup = () => {
+  const runShutdownCleanup = (options?: { releaseLease?: boolean }) => {
     if (shutdownPromise) return shutdownPromise;
     stopping = true;
     if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
@@ -1537,12 +1543,17 @@ async function run() {
         await tasks.stop().catch(() => {});
         try { store.close(); } catch {}
         await controller.stop().catch(() => {});
+        await remoteSyncCoordinator.shutdown(2000).catch(() => {});
+        await usageManager.shutdown(3000).catch(() => {});
+        await closeSqliteReadPool().catch(() => {});
         await liveSnapshotWriteChain.catch(() => {});
         await writeChain.catch(() => {});
         await cacheChain.catch(() => {});
       } finally {
         await cleanupIpc();
-        await backendLease?.release().catch(() => {});
+        if (options?.releaseLease !== false) {
+          await backendLease?.release().catch(() => {});
+        }
       }
     })();
     return shutdownPromise;
@@ -1551,7 +1562,7 @@ async function run() {
     // 首行请求接收前采用 10s 短超时；解析出合法指令后再切换至 120s 长操作超时
     client.setTimeout(10_000, () => client.destroy());
     let input = ''; let received = 0; let handled = false; let parsed: any; let ownsIdempotency=false;
-    const reply = (value: unknown) => {
+    const reply = (value: unknown, onFlushed?: () => void) => {
       if (ownsIdempotency) {
         ownsIdempotency = false;
         const key = String(parsed.idempotencyKey);
@@ -1561,11 +1572,14 @@ async function run() {
           idempotencyStore.complete(key, value);
         }
       }
-      if (client.destroyed) return;
+      if (client.destroyed) {
+        onFlushed?.();
+        return;
+      }
       const withId = (parsed?.id !== undefined && typeof value === 'object' && value !== null)
         ? { id: parsed.id, ...(value as any), ...(parsed.requestId !== undefined ? { requestId: parsed.requestId } : {}) }
         : { ...(value as any), ...(parsed?.requestId !== undefined ? { requestId: parsed.requestId } : {}) };
-      client.end(JSON.stringify(withId) + '\n');
+      client.end(JSON.stringify(withId) + '\n', onFlushed);
     };
     client.on('error', () => {});
     const decoder = new StringDecoder('utf8');
@@ -1974,29 +1988,12 @@ async function run() {
               taskReason = cdpState.reason || bt('main.task.active_inference');
             }
           }
-          // Only fall back to active trajectory write + high LS CPU when CDP is not connected to any page.
-          if ((uiRunning || detachedDaemonKinds.includes('language_server')) && !cdpChecked && !hasRunningTask && maxLsCpu >= 20.0) {
-            try {
-              const nowMs = Date.now();
-              const allowedDataDirs = new Set<string>(ALLOWED_DATA_DIRECTORY_NAMES);
-              const entries = await readdir(geminiDir, { withFileTypes: true }).catch(() => [] as any[]);
-              for (const entry of entries) {
-                if (!entry.isDirectory() || !allowedDataDirs.has(entry.name)) continue;
-                const convDir = join(geminiDir, entry.name, 'conversations');
-                const dirSt = await lstat(convDir).catch(() => null);
-                if (!dirSt) continue;
-                const files = (await readdir(convDir).catch(() => [] as string[])).filter(f => f.endsWith('.pb'));
-                for (let i = 0; i < files.length; i += 32) {
-                  const stats = await Promise.all(files.slice(i, i + 32).map(f => lstat(join(convDir, f)).catch(() => null)));
-                  if (stats.some(st => st && nowMs - st.mtimeMs < 3000)) {
-                    hasRunningTask = true;
-                    taskReason = bt('main.task.active_session');
-                    break;
-                  }
-                }
-                if (hasRunningTask) break;
-              }
-            } catch {}
+          // Only fall back to active trajectory write when CDP is not connected to any page.
+          if ((uiRunning || detachedDaemonKinds.includes('language_server')) && !cdpChecked && !hasRunningTask) {
+            if (await detectActivePbConversationWrite(geminiDir, { lsAlive: true, maxLsCpu })) {
+              hasRunningTask = true;
+              taskReason = bt('main.task.active_session');
+            }
           }
           const sshSummary = controller.getActiveSshWindowsSummary();
           reply({
@@ -2522,9 +2519,18 @@ async function run() {
           else if (command === 'toggle') {if(!fixture)throw new Error(bt('main.shortcut_removed'));await controller.toggleLanguage();}
           else if (command === 'reload') await store.reload();
           else if (command === 'stop') {
-            await runShutdownCleanup();
-            reply({ ok: true, status: controller.snapshot() });
-            setTimeout(() => process.exit(0), 50).unref?.();
+            await runShutdownCleanup({ releaseLease: false });
+            let finalized = false;
+            let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+            const finalizeExit = async () => {
+              if (finalized) return;
+              finalized = true;
+              if (fallbackTimer) clearTimeout(fallbackTimer);
+              await backendLease?.release().catch(() => {});
+              process.exit(0);
+            };
+            fallbackTimer = setTimeout(() => { void finalizeExit(); }, 500);
+            reply({ ok: true, status: controller.snapshot() }, () => { void finalizeExit(); });
             return;
           }
           else throw new Error(bt('main.unknown_command'));
@@ -2792,6 +2798,58 @@ async function run() {
     throw error;
   }
 }
+/**
+ * Read-only `.pb` activity probe used by `account_switch_preflight` when CDP is unavailable.
+ * Combines high-CPU grace window with short-interval size/mtime verification so low-CPU streaming
+ * (both on macOS and Windows) is caught without relying solely on a stale mtime snapshot.
+ */
+export async function detectActivePbConversationWrite(
+  geminiDir: string,
+  options: { lsAlive: boolean; maxLsCpu?: number; nowMs?: number; sampleDelayMs?: number }
+): Promise<boolean> {
+  if (!options.lsAlive) return false;
+  const nowMs = options.nowMs ?? Date.now();
+  const maxLsCpu = options.maxLsCpu ?? 0;
+  const sampleDelayMs = Math.max(20, Math.min(500, Math.floor(options.sampleDelayMs ?? 150)));
+  const allowedDataDirs = new Set<string>(ALLOWED_DATA_DIRECTORY_NAMES);
+  try {
+    const entries = await readdir(geminiDir, { withFileTypes: true }).catch(() => [] as any[]);
+    const candidates: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !allowedDataDirs.has(entry.name)) continue;
+      const convDir = join(geminiDir, entry.name, 'conversations');
+      const dirSt = await lstat(convDir).catch(() => null);
+      if (!dirSt) continue;
+      const files = (await readdir(convDir).catch(() => [] as string[])).filter(f => f.endsWith('.pb'));
+      for (let i = 0; i < files.length; i += 32) {
+        const batchPaths = files.slice(i, i + 32).map(f => join(convDir, f));
+        const stats = await Promise.all(batchPaths.map(p => lstat(p).catch(() => null)));
+        for (let j = 0; j < batchPaths.length; j++) {
+          const st = stats[j];
+          if (!st) continue;
+          const ageMs = nowMs - st.mtimeMs;
+          if (maxLsCpu >= 20.0 && ageMs < 10_000) return true;
+          if (ageMs < 1_500) return true;
+          if (ageMs < 4_000) {
+            candidates.push({ filePath: batchPaths[j]!, mtimeMs: st.mtimeMs, size: st.size });
+          }
+        }
+      }
+    }
+    if (candidates.length === 0) return false;
+    await new Promise<void>((resolve) => setTimeout(resolve, sampleDelayMs));
+    const rechecked = await Promise.all(candidates.slice(0, 16).map(c => lstat(c.filePath).catch(() => null)));
+    for (let k = 0; k < rechecked.length; k++) {
+      const st2 = rechecked[k];
+      const prev = candidates[k]!;
+      if (st2 && (st2.mtimeMs > prev.mtimeMs || st2.size > prev.size)) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
 // 仅作为入口脚本直接运行时启动助手；被测试/工具 import 时只暴露纯函数，避免误启动真实 socket。
 // 同路径与 realpath 双判定：经由符号链接路径启动（npm start/打包安装目录）也必须正常运行。
 function isDirectEntry(): boolean {

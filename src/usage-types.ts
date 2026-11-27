@@ -297,6 +297,17 @@ export function isUnknownModelName(name: string | null | undefined): boolean {
   return clean === CANONICAL_UNKNOWN_MODEL || clean.toLowerCase() === 'unknown model';
 }
 
+const UNRESOLVED_MODEL_NAME_RE =
+  /\borchestrator\b|^gemini-flash-worker|^MODEL_PLACEHOLDER_M\d+$|^Gemini\s+Flash$/i;
+
+/** Returns true when a cached event model string is still an unresolved placeholder or generic label. */
+export function hasUnresolvedModelName(model: string | null | undefined): boolean {
+  if (typeof model !== 'string') return true;
+  const trimmed = model.trim();
+  if (!trimmed) return true;
+  return UNRESOLVED_MODEL_NAME_RE.test(trimmed);
+}
+
 // 1A-05 思考档位后缀：统一从 model-identity.ts 单一事实源导入（零重复正则）
 const ORCHESTRATOR_THINKING_SUFFIX_RE = THINKING_EFFORT_SUFFIX_RE;
 const USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE = TIERED_OR_THINKING_EFFORT_SUFFIX_RE;

@@ -116,6 +116,7 @@ export interface UiConfig {
   quotaRefreshMinutes: number;
   hudEnabled: boolean;
   autoPricingSyncEnabled: boolean;
+  autoDictionarySyncEnabled: boolean;
   launchAntigravityOnStart: boolean;
   syncAntigravityLifecycle: boolean;
   autoUpdateEnabled: boolean;
@@ -334,6 +335,7 @@ export interface UsageSummaryReply {
   ok?: boolean;
   period: UsagePeriodKey;
   snapshotId?: string;
+  snapshot_id?: string;
   selectedEnvironmentId?: string;
   selected_environment_id?: string;
   selectedAccountId?: string;
@@ -418,6 +420,9 @@ export interface AccountRecord {
   revision?: string;
   quota_last_updated?: number;
   quotaLastUpdated?: number;
+  persisted_quota_last_updated?: number;
+  quotaSourceEnvironmentId?: string | null;
+  activeRemoteEnvIds?: string[];
   quota_refresh_error?: string;
   credentialReadiness?: {
     state?: string;
@@ -704,4 +709,35 @@ export interface PricingPayload {
     enabled?: boolean;
     autoSyncEnabled?: boolean;
   };
+}
+
+export interface DictionarySyncStatus {
+  autoSyncEnabled: boolean;
+  active: boolean;
+  lastSyncAt: number;
+  lastCheckAt: number;
+  lastSyncSuccess: boolean | null;
+  lastCheckSuccess: boolean | null;
+  lastSyncError?: string;
+  latestAntigravityVersion?: string;
+  builtinAntigravityVersion: string;
+  entryCount: number;
+  remoteBundleCount: number;
+  sourceUrl: string;
+}
+
+export interface DictionarySyncReply {
+  ok: boolean;
+  synced?: boolean;
+  unchanged?: boolean;
+  upToDateWithBuiltin?: boolean;
+  builtinNewerThanRemote?: boolean;
+  active?: boolean;
+  latestAntigravityVersion?: string;
+  builtinAntigravityVersion?: string;
+  entryCount?: number;
+  remoteBundleCount?: number;
+  sourceUrl?: string;
+  error?: string;
+  status?: DictionarySyncStatus;
 }

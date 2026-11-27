@@ -825,7 +825,7 @@ export function OverviewPage() {
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        <BrandIcons fallbackName={localizedModelLabel(item.model, locale)} size={14} isDark={isDark} />
+                        <BrandIcons modelId={item.modelId} fallbackName={localizedModelLabel(item.model, locale)} size={14} isDark={isDark} />
                         <span
                           style={{
                             fontSize: 12.5,

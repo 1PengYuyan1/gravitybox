@@ -926,7 +926,7 @@ export function MaintenanceModal({
               onClick={handleShowInExplorer}
             >
               <FolderOpen size={12} />
-              <span>{t('maintenance.simple.btn_show_finder')}</span>
+              <span>{t('maintenance.simple.btn_show_finder.win')}</span>
             </button>
           </div>
         </div>

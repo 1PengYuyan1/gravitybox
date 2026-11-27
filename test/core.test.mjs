@@ -240,12 +240,14 @@ test('Controller 重启恢复：sync 清理无法恢复的未就绪会话，resu
 
     targetsPayload = [];
     controller['reconnectionDelay'] = 30000;
-    controller['unverifiedWindowRetries'] = 12;
+    controller['unverifiedLocalRetries'].set('page-1', 12);
+    controller['pendingRemoteTargets'].set('ssh-1', { url: 'https://127.0.0.1:44139/', tries: 30, exhausted: true });
     controller['paused'] = true;
     await controller.resume();
 
     assert.equal(controller['reconnectionDelay'], 1000);
-    assert.equal(controller['unverifiedWindowRetries'], 0);
+    assert.equal(controller['unverifiedLocalRetries'].size, 0);
+    assert.equal(controller['pendingRemoteTargets'].size, 0);
   } finally {
     await controller.stop();
     server.closeAllConnections?.();

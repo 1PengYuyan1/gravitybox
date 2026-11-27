@@ -432,16 +432,7 @@ enum ModelUsageFold {
     }
 
     static func foldThinkingVariants(_ rows: [[String: Any]]) -> [[String: Any]] {
-        guard rows.count > 1 else {
-            return rows.map { item in
-                guard let raw = item["model"] as? String else { return item }
-                let folded = baseModelKey(for: raw)
-                guard folded != raw else { return item }
-                var copy = item
-                copy["model"] = folded
-                return copy
-            }
-        }
+        guard !rows.isEmpty else { return [] }
         var order: [String] = []
         var buckets: [String: (row: [String: Any], total: Int, input: Int, output: Int, cached: Int, cacheWrite: Int, req: Int, usd: Double, unpriced: Int, anyPriced: Bool, allPriced: Bool, anyExpired: Bool, medianTps: Double?, bestSpeedSampleCount: Int, totalSpeedSamples: Int, speedOutputTokens: Double, speedDurationSeconds: Double)] = [:]
         for item in rows {

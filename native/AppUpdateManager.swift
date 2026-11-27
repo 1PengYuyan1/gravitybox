@@ -442,6 +442,38 @@ final class AppUpdateManager {
     }
 
     final class HttpsOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        private struct ProxyCredentialEntry {
+            let host: String
+            let port: Int
+            let user: String
+            let password: String
+        }
+
+        private let proxyCredentials: [ProxyCredentialEntry]
+
+        init(proxyResolution: ProxyResolution? = nil) {
+            var entries: [ProxyCredentialEntry] = []
+            if case let .active(httpUrl, httpsUrl, _, _) = proxyResolution {
+                for raw in [httpUrl, httpsUrl] {
+                    if let components = URLComponents(string: raw),
+                       let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !host.isEmpty,
+                       let port = components.port,
+                       let user = components.user,
+                       !user.isEmpty {
+                        entries.append(ProxyCredentialEntry(
+                            host: host,
+                            port: port,
+                            user: user,
+                            password: components.password ?? ""
+                        ))
+                    }
+                }
+            }
+            self.proxyCredentials = entries
+            super.init()
+        }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -455,10 +487,37 @@ final class AppUpdateManager {
             }
             completionHandler(request)
         }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            let space = challenge.protectionSpace
+            let method = space.authenticationMethod
+            let allowedMethod = method == NSURLAuthenticationMethodHTTPBasic
+                || method == NSURLAuthenticationMethodHTTPDigest
+                || method == NSURLAuthenticationMethodDefault
+            guard space.isProxy(),
+                  challenge.previousFailureCount == 0,
+                  allowedMethod,
+                  !proxyCredentials.isEmpty else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            let host = space.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let matched = proxyCredentials.first(where: { $0.host == host && $0.port == space.port }) else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            let credential = URLCredential(user: matched.user, password: matched.password, persistence: .forSession)
+            completionHandler(.useCredential, credential)
+        }
     }
 
     static func applyProxy(_ resolution: ProxyResolution, to config: URLSessionConfiguration) {
-        guard case let .active(httpUrl, httpsUrl, _, _) = resolution else { return }
+        guard case let .active(httpUrl, httpsUrl, noProxy, _) = resolution else { return }
         var dict: [AnyHashable: Any] = [:]
         if let u = URL(string: httpUrl), let host = u.host, let port = u.port {
             dict[kCFNetworkProxiesHTTPEnable as String] = 1
@@ -469,6 +528,13 @@ final class AppUpdateManager {
             dict[kCFNetworkProxiesHTTPSEnable as String] = 1
             dict[kCFNetworkProxiesHTTPSProxy as String] = host
             dict[kCFNetworkProxiesHTTPSPort as String] = port
+        }
+        let exceptions = noProxy
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !exceptions.isEmpty {
+            dict[kCFNetworkProxiesExceptionsList as String] = exceptions
         }
         if !dict.isEmpty {
             config.connectionProxyDictionary = dict
@@ -485,7 +551,7 @@ final class AppUpdateManager {
         config.timeoutIntervalForResource = resourceTimeout
         config.waitsForConnectivity = false
         applyProxy(resolution, to: config)
-        return URLSession(configuration: config, delegate: HttpsOnlyRedirectDelegate(), delegateQueue: nil)
+        return URLSession(configuration: config, delegate: HttpsOnlyRedirectDelegate(proxyResolution: resolution), delegateQueue: nil)
     }
 
     private final class LockedDownloadHandle: @unchecked Sendable {
@@ -862,6 +928,7 @@ final class AppUpdateManager {
                 if isDir && name == "transactions" {
                     if snapshot.isInstalling { continue }
                     if let txEntries = try? fm.contentsOfDirectory(at: entryURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
+                        let currentBundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
                         var confirmedTransactions: [(txURL: URL, receipt: UpdateInstallReceipt, modifiedAt: Date)] = []
                         for txURL in txEntries {
                             let txValues = try? txURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
@@ -872,22 +939,44 @@ final class AppUpdateManager {
                                 continue
                             }
                             if let rData = try? Data(contentsOf: receiptURL),
-                               let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData),
-                               receipt.phase == "confirmed" {
-                                for stagedName in ["GravityBox.app", "installer", "mount", "i18n"] {
-                                    let stagedItem = txURL.appendingPathComponent(stagedName)
-                                    if fm.fileExists(atPath: stagedItem.path), (try? fm.removeItem(at: stagedItem)) != nil {
+                               let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData) {
+                                if receipt.phase == "confirmed" {
+                                    for stagedName in ["GravityBox.app", "installer", "mount", "i18n"] {
+                                        let stagedItem = txURL.appendingPathComponent(stagedName)
+                                        if fm.fileExists(atPath: stagedItem.path), (try? fm.removeItem(at: stagedItem)) != nil {
+                                            cleanedCount += 1
+                                        }
+                                    }
+                                    let receiptMtime = (try? receiptURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                                        ?? txValues?.contentModificationDate
+                                        ?? .distantPast
+                                    confirmedTransactions.append((txURL: txURL, receipt: receipt, modifiedAt: receiptMtime))
+                                } else if receipt.phase == "rolled-back" {
+                                    // Rolled-back transactions leave the broken new bundle at `backupPath` and keep no valid recovery point.
+                                    let backupURL = URL(fileURLWithPath: receipt.backupPath)
+                                    let targetURL = URL(fileURLWithPath: receipt.targetPath)
+                                    let backupResolved = backupURL.resolvingSymlinksInPath().standardizedFileURL.path
+                                    let backupIsSymlink = (try? backupURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                                    var backupRemovalFailed = false
+                                    if !backupIsSymlink,
+                                       backupURL != targetURL,
+                                       backupResolved != currentBundlePath,
+                                       backupURL.deletingLastPathComponent() == targetURL.deletingLastPathComponent(),
+                                       backupURL.lastPathComponent.hasPrefix(".GravityBox-backup-"),
+                                       fm.fileExists(atPath: backupURL.path) {
+                                        if (try? fm.removeItem(at: backupURL)) != nil {
+                                            cleanedCount += 1
+                                        } else {
+                                            backupRemovalFailed = true
+                                        }
+                                    }
+                                    if !backupRemovalFailed, (try? fm.removeItem(at: txURL)) != nil {
                                         cleanedCount += 1
                                     }
                                 }
-                                let receiptMtime = (try? receiptURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-                                    ?? txValues?.contentModificationDate
-                                    ?? .distantPast
-                                confirmedTransactions.append((txURL: txURL, receipt: receipt, modifiedAt: receiptMtime))
                             }
                         }
                         if confirmedTransactions.count > 1 {
-                            let currentBundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
                             let sortedConfirmed = confirmedTransactions.sorted { lhs, rhs in
                                 if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
                                 return lhs.txURL.lastPathComponent > rhs.txURL.lastPathComponent

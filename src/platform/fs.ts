@@ -1,4 +1,4 @@
-import { constants, cpSync, existsSync, lstatSync, renameSync, rmSync, type Stats } from 'node:fs';
+import { constants, cpSync, lstatSync, renameSync, rmSync, type Stats } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { trashMove, type Win32HelperOptions } from './win32-helper.js';
 
@@ -130,7 +130,10 @@ export async function atomicRenameWithRetry(
               await sleep(delayMs, options.signal);
             }
           }
-          const destIsDir = existsSync(dest) && lstatSync(dest).isDirectory();
+          let destIsDir = false;
+          try {
+            destIsDir = lstatSync(dest).isDirectory();
+          } catch {}
           if (destIsDir) {
             const backup = `${dest}.exdev-bak-${suffix}.tmp`;
             await atomicRenameWithRetry(dest, backup, sameVolumeOpts);
@@ -150,8 +153,30 @@ export async function atomicRenameWithRetry(
           try { rmFn(staging, rmOpts); } catch {}
           throw cpError;
         }
-        rmFn(src, rmOpts);
-        return;
+        const srcRmMaxRetries = platform === 'win32' ? Math.max(3, maxRetries) : 2;
+        for (let rmAttempt = 0; ; rmAttempt++) {
+          options.signal?.throwIfAborted();
+          try {
+            rmFn(src, rmOpts);
+            return;
+          } catch (rmError) {
+            const rmCode = (rmError as NodeJS.ErrnoException | undefined)?.code;
+            if (rmCode === 'ENOENT') return;
+            const retryable =
+              rmCode === 'EBUSY' ||
+              rmCode === 'EAGAIN' ||
+              rmCode === 'EPERM' ||
+              (platform === 'win32' && rmCode === 'EACCES');
+            if (rmAttempt >= srcRmMaxRetries || !retryable) {
+              if (rmError && typeof rmError === 'object') {
+                (rmError as { destCommitted?: boolean }).destCommitted = true;
+              }
+              throw rmError;
+            }
+            const delayMs = Math.min(300, baseDelayMs * (2 ** rmAttempt)) + Math.floor(Math.random() * 15);
+            await sleep(delayMs, options.signal);
+          }
+        }
       }
       if (attempt >= maxRetries || !code || !WINDOWS_RETRYABLE_RENAME_CODES.has(code)) {
         throw error;

@@ -42,16 +42,25 @@ export function SingleBrandIcon({
 
 export function BrandIcons({
   brands,
+  modelId,
   fallbackName,
   size = 15,
   isDark = false,
 }: {
   brands?: Brand[];
+  modelId?: string;
   fallbackName?: string;
   size?: number;
   isDark?: boolean;
 }) {
-  const resolved = brands && brands.length > 0 ? brands : inferredBrands(fallbackName ?? '');
+  const resolved = (() => {
+    if (brands && brands.length > 0) return brands;
+    if (modelId && modelId.trim()) {
+      const byId = inferredBrands(modelId);
+      if (byId.length > 0) return byId;
+    }
+    return inferredBrands(fallbackName ?? '');
+  })();
   if (resolved.length === 0) {
     return <Sparkles size={size} style={{ color: 'var(--blue)', flexShrink: 0 }} />;
   }
