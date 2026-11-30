@@ -49,7 +49,7 @@
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox**（`GravityBox v1.3.0`）是一款专为 **Google Antigravity** 官方正式版（`2.23.0`–`2.36.0`，更高版本自适应兼容）打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、配额监控、等效费用核算、安全切号与双语热适配。
+**GravityBox**（`GravityBox v1.3.0`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、配额监控、等效费用核算、安全切号与双语热适配。
 
 | 核心功能 | 能为你解决什么 |
 | :--- | :--- |
@@ -217,13 +217,20 @@
 
 | 目标平台 | 前端与隔离机制 | 获取与验收状态 |
 | :--- | :--- | :--- |
-| **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · 钥匙串与 `0600` 文件 | **原生主线（作者已实机验收）**：[GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 提供预构建 `GravityBox-<version>-arm64.dmg` |
+| **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · 钥匙串与 `0600` 文件 | **原生主线**：[GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 提供预构建 `GravityBox-<version>-arm64.dmg` |
 | **macOS 14+ (Intel `x86_64`)** | 同源原生 Swift 6 / AppKit 技术栈 | **本机源码构建**：在源码目录运行 `npm ci && npm run package:mac` |
 | **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 助手 · SID 鉴权 Named Pipe · 凭据管理器 | **社区预览版**：随社区验收附挂 `-setup.exe` 与便携 `.zip` 至 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest)（免编译使用，各版状态见 [`CHANGELOG.md`](./CHANGELOG.md)） |
 
-- **安装获取**：需配合官方正式版 **Antigravity** 使用（不支持也不改动 Insiders）。
-  - **macOS (Apple Silicon)**：前往 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg`，将 **GravityBox.app** 拖入 **Applications**；因开源版采用本地签名，首次打开若被 Gatekeeper 拦截，执行一次 `xattr -cr /Applications/GravityBox.app` 即可。
-  - **Windows x64 (Preview)**：前往 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载用户级安装器 `-setup.exe` 或便携包 `.zip`（需系统 WebView2 运行时），也可运行 [`tools/install-win.ps1`](tools/install-win.ps1) 完成带 `.sha256` 校验的自动安装。
+- **安装获取**：需配合官方正式版 **Antigravity** 使用。
+  - **macOS (Apple Silicon)**：通过 Homebrew Cask 一键安装（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg` 拖入 **Applications**），首次打开若被 Gatekeeper 拦截，执行一次放行命令即可（开源版采用本地签名）：
+    ```bash
+    brew install --cask enzoo404/tap/gravitybox
+    xattr -cr /Applications/GravityBox.app
+    ```
+  - **Windows x64 (Preview)**：在 PowerShell 运行带 `.sha256` 校验的一键安装命令（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / 便携包 `.zip`；需系统 WebView2 运行时）：
+    ```powershell
+    irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
+    ```
 - **启动连接**：打开 **GravityBox** 后点击 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若 `2.33.0+` 从外部直接启动且未开调试端口，点击横幅 **「安全重启以连接」** 即可优雅重连。
 - **升级与卸载**：升级自动保留本地数据（macOS 位于 `~/Library/Application Support/GravityBox`，Windows 位于 `%APPDATA%\GravityBox`）；卸载直接退出并移除应用即可（官方 Antigravity 从未被修改）。
 

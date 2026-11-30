@@ -49,7 +49,7 @@
 
 > **100% local · Zero telemetry · Zero binary patches · No API proxy · Open source (MIT)**
 
-**GravityBox** (`GravityBox v1.3.0`) brings real-time observability, quota clarity, and multi-account control to the official stable release of **Google Antigravity** (`2.23.0`–`2.36.0`, with adaptive support for newer builds). Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+**GravityBox** (`GravityBox v1.3.0`) brings real-time observability, quota clarity, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
 
 | Feature | What It Gives You |
 | :--- | :--- |
@@ -217,13 +217,20 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 
 | Platform | Stack & Credential Isolation | Distribution Status |
 | :--- | :--- | :--- |
-| **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · Keychain & `0600` files | **Primary Edition (Author-verified)**: Prebuilt `GravityBox-<version>-arm64.dmg` on [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) |
+| **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · Keychain & `0600` files | **Primary Edition**: Prebuilt `GravityBox-<version>-arm64.dmg` on [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) |
 | **macOS 14+ (Intel `x86_64`)** | Same native Swift 6 / AppKit stack | **Local Source Build**: Build and package natively via `npm ci && npm run package:mac` |
 | **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 helper · SID-verified Named Pipe · Credential Manager | **Community Preview**: Prebuilt `-setup.exe` & portable `.zip` attached to [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) upon community verification (see [`CHANGELOG.md`](./CHANGELOG.md)) |
 
-- **Install**: Requires the official stable **Antigravity** app (Insiders is not supported or altered).
-  - **macOS (Apple Silicon)**: Download the `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest), drag **GravityBox.app** into **Applications**, and clear Gatekeeper once (`xattr -cr /Applications/GravityBox.app`, since open-source builds are ad-hoc signed).
-  - **Windows x64 (Preview)**: Download `-setup.exe` or portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) (requires the system WebView2 runtime), or run [`tools/install-win.ps1`](tools/install-win.ps1) for automated `.sha256`-verified installation.
+- **Install**: Requires the official stable **Antigravity** app.
+  - **macOS (Apple Silicon)**: Install via Homebrew Cask (or download `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) and drag to **Applications**), then clear Gatekeeper once (ad-hoc signed):
+    ```bash
+    brew install --cask enzoo404/tap/gravitybox
+    xattr -cr /Applications/GravityBox.app
+    ```
+  - **Windows x64 (Preview)**: Run the `.sha256`-verified PowerShell installer (or download `-setup.exe` / portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires the system WebView2 runtime):
+    ```powershell
+    irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
+    ```
 - **Connect**: Open **GravityBox** and click **Open Antigravity** (or enable **Settings → Auto-Open Antigravity on Launch**). If Antigravity `2.33.0+` was launched externally without a debug port, click **Safe Relaunch to Connect** for a graceful restart.
 - **Upgrade & Uninstall**: Upgrades keep your local data (`~/Library/Application Support/GravityBox` on macOS; `%APPDATA%\GravityBox` on Windows). To uninstall, quit and remove GravityBox—official Antigravity files are never touched.
 
