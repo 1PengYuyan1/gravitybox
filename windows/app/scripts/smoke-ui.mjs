@@ -901,6 +901,11 @@ function startDistServer({ preview = false, version = '1.3.0' } = {}) {
           res.end(mockScript);
           return;
         }
+        if (url.pathname === '/favicon.ico' && !existsSync(join(distDir, 'favicon.ico'))) {
+          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
         const relPath = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
         const fullPath = resolve(distDir, relPath);
         if (!fullPath.startsWith(distDir + (process.platform === 'win32' ? '\\' : '/')) && fullPath !== join(distDir, 'index.html')) {
@@ -1049,7 +1054,8 @@ async function runSmoke({ screenshotDir = null } = {}) {
       });
       cdp.on('Log.entryAdded', (params) => {
         if (params.entry?.level === 'error') {
-          errors.push(`[log.error] ${params.entry.text || ''}`);
+          const urlSuffix = params.entry.url ? ` (${params.entry.url})` : '';
+          errors.push(`[log.error] ${params.entry.text || ''}${urlSuffix}`);
         }
       });
 
