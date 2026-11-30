@@ -158,6 +158,7 @@ test('Linux Secret Service keychain round-trip on isolated test entry', { skip: 
 
 test('Linux PyQt5 frontend Python modules pass import and l10n checks', { skip: process.platform !== 'linux' }, async () => {
   const script = `
+import json
 import sys
 from pathlib import Path
 sys.path.insert(0, 'linux')
@@ -167,7 +168,8 @@ from gravitybox.theme import LIGHT, DARK, build_stylesheet
 from gravitybox.widgets import format_tokens, format_usd, format_bytes
 
 root = resolve_resource_root()
-assert read_app_version(root) == '1.1.3'
+expected_version = json.loads((root / 'package.json').read_text('utf-8'))['version']
+assert read_app_version(root) == expected_version
 zh = L10n(root, 'zh-Hans')
 en = L10n(root, 'en')
 assert zh.is_zh and not en.is_zh

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, resolve } from 'node:path';
 import { fileSha256, sourceDigest } from './release-integrity.mjs';
+import { releaseArchSuffix, releaseDmgName } from './native-target.mjs';
 import { parseTestCounts, parseBrowserLog, parseGateLog, countFiles } from './update-acceptance.mjs';
 
 /**
@@ -21,6 +22,27 @@ const shorten = (value) => { const text = String(value); return text.length > 22
 
 function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function parseCargoPackageVersion(tomlText) {
+  if (typeof tomlText !== 'string') return null;
+  let inPackage = false;
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const stripped = rawLine.replace(/#.*$/, '').trim();
+    if (!stripped) continue;
+    const section = /^\[([^\]]+)\]$/.exec(stripped);
+    if (section) {
+      inPackage = section[1].trim() === 'package';
+      continue;
+    }
+    if (!inPackage) continue;
+    const match = /^version\s*=\s*(?:"([^"]+)"|'([^']+)')$/.exec(stripped);
+    if (match) {
+      const ver = (match[1] ?? match[2] ?? '').trim();
+      return ver || null;
+    }
+  }
+  return null;
 }
 
 function lastAccountExampleEmail(text) {
@@ -54,7 +76,6 @@ export async function collectDocFacts({
   const pkg = await readJson(join(root, 'package.json'));
   const version = pkg?.version ?? null;
   const verified = sourceOnly ? null : await readJson(join(root, '.cache/verified-release.json'));
-  const buildInfo = sourceOnly ? null : await readJson(join(installedApp, 'Contents/Resources/build-info.json'));
   const digest = await sourceDigest(root).catch(() => null);
   const verifiedDigest = verified?.digest ?? null;
   const reportDir = (!sourceOnly && version) ? join(root, '质检报告', `${version}-改造验收`) : null;
@@ -70,7 +91,7 @@ export async function collectDocFacts({
       gates.push({ version: name.replace(/^词典门禁-/, '').replace(/\.log$/, ''), pass: parsed.pass });
     }
   }
-  const dmg = (!sourceOnly && version) ? join(root, '成品', `GravityBox-${version}-arm64.dmg`) : null;
+  const dmg = (!sourceOnly && version) ? join(root, '成品', releaseDmgName(version)) : null;
   const dmgSHA256 = dmg && existsSync(dmg) ? await fileSha256(dmg) : null;
   const installedFiles = (!sourceOnly && existsSync(installedApp)) ? await countFiles(installedApp) : null;
   const accountsIndex = sourceOnly ? null : await readJson(accountsPath);
@@ -89,10 +110,13 @@ export async function checkDocs({
   summaryPath = join(root, '文档', '当前版本验收摘要.json'),
   agentsPath = join(root, 'AGENTS.md'),
   readmePath = join(root, 'README.md'),
-  readmeZhPath = join(root, 'README.zh-CN.md'),
+  readmeZhPath = join(root, 'README_ZH.md'),
+  readmeZhLegacyPath = join(root, 'README.zh-CN.md'),
   readmeEnPath = join(root, 'README_EN.md'),
   changelogPath = join(root, 'CHANGELOG.md'),
   projectPath = join(root, 'PROJECT.md'),
+  securityPath = join(root, 'SECURITY.md'),
+  bundlePath = join(root, 'src', 'bundle.ts'),
   screenshotsReadmePath = join(root, 'assets/screenshots/README.md'),
   installedApp = '/Applications/GravityBox.app',
   accountsPath = join(homedir(), 'Library', 'Application Support', 'GravityBox', 'accounts.json'),
@@ -124,7 +148,16 @@ export async function checkDocs({
         verify('error', 'SUMMARY_DMG_MISMATCH', summaryFile, null, `dmgSHA256 ${shorten(summary.dmgSHA256)} ≠ 实际 ${shorten(actual)}`, summary.dmgSHA256.toLowerCase() === actual);
       }
       if (facts.installedFiles !== null && typeof summary.installedFilesVerified === 'number') verify('error', 'SUMMARY_INSTALLED_FILES_MISMATCH', summaryFile, null, `installedFilesVerified ${summary.installedFilesVerified} ≠ 实机 ${facts.installedFiles}`, summary.installedFilesVerified === facts.installedFiles);
-      if (facts.unit?.tests != null && summary.automated?.unitIntegrationPassed != null) verify('error', 'SUMMARY_UNIT_COUNT_MISMATCH', summaryFile, null, `automated.unitIntegrationPassed ${summary.automated.unitIntegrationPassed} ≠ 日志 ${facts.unit.tests}`, summary.automated.unitIntegrationPassed === facts.unit.tests);
+      const expectedPassed = facts.unit?.pass ?? facts.unit?.tests ?? null;
+      if (expectedPassed != null && summary.automated?.unitIntegrationPassed != null) verify('error', 'SUMMARY_UNIT_COUNT_MISMATCH', summaryFile, null, `automated.unitIntegrationPassed ${summary.automated.unitIntegrationPassed} ≠ 通过数 ${expectedPassed}`, summary.automated.unitIntegrationPassed === expectedPassed);
+      if (facts.unit?.tests != null && summary.automated?.unitIntegrationTotal != null) verify('error', 'SUMMARY_UNIT_TOTAL_MISMATCH', summaryFile, null, `automated.unitIntegrationTotal ${summary.automated.unitIntegrationTotal} ≠ 总数 ${facts.unit.tests}`, summary.automated.unitIntegrationTotal === facts.unit.tests);
+      if (facts.unit?.skipped != null && summary.automated?.unitIntegrationSkipped != null) verify('error', 'SUMMARY_UNIT_SKIPPED_MISMATCH', summaryFile, null, `automated.unitIntegrationSkipped ${summary.automated.unitIntegrationSkipped} ≠ 跳过数 ${facts.unit.skipped}`, summary.automated.unitIntegrationSkipped === facts.unit.skipped);
+      if ((facts.unit?.fail ?? 0) > 0 || (summary.automated?.unitIntegrationFailed ?? 0) > 0) {
+        verify('error', 'SUMMARY_UNIT_FAILED', summaryFile, null, `单元与集成存在失败用例（fail=${facts.unit?.fail ?? summary.automated?.unitIntegrationFailed}）`, false);
+      }
+      if (summary.manualAcceptanceStatus === 'stale' || (summary.manualAcceptanceDmgSHA256 && summary.dmgSHA256 && String(summary.manualAcceptanceDmgSHA256).toLowerCase() !== String(summary.dmgSHA256).toLowerCase())) {
+        verify('error', 'SUMMARY_MANUAL_ACCEPTANCE_STALE', summaryFile, null, `人工验收记录绑定的 DMG 哈希与当前成品不一致（status=${summary.manualAcceptanceStatus ?? 'mismatch'}），需重新实机验收`, false);
+      }
       if (facts.browser?.passed != null && summary.automated?.browserPassed != null) verify('error', 'SUMMARY_BROWSER_COUNT_MISMATCH', summaryFile, null, `automated.browserPassed ${summary.automated.browserPassed} ≠ 日志 ${facts.browser.passed}`, summary.automated.browserPassed === facts.browser.passed);
       if (Array.isArray(summary.automated?.dictionaryGates) && facts.gates.length) {
         const actual = facts.gates.filter(gate => gate.pass === true).map(gate => gate.version).sort().join(',');
@@ -138,10 +171,11 @@ export async function checkDocs({
   const checkDocFile = async (file, path) => {
     const text = await readText(path);
     if (text === null) { add('error', 'DOC_MISSING', file, null, '缺少文档文件'); return; }
-    // DMG 路径：所有出现过的成品 DMG 都必须存在
+    // DMG 路径：文档里出现的成品 DMG 都必须是真实存在的；只校验当前架构，避免 Intel 机器因为文档示例里的 arm64 包误报
     if (!sourceOnly) {
-      for (const match of text.matchAll(/成品\/(GravityBox-[0-9]+\.[0-9]+\.[0-9]+-arm64\.dmg)/g)) {
+      for (const match of text.matchAll(/成品\/(GravityBox-[0-9]+\.[0-9]+\.[0-9]+-(?:arm64|x86_64)\.dmg)/g)) {
         const name = match[1];
+        if (!name.endsWith(`-${releaseArchSuffix()}.dmg`)) continue;
         const line = text.slice(0, match.index).split('\n').length;
         verify('error', 'DOC_DMG_PATH_MISSING', file, line, `文档引用的成品 DMG 不存在：成品/${name}`, existsSync(join(root, '成品', name)));
       }
@@ -153,9 +187,11 @@ export async function checkDocs({
     if (!sourceOnly) {
       // 测试数（只看最近一次声明，兼容历史段落）
       const unitClaim = lastClaim(text, /(\d+)\/(\d+)\s*单元与集成/g);
-      if (unitClaim && facts.unit?.tests != null) {
+      if (unitClaim && (facts.unit?.pass != null || facts.unit?.tests != null)) {
         const claimed = Number(unitClaim.groups[0]);
-        verify('error', 'DOC_UNIT_COUNT_STALE', file, unitClaim.line, `最近声明 ${unitClaim.text.trim()} ≠ 日志 ${facts.unit.tests}`, claimed === facts.unit.tests && Number(unitClaim.groups[1]) === facts.unit.tests);
+        const expectedPass = facts.unit.pass ?? facts.unit.tests;
+        const expectedTotal = facts.unit.tests ?? expectedPass;
+        verify('error', 'DOC_UNIT_COUNT_STALE', file, unitClaim.line, `最近声明 ${unitClaim.text.trim()} ≠ 日志 ${expectedPass}/${expectedTotal}`, claimed === expectedPass && Number(unitClaim.groups[1]) === expectedTotal);
       }
       const browserClaim = lastClaim(text, /(\d+)\/(\d+)\s*(?:独立)?浏览器/g);
       if (browserClaim && facts.browser?.passed != null) {
@@ -177,10 +213,78 @@ export async function checkDocs({
     }
   };
 
-  if (existsSync(agentsPath)) await checkDocFile('AGENTS.md', agentsPath);
+  let latestSupportedBundle = null;
+  if (existsSync(bundlePath)) {
+    const bundleSource = await readText(bundlePath);
+    const bundleBlock = bundleSource?.match(/export const SUPPORTED_BUNDLES\s*=\s*new Map\(\[([\s\S]*?)\]\);/)?.[1] ?? '';
+    const bundleVersions = [...bundleBlock.matchAll(/\['(\d+\.\d+\.\d+)'\s*,/g)].map(match => match[1]);
+    if (bundleVersions.length > 0) {
+      bundleVersions.sort((a, b) => {
+        const pa = a.split('.').map(Number);
+        const pb = b.split('.').map(Number);
+        for (let i = 0; i < 3; i++) {
+          if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
+        }
+        return 0;
+      });
+      latestSupportedBundle = bundleVersions[bundleVersions.length - 1];
+    }
+  }
+
+  const checkSupportedBundleRange = (file, text) => {
+    if (!latestSupportedBundle || !text) return;
+    for (const match of text.matchAll(/(?:`?2\.23\.0`?)\s*(?:–|—|~|～|-)\s*`?(\d+\.\d+\.\d+)`?/g)) {
+      const upper = match[1];
+      const line = text.slice(0, match.index).split('\n').length;
+      verify(
+        'error',
+        'DOC_SUPPORTED_BUNDLE_STALE',
+        file,
+        line,
+        `受支持 Antigravity 版本上限 ${upper} ≠ SUPPORTED_BUNDLES 最新版本 ${latestSupportedBundle}`,
+        upper === latestSupportedBundle,
+      );
+    }
+  };
+
+  if (existsSync(agentsPath)) {
+    await checkDocFile('AGENTS.md', agentsPath);
+    checkSupportedBundleRange('AGENTS.md', await readText(agentsPath));
+  }
   await checkDocFile('README.md', readmePath);
-  if (existsSync(readmeZhPath)) await checkDocFile('README.zh-CN.md', readmeZhPath);
-  if (existsSync(readmeEnPath)) await checkDocFile('README_EN.md', readmeEnPath);
+  const readmeMainText = await readText(readmePath);
+  checkSupportedBundleRange('README.md', readmeMainText);
+  if (existsSync(readmeZhPath)) {
+    await checkDocFile('README_ZH.md', readmeZhPath);
+    const readmeZhText = await readText(readmeZhPath);
+    checkSupportedBundleRange('README_ZH.md', readmeZhText);
+    if (readmeMainText && readmeZhText && !existsSync(readmeEnPath)) {
+      verify(
+        'error',
+        'DOC_BILINGUAL_SWITCH_MISSING',
+        'README.md',
+        null,
+        'README.md 缺少指向 ./README_ZH.md 的简体中文切换链接',
+        /href=["'](?:\.\/)?README_ZH\.md["']|\]\((?:\.\/)?README_ZH\.md\)/.test(readmeMainText),
+      );
+      verify(
+        'error',
+        'DOC_BILINGUAL_SWITCH_MISSING',
+        'README_ZH.md',
+        null,
+        'README_ZH.md 缺少指向 ./README.md 的英文切换链接',
+        /href=["'](?:\.\/)?README\.md["']|\]\((?:\.\/)?README\.md\)/.test(readmeZhText),
+      );
+    }
+  }
+  if (existsSync(readmeZhLegacyPath)) {
+    await checkDocFile('README.zh-CN.md', readmeZhLegacyPath);
+    checkSupportedBundleRange('README.zh-CN.md', await readText(readmeZhLegacyPath));
+  }
+  if (existsSync(readmeEnPath)) {
+    await checkDocFile('README_EN.md', readmeEnPath);
+    checkSupportedBundleRange('README_EN.md', await readText(readmeEnPath));
+  }
 
   if (existsSync(changelogPath) && facts.version) {
     const changelogText = await readText(changelogPath);
@@ -215,6 +319,24 @@ export async function checkDocs({
       } else {
         verify('error', 'DOC_VERSION_MISSING', 'PROJECT.md', null, `PROJECT.md 未声明当前版本 ${facts.version}`, false);
       }
+      checkSupportedBundleRange('PROJECT.md', projectText);
+    }
+  }
+
+  if (existsSync(securityPath) && facts.version) {
+    const securityText = await readText(securityPath);
+    const minorMatch = /^(\d+)\.(\d+)\.\d+$/.exec(facts.version);
+    if (securityText !== null && minorMatch) {
+      const minorSeries = `${minorMatch[1]}.${minorMatch[2]}.x`;
+      const hasCurrentSeries = new RegExp(`^\\|\\s*\`?${escapeRegExp(minorSeries)}\`?\\s*\\|[^\\n]*(?:white_check_mark|当前维护|supported)`, 'mi').test(securityText);
+      verify(
+        'error',
+        'SECURITY_VERSION_STALE',
+        'SECURITY.md',
+        null,
+        `SECURITY.md 受支持版本表缺少当前维护系列 ${minorSeries}`,
+        hasCurrentSeries,
+      );
     }
   }
 
@@ -228,6 +350,56 @@ export async function checkDocs({
     }
   }
 
+  if (facts.version) {
+    const winJsonChecks = [
+      { rel: 'windows/app/package.json', readVersion: (json) => json?.version ?? null },
+      {
+        rel: 'windows/app/package-lock.json',
+        readVersion: (json) => {
+          const top = json?.version ?? null;
+          const rootPkg = json?.packages?.['']?.version ?? null;
+          if (!top || !rootPkg || top !== rootPkg) {
+            return top && rootPkg ? `${top} (packages[""]=${rootPkg})` : (top ?? rootPkg);
+          }
+          return top;
+        },
+      },
+      { rel: 'windows/app/src-tauri/tauri.conf.json', readVersion: (json) => json?.version ?? null },
+    ];
+    for (const spec of winJsonChecks) {
+      const fullPath = join(root, ...spec.rel.split('/'));
+      if (!existsSync(fullPath)) continue;
+      const parsed = await readJson(fullPath);
+      const actual = parsed ? spec.readVersion(parsed) : null;
+      verify(
+        'error',
+        'WIN_MANIFEST_VERSION_MISMATCH',
+        spec.rel,
+        null,
+        actual ? `版本 ${actual} ≠ 实际 ${facts.version}` : `无法解析版本号（期望 ${facts.version}）`,
+        actual === facts.version,
+      );
+    }
+
+    const winCargoChecks = [
+      'windows/app/src-tauri/Cargo.toml',
+      'windows/win-helper/Cargo.toml',
+    ];
+    for (const rel of winCargoChecks) {
+      const fullPath = join(root, ...rel.split('/'));
+      if (!existsSync(fullPath)) continue;
+      const actual = parseCargoPackageVersion(await readText(fullPath));
+      verify(
+        'error',
+        'WIN_MANIFEST_VERSION_MISMATCH',
+        rel,
+        null,
+        actual ? `版本 ${actual} ≠ 实际 ${facts.version}` : `无法解析 [package].version（期望 ${facts.version}）`,
+        actual === facts.version,
+      );
+    }
+  }
+
   const errors = issues.filter(issue => issue.level === 'error').length;
   return { ok: errors === 0, issues, checked, errorCount: errors, warningCount: issues.length - errors, facts };
 }
@@ -237,21 +409,36 @@ export function formatIssues(issues) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
-  const option = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
-  const root = resolve(option('--root') ?? repoRoot);
-  const sourceOnly = args.includes('--source-only');
-  const result = await checkDocs({
-    root,
-    sourceOnly,
-    ...(option('--installed') ? { installedApp: resolve(option('--installed')) } : {}),
-    ...(option('--accounts') ? { accountsPath: resolve(option('--accounts')) } : {}),
-  });
-  if (args.includes('--json')) {
-    process.stdout.write(`${JSON.stringify({ ok: result.ok, checked: result.checked, errorCount: result.errorCount, warningCount: result.warningCount, issues: result.issues }, null, 2)}\n`);
-  } else {
-    for (const line of formatIssues(result.issues)) process.stdout.write(`${line}\n`);
-    process.stdout.write(`检查完成：${result.checked} 项，发现 ${result.errorCount} 处不一致${result.warningCount ? `、${result.warningCount} 处提示` : ''}\n`);
+  try {
+    const args = process.argv.slice(2);
+    const option = (name) => {
+      const index = args.indexOf(name);
+      if (index < 0) return undefined;
+      const val = args[index + 1];
+      if (val === undefined || val === '' || val.startsWith('--')) {
+        throw new Error(`参数 ${name} 缺少有效值`);
+      }
+      return val;
+    };
+    const root = resolve(option('--root') ?? repoRoot);
+    const sourceOnly = args.includes('--source-only');
+    const installedOpt = option('--installed');
+    const accountsOpt = option('--accounts');
+    const result = await checkDocs({
+      root,
+      sourceOnly,
+      ...(installedOpt ? { installedApp: resolve(installedOpt) } : {}),
+      ...(accountsOpt ? { accountsPath: resolve(accountsOpt) } : {}),
+    });
+    if (args.includes('--json')) {
+      process.stdout.write(`${JSON.stringify({ ok: result.ok, checked: result.checked, errorCount: result.errorCount, warningCount: result.warningCount, issues: result.issues }, null, 2)}\n`);
+    } else {
+      for (const line of formatIssues(result.issues)) process.stdout.write(`${line}\n`);
+      process.stdout.write(`检查完成：${result.checked} 项，发现 ${result.errorCount} 处不一致${result.warningCount ? `、${result.warningCount} 处提示` : ''}\n`);
+    }
+    process.exitCode = result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`[check-docs] ${error?.message ?? error}\n`);
+    process.exitCode = 1;
   }
-  process.exitCode = result.ok ? 0 : 1;
 }

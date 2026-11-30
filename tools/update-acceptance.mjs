@@ -5,11 +5,12 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import { fileSha256 } from './release-integrity.mjs';
+import { releaseArchSuffix, releaseDmgName } from './native-target.mjs';
 
 /**
  * 验收摘要生成/更新工具。
  * 数据来源（全部只读）：.cache/verified-release.json、质检报告/<version>-改造验收/*.log、
- * 成品/<version>-arm64.dmg 实际 sha256、已安装/暂存 build-info、codesign 签名状态、现有摘要。
+ * 成品/GravityBox-<version>-<arch>.dmg 实际 sha256、已安装/暂存 build-info、codesign 签名状态、现有摘要。
  * 只写 `文档/当前版本验收摘要.json`（或用 --out 指定），绝不触碰词典/账号/成品等用户数据。
  * `--dry-run` 只打印差异，不落盘。
  */
@@ -130,10 +131,10 @@ export async function collectAcceptance({
     gates.push({ version: ledgerVersion, pass: parsed.pass });
   }
 
-  const dmg = join(root, '成品', `GravityBox-${version}-arm64.dmg`);
+  const dmg = join(root, '成品', releaseDmgName(version));
   let dmgSHA256 = null;
   if (existsSync(dmg)) dmgSHA256 = await fileSha256(dmg);
-  else warnings.push(`缺少成品 DMG：成品/GravityBox-${version}-arm64.dmg`);
+  else warnings.push(`缺少成品 DMG：成品/GravityBox-${version}-${releaseArchSuffix()}.dmg`);
 
   let installedFilesVerified = null;
   if (existsSync(installedApp)) installedFilesVerified = await countFiles(installedApp);
@@ -151,8 +152,10 @@ export async function collectAcceptance({
     installed: installedApp,
     installedFilesVerified,
     automated: {
-      unitIntegrationPassed: unit?.tests ?? null,
+      unitIntegrationTotal: unit?.tests ?? null,
+      unitIntegrationPassed: unit?.pass ?? null,
       unitIntegrationFailed: unit?.fail ?? null,
+      unitIntegrationSkipped: unit?.skipped ?? null,
       browserPassed: browser?.passed ?? null,
       dictionaryGates: gates.filter(gate => gate.pass === true).map(gate => gate.version),
       dictionaryGateFailed: gates.filter(gate => gate.pass !== true).map(gate => gate.version),
@@ -163,10 +166,33 @@ export async function collectAcceptance({
   };
 }
 
-/** 以现有摘要为底，覆盖可自动验证的字段；liveAcceptance/preservation/rollback 等人工证据原样保留。 */
+/** 以现有摘要为底，覆盖可自动验证的字段；人工证据原样保留并与对应 DMG SHA-256 绑定以识别陈旧。 */
 export function buildSummary(existing, collected) {
   const base = existing && typeof existing === 'object' ? existing : {};
   const automated = { ...(base.automated ?? {}), ...omitNulls(collected.automated) };
+  const hasManualEvidence = Boolean(base.liveAcceptance || base.preservation || base.rollback);
+  const priorManualDmgHash =
+    base.manualAcceptanceDmgSHA256 ?? (hasManualEvidence ? (base.dmgSHA256 ?? null) : null);
+  const nextDmgHash = collected.dmgSHA256 ?? null;
+  let manualAcceptanceFields = {};
+  if (hasManualEvidence && priorManualDmgHash) {
+    if (nextDmgHash && String(priorManualDmgHash).toLowerCase() !== String(nextDmgHash).toLowerCase()) {
+      manualAcceptanceFields = {
+        manualAcceptanceDmgSHA256: priorManualDmgHash,
+        manualAcceptanceStatus: 'stale',
+      };
+    } else if (nextDmgHash) {
+      manualAcceptanceFields = {
+        manualAcceptanceDmgSHA256: priorManualDmgHash,
+        manualAcceptanceStatus: base.manualAcceptanceStatus === 'stale' ? 'stale' : 'verified',
+      };
+    } else {
+      manualAcceptanceFields = {
+        manualAcceptanceDmgSHA256: priorManualDmgHash,
+        manualAcceptanceStatus: base.manualAcceptanceStatus ?? 'unverified_dmg',
+      };
+    }
+  }
   return {
     ...base,
     at: collected.at,
@@ -176,6 +202,7 @@ export function buildSummary(existing, collected) {
     verifiedAt: collected.verifiedAt,
     dmg: collected.dmg,
     dmgSHA256: collected.dmgSHA256,
+    ...manualAcceptanceFields,
     installed: collected.installed,
     installedFilesVerified: collected.installedFilesVerified,
     automated,
@@ -214,6 +241,9 @@ export async function updateAcceptance({ root = repoRoot, out = join(root, '文�
   const existing = await readJson(out);
   const collected = await collectAcceptance({ root, now, signatureProbe, ...(installedApp ? { installedApp } : {}), ...(stagingApp ? { stagingApp } : {}) });
   const summary = buildSummary(existing, collected);
+  if (summary.manualAcceptanceStatus === 'stale') {
+    collected.warnings.push(`人工验收记录（${String(summary.manualAcceptanceDmgSHA256 ?? '').slice(0, 12)}…）对应旧 DMG，与当前 DMG（${String(summary.dmgSHA256 ?? '').slice(0, 12)}…）不一致，已标记 manualAcceptanceStatus="stale"`);
+  }
   const changes = diffObjects(existing ?? {}, summary);
   if (!dryRun) {
     await mkdir(dirname(out), { recursive: true });
@@ -225,21 +255,34 @@ export async function updateAcceptance({ root = repoRoot, out = join(root, '文�
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
-  const option = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
-  const root = resolve(option('--root') ?? repoRoot);
-  const out = resolve(option('--out') ?? join(root, '文档/当前版本验收摘要.json'));
-  const dryRun = args.includes('--dry-run');
-  const result = await updateAcceptance({ root, out, dryRun });
-  for (const warning of result.warnings) process.stderr.write(`警告：${warning}\n`);
-  if (dryRun) {
-    if (!result.diff.length) process.stdout.write('验收摘要与产物一致，无需更新\n');
-    else {
-      process.stdout.write(`将更新 ${out}（${result.diff.length} 处差异，dry-run 未写盘）\n`);
+  try {
+    const args = process.argv.slice(2);
+    const option = (name) => {
+      const index = args.indexOf(name);
+      if (index < 0) return undefined;
+      const val = args[index + 1];
+      if (val === undefined || val === '' || val.startsWith('--')) {
+        throw new Error(`参数 ${name} 缺少有效值`);
+      }
+      return val;
+    };
+    const root = resolve(option('--root') ?? repoRoot);
+    const out = resolve(option('--out') ?? join(root, '文档/当前版本验收摘要.json'));
+    const dryRun = args.includes('--dry-run');
+    const result = await updateAcceptance({ root, out, dryRun });
+    for (const warning of result.warnings) process.stderr.write(`警告：${warning}\n`);
+    if (dryRun) {
+      if (!result.diff.length) process.stdout.write('验收摘要与产物一致，无需更新\n');
+      else {
+        process.stdout.write(`将更新 ${out}（${result.diff.length} 处差异，dry-run 未写盘）\n`);
+        for (const line of formatDiff(result.diff)) process.stdout.write(`${line}\n`);
+      }
+    } else {
+      process.stdout.write(`已写入 ${out}（${result.diff.length} 处更新）\n`);
       for (const line of formatDiff(result.diff)) process.stdout.write(`${line}\n`);
     }
-  } else {
-    process.stdout.write(`已写入 ${out}（${result.diff.length} 处更新）\n`);
-    for (const line of formatDiff(result.diff)) process.stdout.write(`${line}\n`);
+  } catch (error) {
+    process.stderr.write(`[update-acceptance] ${error?.message ?? error}\n`);
+    process.exitCode = 1;
   }
 }

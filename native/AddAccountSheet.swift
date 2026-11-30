@@ -21,6 +21,8 @@ final class AddAccountSheet: NSObject {
     let cancelButton = button(L10n.t("common.cancel", fallback: "取消"), target: nil, action: #selector(cancel))
     private var feedback: NSStackView!
     private var languageObserver: NSObjectProtocol?
+    private var privacyMaskObserver: NSObjectProtocol?
+    private var rawCurrentEmail = ""
     private var headerTitleLabel: NSTextField!
     private var saveCurrentTitleLabel: NSTextField!
     private var saveCurrentSubLabel: NSTextField!
@@ -30,7 +32,8 @@ final class AddAccountSheet: NSObject {
     private var exportSubLabel: NSTextField!
     private var saveEmailCopyTitle: NSTextField?
     private var contentViewRef: NSView?
-    var closing = false
+    private var rawFailureMessage: String?
+    private var postDismissAction: (() -> Void)?
     var saved: () -> Void
     var onDismiss: (() -> Void)?
     var filePickerHook: (() -> [URL]?)?
@@ -54,6 +57,7 @@ final class AddAccountSheet: NSObject {
         window.isReleasedWhenClosed = false
 
         let currentEmail = app.statusValue.liveAccountEmail.isEmpty ? app.statusValue.activeAccountEmail : app.statusValue.liveAccountEmail
+        self.rawCurrentEmail = currentEmail
         currentButton.target = self
         currentButton.title = L10n.t("add_account.save_current", fallback: "保存当前账号")
         currentButton.isEnabled = true
@@ -129,8 +133,9 @@ final class AddAccountSheet: NSObject {
         // 第一卡：保存当前 Antigravity 登录账号（主操作）
         var saveExtras: [NSView] = []
         if !currentEmail.isEmpty {
-            let emailLbl = text(currentEmail, size: 10.5, color: .secondaryLabelColor)
-            enableTextCopy(emailLbl, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
+            let shownEmail = AccountIdentity.displayEmail(currentEmail, masked: app.privacyMaskAccounts)
+            let emailLbl = text(shownEmail, size: 10.5, color: .secondaryLabelColor)
+            enableTextCopy(emailLbl, value: currentEmail, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
             emailLbl.font = .systemFont(ofSize: 11.5, weight: .regular)
             emailLbl.lineBreakMode = .byTruncatingMiddle
             emailLbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -219,11 +224,31 @@ final class AddAccountSheet: NSObject {
                 DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
             }
         }
+        privacyMaskObserver = NotificationCenter.default.addObserver(
+            forName: Assistant.privacyMaskDidChangeNotification,
+            object: app,
+            queue: nil
+        ) { [weak self] _ in
+            let update = {
+                guard let self else { return }
+                if let emailLbl = self.saveEmailCopyTitle, !self.rawCurrentEmail.isEmpty {
+                    emailLbl.stringValue = AccountIdentity.displayEmail(self.rawCurrentEmail, masked: self.app.privacyMaskAccounts)
+                    enableTextCopy(emailLbl, value: self.rawCurrentEmail, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
+                }
+                if let rawErr = self.rawFailureMessage {
+                    self.status.stringValue = AccountIdentity.maskEmailsInText(rawErr, knownEmails: [], masked: self.app.privacyMaskAccounts)
+                }
+            }
+            if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
+        }
     }
 
     deinit {
         if let languageObserver {
             NotificationCenter.default.removeObserver(languageObserver)
+        }
+        if let privacyMaskObserver {
+            NotificationCenter.default.removeObserver(privacyMaskObserver)
         }
     }
 
@@ -277,7 +302,7 @@ final class AddAccountSheet: NSObject {
         cancelButton.title = L10n.t("common.cancel", fallback: "取消")
         cancelButton.setAccessibilityLabel(cancelButton.title)
         if let saveEmailCopyTitle {
-            enableTextCopy(saveEmailCopyTitle, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
+            enableTextCopy(saveEmailCopyTitle, value: rawCurrentEmail, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
         }
         resizeSheetToFit()
     }
@@ -287,6 +312,9 @@ final class AddAccountSheet: NSObject {
         resizeSheetToFit()
         app.presentRetainedSheet(controller: self, sheet: window, in: parent) { [weak self] _ in
             self?.onDismiss?()
+            let deferred = self?.postDismissAction
+            self?.postDismissAction = nil
+            deferred?()
         }
         // F06: Sheet 成为 key 后再锁定一次初始焦点，避免 AppKit 按视图顺序落到次级按钮。
         DispatchQueue.main.async { [weak self] in
@@ -310,13 +338,19 @@ final class AddAccountSheet: NSObject {
     }
 
     func fail(_ message: String) {
-        status.stringValue = message
+        rawFailureMessage = message
+        status.stringValue = AccountIdentity.maskEmailsInText(
+            message,
+            knownEmails: [],
+            masked: AccountIdentity.isPrivacyMaskEnabled
+        )
         status.textColor = accessibleDangerColor()
         busy(false)
         cancelButton.isEnabled = true
     }
 
     @objc func saveCurrent() {
+        rawFailureMessage = nil
         status.stringValue = L10n.t("add_account.status.reading_current")
         status.textColor = Design.secondary
         busy(true)
@@ -364,6 +398,7 @@ final class AddAccountSheet: NSObject {
     func performJsonImport(urls: [URL]) {
         let paths = urls.map(\.path).filter { !$0.isEmpty }
         guard !paths.isEmpty else { return }
+        rawFailureMessage = nil
         status.stringValue = L10n.t("add_account.status.importing_json", fallback: "正在从 JSON 导入账号…")
         status.textColor = Design.secondary
         busy(true)
@@ -402,7 +437,6 @@ final class AddAccountSheet: NSObject {
                 }
                 self.app.showMessage(summary)
                 self.saved()
-                self.dismiss()
                 if expiredCount > 0 {
                     let noticeTitle = L10n.t("add_account.import.expired_notice_title", fallback: "部分导入账号的短期凭据已过期")
                     let noticeBody = L10n.t(
@@ -411,9 +445,11 @@ final class AddAccountSheet: NSObject {
                         fallback: "共处理 \(totalProcessed) 个账号，其中 \(expiredCount) 个账号的短期访问令牌（access_token）已过期且本机未配置后台刷新凭据。您仍可随时切换至这些账号，启动 Antigravity 后将自动续期并更新配额。"
                     )
                     if let hook = self.expiredNoticeHook {
+                        self.dismiss()
                         hook(noticeTitle, noticeBody)
+                        return
                     } else if let hostWindow = self.app.window {
-                        DispatchQueue.main.async {
+                        let presentNotice = {
                             let alert = NSAlert()
                             alert.alertStyle = .informational
                             alert.messageText = noticeTitle
@@ -421,8 +457,14 @@ final class AddAccountSheet: NSObject {
                             alert.addButton(withTitle: L10n.t("common.ok", fallback: "好"))
                             alert.beginSheetModal(for: hostWindow, completionHandler: nil)
                         }
+                        if self.window.sheetParent != nil {
+                            self.postDismissAction = presentNotice
+                        } else {
+                            DispatchQueue.main.async(execute: presentNotice)
+                        }
                     }
                 }
+                self.dismiss()
             case .failure(let error):
                 self.fail(error.localizedDescription)
             }
@@ -484,6 +526,7 @@ final class AddAccountSheet: NSObject {
     }
 
     private func executeExportAccounts(to url: URL) {
+        rawFailureMessage = nil
         status.stringValue = L10n.t("add_account.status.exporting_json", fallback: "正在导出账号…")
         status.textColor = Design.secondary
         busy(true)
@@ -506,7 +549,7 @@ final class AddAccountSheet: NSObject {
     }
 
     @objc func cancel() {
-        guard cancelButton.isEnabled, !closing else { return }
+        guard cancelButton.isEnabled else { return }
         dismiss()
     }
 

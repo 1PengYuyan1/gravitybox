@@ -10,6 +10,7 @@ import {
   formatTurnDurationCard,
   formatTurnDurationCompact,
   parseExecutorMetadataBlob,
+  mergeExecutorMetadataHistory,
   parseLatestGenMetadataBlob,
   parseStepMetadataBlob,
   resolveModelCapacity,
@@ -1921,7 +1922,11 @@ test('Orchestrator 吸收同名独立模型阶段及单物理模型跨角色合�
 
 test('Swarm 1 Working + 2 Standing by (swarm_wait / WAITING) + Needs you 仅计 1 个运行中子智能体，且 0 Working / 2 Concurrent / WAITING(9) 耗时均准确', async (t) => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-hud-swarm-wait-'));
-  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+  const openDbs = [];
+  t.after(() => {
+    for (const d of openDbs.splice(0)) { try { d.close(); } catch {} }
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
   const convDir = path.join(baseDir, 'conversations');
   fs.mkdirSync(convDir, { recursive: true });
 
@@ -1932,9 +1937,7 @@ test('Swarm 1 Working + 2 Standing by (swarm_wait / WAITING) + Needs you 仅计 
 
   const createConvDb = (id, parentId = null) => {
     const db = new DatabaseSync(path.join(convDir, `${id}.db`));
-    t.after(() => {
-      try { db.close(); } catch {}
-    });
+    openDbs.push(db);
     db.exec(`
       PRAGMA journal_mode = WAL;
       CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, render_info BLOB, step_payload BLOB);
@@ -1950,9 +1953,7 @@ test('Swarm 1 Working + 2 Standing by (swarm_wait / WAITING) + Needs you 仅计 
   };
 
   const summariesDb = new DatabaseSync(path.join(baseDir, 'conversation_summaries.db'));
-  t.after(() => {
-    try { summariesDb.close(); } catch {}
-  });
+  openDbs.push(summariesDb);
   summariesDb.exec(`
     PRAGMA journal_mode = WAL;
     CREATE TABLE conversation_parents (child_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
@@ -2387,10 +2388,12 @@ test('P0-1 回归：2.34.0 可配置 Orchestrator (plan_model=1532, execution_mo
 
   // 2. 端到端 SQLite executor_metadata + gen_metadata f3.1/f3.60.1 解析验证（含空对话与活跃对话）
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-hud-execmeta-'));
-  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
   const convId = '85315fe1-0000-4000-8000-000000000001';
   const db = new DatabaseSync(path.join(baseDir, `${convId}.db`));
-  t.after(() => { try { db.close(); } catch {} });
+  t.after(() => {
+    try { db.close(); } catch {}
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
   db.exec(`
     CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB);
     CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
@@ -2668,12 +2671,392 @@ test('P0-1 审计复验回归：2.34.0 可配置 Orchestrator 执行步宿主将
   assert.equal(resDomOnly.context.modelStages?.[1]?.isActive, true);
 });
 
+test('Orchestrator 新一轮起步：宿主执行阶段残留 executor_metadata（planModelEnum===executionModelEnum、plannerModelName=执行模型）不得把执行模型错标为规划', (t) => {
+  t.after(() => clearObservedIdeModelsForTest());
+  clearObservedIdeModelsForTest();
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M532',
+      modelEnum: 1532,
+    },
+    {
+      modelId: 'gemini-4-hydrogen',
+      displayName: 'Gemini 4 Hydrogen (XHigh)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M528',
+      modelEnum: 1528,
+    },
+  ]);
+
+  const historySteps = [
+    { idx: 0, stepType: 14, status: 3 },
+    step({
+      idx: 1,
+      generation: {
+        modelEnum: 1532,
+        responseModel: 'gemini-4-neon',
+        modelDisplayName: 'Gemini 4 Neon (High)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 300_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    step({
+      idx: 3,
+      generation: {
+        modelEnum: 1532,
+        responseModel: 'gemini-4-neon',
+        modelDisplayName: 'Gemini 4 Neon (High)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 300_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    step({
+      idx: 5,
+      generation: {
+        modelEnum: 1528,
+        responseModel: 'gemini-4-hydrogen',
+        modelDisplayName: 'Gemini 4 Hydrogen (XHigh)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 320_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    step({
+      idx: 7,
+      generation: {
+        modelEnum: 1528,
+        responseModel: 'gemini-4-hydrogen',
+        modelDisplayName: 'Gemini 4 Hydrogen (XHigh)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 320_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+  ];
+
+  const baseInput = {
+    conversationId: 'conv-orch-stale-exec-meta',
+    modelId: 'Orchestrator Gemini 4 Neon High',
+    isStreaming: true,
+    executorMetadata: {
+      planModelEnum: 1528,
+      executionModelEnum: 1528,
+      plannerModelName: 'gemini-4-hydrogen',
+      checkpointMaxTokenLimit: 512_000,
+    },
+    genMetadata: {
+      modelEnum: 1528,
+      planModelEnum: 1528,
+      executionModelEnum: 1528,
+      responseModel: 'gemini-4-hydrogen',
+      maxContextTokens: 512_000,
+    },
+  };
+
+  const assertNoHydrogenPlanner = (res, label) => {
+    assert.equal(res.context.isOrchestrator, true, `${label}: isOrchestrator`);
+    const stages = res.context.modelStages ?? [];
+    const slotKeys = stages.map((s) => s.slotKey);
+    assert.equal(new Set(slotKeys).size, slotKeys.length, `${label}: unique slotKey`);
+    assert.equal(stages.filter((s) => s.isActive).length, 1, `${label}: single active stage`);
+    const planners = stages.filter((s) => s.role === 'planner');
+    assert.equal(planners.length, 1, `${label}: single planner`);
+    assert.equal(planners[0]?.shortLabel, 'Neon', `${label}: planner shortLabel`);
+    assert.equal(
+      stages.some((s) => s.role === 'executor' && s.shortLabel === 'Hydrogen'),
+      true,
+      `${label}: has executor Hydrogen`,
+    );
+    assert.equal(
+      stages.some((s) => s.role === 'planner' && s.shortLabel === 'Hydrogen'),
+      false,
+      `${label}: no planner Hydrogen`,
+    );
+    assert.equal(
+      stages.some((s) => s.role === 'model' && s.shortLabel === 'Neon'),
+      false,
+      `${label}: no standalone model Neon`,
+    );
+  };
+
+  // 场景 A：已写入新一轮 user step（idx 9），规划步尚未落盘
+  const resWithUserStep = buildConversationHudMetrics({
+    ...baseInput,
+    steps: [...historySteps, { idx: 9, stepType: 14, status: 3 }],
+  });
+  assertNoHydrogenPlanner(resWithUserStep, 'withUserStep');
+  const activeWithUserStep = resWithUserStep.context.modelStages?.find((s) => s.isActive);
+  assert.equal(activeWithUserStep?.role, 'planner');
+  assert.equal(activeWithUserStep?.shortLabel, 'Neon');
+
+  // 场景 B：DB 滞后，新一轮 user step 尚未落盘
+  const resDbLag = buildConversationHudMetrics({
+    ...baseInput,
+    steps: historySteps,
+  });
+  assertNoHydrogenPlanner(resDbLag, 'dbLag');
+});
+
+test('Orchestrator 规划模型中途从 Neon 换成 Opus 后，历史 Neon 仍保留规划徽章（基于 executor_metadata 历史）', (t) => {
+  t.after(() => clearObservedIdeModelsForTest());
+  clearObservedIdeModelsForTest();
+  registerObservedIdeModels([
+    {
+      modelId: 'gemini-4-neon',
+      displayName: 'Gemini 4 Neon (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M532',
+      modelEnum: 1532,
+    },
+    {
+      modelId: 'gemini-4-hydrogen',
+      displayName: 'Gemini 4 Hydrogen (XHigh)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M528',
+      modelEnum: 1528,
+    },
+    {
+      modelId: 'claude-opus-5-5',
+      displayName: 'Claude Opus 5.5 (High)',
+      modelOrAlias: 'MODEL_PLACEHOLDER_M402',
+      modelEnum: 1402,
+    },
+  ]);
+
+  const mixedSteps = [
+    { idx: 0, stepType: 14, status: 3 },
+    step({
+      idx: 1,
+      generation: {
+        modelEnum: 1532,
+        responseModel: 'gemini-4-neon',
+        modelDisplayName: 'Gemini 4 Neon (High)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 300_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    step({
+      idx: 3,
+      generation: {
+        modelEnum: 1532,
+        responseModel: 'gemini-4-neon',
+        modelDisplayName: 'Gemini 4 Neon (High)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 300_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    step({
+      idx: 5,
+      generation: {
+        modelEnum: 1528,
+        responseModel: 'gemini-4-hydrogen',
+        modelDisplayName: 'Gemini 4 Hydrogen (XHigh)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 320_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    step({
+      idx: 7,
+      generation: {
+        modelEnum: 1528,
+        responseModel: 'gemini-4-hydrogen',
+        modelDisplayName: 'Gemini 4 Hydrogen (XHigh)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 320_000,
+      rawInputTokens: 4_000,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    }),
+    { idx: 9, stepType: 14, status: 3 },
+    step({
+      idx: 10,
+      generation: {
+        modelEnum: 1402,
+        responseModel: 'claude-opus-5-5',
+        modelDisplayName: 'Claude Opus 5.5 (High)',
+        maxContextTokens: 840_000,
+      },
+      cachedReadTokens: 500_000,
+      rawInputTokens: 5_000,
+      cacheWriteTokens: 0,
+      outputTokens: 400,
+    }),
+    step({
+      idx: 12,
+      generation: {
+        modelEnum: 1528,
+        responseModel: 'gemini-4-hydrogen',
+        modelDisplayName: 'Gemini 4 Hydrogen (XHigh)',
+        maxContextTokens: 512_000,
+      },
+      cachedReadTokens: 40_000,
+      rawInputTokens: 3_000,
+      cacheWriteTokens: 0,
+      outputTokens: 500,
+    }),
+  ];
+
+  // 正例：携带 executor_metadata 历史依据时，已换下的 Neon 仍保留 planner 徽章
+  const withHistory = buildConversationHudMetrics({
+    conversationId: 'conv-orch-neon-to-opus',
+    modelId: 'Orchestrator Claude Opus 5.5 High',
+    steps: mixedSteps,
+    executorMetadata: {
+      planModelEnum: 1402,
+      executionModelEnum: 1528,
+      plannerModelName: 'claude-opus-5-5-high',
+      checkpointMaxTokenLimit: 840_000,
+      historicalPlanModelEnums: [1532, 1402],
+      historicalPlannerModelNames: ['gemini-4-neon-high', 'claude-opus-5-5-high'],
+      historicalExecutionModelEnums: [1528],
+    },
+  });
+  const stages = withHistory.context.modelStages ?? [];
+  assert.equal(new Set(stages.map((s) => s.slotKey)).size, stages.length, 'slotKey 必须唯一');
+  assert.equal(stages.filter((s) => s.isActive).length, 1, '仅允许一个激活阶段');
+  assert.equal(
+    stages.some((s) => s.role === 'planner' && s.shortLabel === 'Neon'),
+    true,
+    '历史 Neon 必须提升为 planner',
+  );
+  assert.equal(
+    stages.some((s) => s.role === 'planner' && s.shortLabel === 'Opus'),
+    true,
+    '当前 Opus 为 planner',
+  );
+  assert.equal(
+    stages.some((s) => s.role === 'executor' && s.shortLabel === 'Hydrogen'),
+    true,
+    '当前 Hydrogen 为 executor',
+  );
+  assert.equal(
+    stages.some((s) => s.role === 'model'),
+    false,
+    '不得残余无徽章独立 model 阶段',
+  );
+
+  // 对照组：缺失历史依据时不得凭空编造 Neon 为 planner
+  const withoutHistory = buildConversationHudMetrics({
+    conversationId: 'conv-orch-neon-to-opus-nohist',
+    modelId: 'Orchestrator Claude Opus 5.5 High',
+    steps: mixedSteps,
+    executorMetadata: {
+      planModelEnum: 1402,
+      executionModelEnum: 1528,
+      plannerModelName: 'claude-opus-5-5-high',
+      checkpointMaxTokenLimit: 840_000,
+    },
+  });
+  assert.equal(
+    withoutHistory.context.modelStages?.some((s) => s.role === 'model' && s.shortLabel === 'Neon'),
+    true,
+    '无历史依据时 Neon 应保守保持 model 角色',
+  );
+
+  // mergeExecutorMetadataHistory 纯函数过滤 plan===exec 执行期改写行
+  const merged = mergeExecutorMetadataHistory(
+    { planModelEnum: 1402, executionModelEnum: 1528, plannerModelName: 'claude-opus-5-5-high' },
+    undefined,
+    [
+      { planModelEnum: 1532, executionModelEnum: 1528, plannerModelName: 'gemini-4-neon-high' },
+      { planModelEnum: 1528, executionModelEnum: 1528, plannerModelName: 'gemini-4-hydrogen-high' },
+      { planModelEnum: 1402, executionModelEnum: 1528, plannerModelName: 'claude-opus-5-5-high' },
+    ],
+  );
+  assert.deepEqual(merged.historicalPlanModelEnums, [1532, 1402]);
+  assert.deepEqual(merged.historicalExecutionModelEnums, [1528]);
+  assert.deepEqual(merged.historicalPlannerModelNames, ['gemini-4-neon-high', 'claude-opus-5-5-high']);
+});
+
+test('sqlite-worker 增量扫描 executor_metadata 历史行：首次 full、追加 append 与损坏/无 idx 表降级', async (t) => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-hud-exechist-'));
+  const dbPath = path.join(baseDir, 'exec-hist.db');
+  const db = new DatabaseSync(dbPath);
+  t.after(() => {
+    try { db.close(); } catch {}
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+  db.exec(`
+    CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB);
+    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+  `);
+  const encodeExecMeta = (planEnum, execEnum) =>
+    Buffer.from(message(10, [...message(1, [...scalar(1, planEnum), ...message(60, scalar(1, execEnum))])]));
+  const insertStmt = db.prepare('INSERT INTO executor_metadata VALUES (?, ?)');
+  insertStmt.run(0, encodeExecMeta(1532, 1528));
+  insertStmt.run(1, encodeExecMeta(1528, 1528));
+  insertStmt.run(2, encodeExecMeta(1402, 1528));
+
+  const firstScan = await runHudDbScanInWorker({ dbPath, inlineBlobLimitBytes: 65_536 });
+  assert.equal(firstScan.executorMetaHistoryMode, 'full');
+  assert.equal(firstScan.executorMetaHistoryMaxIdx, 2);
+  assert.equal(firstScan.executorMetaHistoryBlobs?.length, 3);
+
+  insertStmt.run(3, encodeExecMeta(1532, 1528));
+  const secondScan = await runHudDbScanInWorker({
+    dbPath,
+    inlineBlobLimitBytes: 65_536,
+    prevExecutorMetaDigest: firstScan.executorMetaDigest,
+    prevExecutorHistoryMaxIdx: firstScan.executorMetaHistoryMaxIdx,
+  });
+  assert.equal(secondScan.executorMetaHistoryMode, 'append');
+  assert.equal(secondScan.executorMetaHistoryMaxIdx, 3);
+  assert.equal(secondScan.executorMetaHistoryBlobs?.length, 1);
+  assert.equal(parseExecutorMetadataBlob(secondScan.executorMetaHistoryBlobs[0]).planModelEnum, 1532);
+
+  // 对话回退/截断（execIdx < sinceIdx）时，必须退回 full 全量回扫并重置游标，不得丢弃新重写步骤
+  db.exec('DELETE FROM executor_metadata WHERE idx >= 2');
+  const rewindScan = await runHudDbScanInWorker({
+    dbPath,
+    inlineBlobLimitBytes: 65_536,
+    prevExecutorMetaDigest: secondScan.executorMetaDigest,
+    prevExecutorHistoryMaxIdx: secondScan.executorMetaHistoryMaxIdx,
+  });
+  assert.equal(rewindScan.executorMetaHistoryMode, 'full');
+  assert.equal(rewindScan.executorMetaHistoryMaxIdx, 1);
+  assert.equal(rewindScan.executorMetaHistoryBlobs?.length, 2);
+
+  insertStmt.run(2, encodeExecMeta(1402, 1528));
+  const afterRewindAppend = await runHudDbScanInWorker({
+    dbPath,
+    inlineBlobLimitBytes: 65_536,
+    prevExecutorMetaDigest: rewindScan.executorMetaDigest,
+    prevExecutorHistoryMaxIdx: rewindScan.executorMetaHistoryMaxIdx,
+  });
+  assert.equal(afterRewindAppend.executorMetaHistoryMode, 'append');
+  assert.equal(afterRewindAppend.executorMetaHistoryMaxIdx, 2);
+  assert.equal(afterRewindAppend.executorMetaHistoryBlobs?.length, 1);
+  assert.equal(parseExecutorMetadataBlob(afterRewindAppend.executorMetaHistoryBlobs[0]).planModelEnum, 1402);
+});
+
 test('P1-1 回归：>4MB 超大 gen_metadata 投影成功不静默丢弃，且 >64KB 历史行不阻塞 genPrefixCutoffIdx 增量推进', async (t) => {
   const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gb-hud-large-gen-'));
-  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
   const dbPath = path.join(baseDir, 'large.db');
   const db = new DatabaseSync(dbPath);
-  t.after(() => { try { db.close(); } catch {} });
+  t.after(() => {
+    try { db.close(); } catch {}
+    fs.rmSync(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
   db.exec(`
     CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB);
     CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
@@ -2744,18 +3127,16 @@ test('2.34.0 主对话 trajectory_metadata_blob field 6 引用自身 UUID 时不
   const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-self-root-ref-'));
   const convDir = path.join(baseDir, 'antigravity', 'conversations');
   await fs.promises.mkdir(convDir, { recursive: true });
-  t.after(async () => {
-    await fs.promises.rm(baseDir, { recursive: true, force: true });
-  });
 
   const mainId = '91111111-1111-4111-8111-111111111111';
   const childId = '92222222-2222-4222-8222-222222222222';
   const dbPath = path.join(convDir, `${mainId}.db`);
   const mainDb = new DatabaseSync(dbPath);
   const childDb = new DatabaseSync(path.join(convDir, `${childId}.db`));
-  t.after(() => {
+  t.after(async () => {
     try { mainDb.close(); } catch {}
     try { childDb.close(); } catch {}
+    await fs.promises.rm(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   });
 
   const createSchema = (db) => {
@@ -2811,9 +3192,6 @@ test('step_type 132 同时满足 metadata > 64KB 且 render_info > 64KB 时仍�
   const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-hud-renderinfo-proj-'));
   const convDir = path.join(baseDir, 'antigravity', 'conversations');
   await fs.promises.mkdir(convDir, { recursive: true });
-  t.after(async () => {
-    await fs.promises.rm(baseDir, { recursive: true, force: true });
-  });
 
   const mainId = 'a1111111-1111-4111-8111-111111111111';
   const childId = 'b2222222-2222-4222-8222-222222222222';
@@ -2829,9 +3207,10 @@ test('step_type 132 同时满足 metadata > 64KB 且 render_info > 64KB 时仍�
 
   const mainDb = new DatabaseSync(path.join(convDir, `${mainId}.db`));
   const childDb = new DatabaseSync(path.join(convDir, `${childId}.db`));
-  t.after(() => {
+  t.after(async () => {
     try { mainDb.close(); } catch {}
     try { childDb.close(); } catch {}
+    await fs.promises.rm(baseDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   });
   createSchema(mainDb);
   createSchema(childDb);
@@ -2888,4 +3267,278 @@ test('step_type 132 同时满足 metadata > 64KB 且 render_info > 64KB 时仍�
   assert.equal(result.session.subagentCount, 1, 'step_type=132 双大字段超 64KB 必须通过投影保留 AgentRef');
   assert.equal(result.tokens.outputTokens, 450, '主库 100 + 子库 350 = 450');
 });
+
+test('P0-2 回归：等待审批 (status=9) 与 swarm_wait 休眠步在空闲/待命期不得拉活主会话或令计时器永不停表', () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  // 场景 A：主会话停在等待用户审批/提问 (status=9)，前台 DOM 已判 idle (isStreaming=false)
+  const approvalPaused = buildConversationHudMetrics({
+    conversationId: 'conv-p02-approval',
+    isStreaming: false,
+    allowDbActiveStepInference: true,
+    steps: [
+      { idx: 0, stepType: 14, status: 3, startTimeSeconds: nowSec - 600, endTimeSeconds: nowSec - 600 },
+      { idx: 1, stepType: 15, status: 3, startTimeSeconds: nowSec - 598, endTimeSeconds: nowSec - 590, rawInputTokens: 100, outputTokens: 40 },
+      { idx: 2, stepType: 21, status: 9, toolCallName: 'ask_user_question', startTimeSeconds: nowSec - 580 },
+    ],
+  });
+  assert.equal(approvalPaused.isStreaming, false, '空闲期 status=9 不得反推 isStreaming=true');
+  assert.equal(approvalPaused.activityPhase, 'idle', '空闲期 status=9 活动阶段应为 idle');
+  assert.equal(approvalPaused.session.activeToolStepCount, 0, 'status=9 等待审批不得计入 activeToolStepCount');
+  assert.equal(approvalPaused.session.inFlightToolDurationSeconds, 0, 'status=9 等待审批不得计入 inFlightToolDurationSeconds');
+  assert.ok(
+    approvalPaused.session.currentTurnDurationSeconds <= 15,
+    `空闲期等待审批不应将 580s 空等计入本轮用时，实际=${approvalPaused.session.currentTurnDurationSeconds}`
+  );
+
+  // 场景 B：Swarm 所有子智能体处于 swarm_wait (status=2) 或等待审批 (status=9)，主会话已空闲
+  const mainContextSteps = [
+    { idx: 0, stepType: 14, status: 3, startTimeSeconds: nowSec - 300, endTimeSeconds: nowSec - 300 },
+    { idx: 1, stepType: 15, status: 3, startTimeSeconds: nowSec - 298, endTimeSeconds: nowSec - 290, rawInputTokens: 100, outputTokens: 30 },
+  ];
+  const childStandbySteps = [
+    { idx: 0, stepType: 15, status: 3, startTimeSeconds: nowSec - 289, endTimeSeconds: nowSec - 285, rawInputTokens: 50, outputTokens: 20 },
+    { idx: 1, stepType: 21, status: 2, toolCallName: 'swarm_wait', startTimeSeconds: nowSec - 280 },
+    { idx: 2, stepType: 21, status: 9, toolCallName: 'run_command', startTimeSeconds: nowSec - 270 },
+  ];
+  const swarmStandby = buildConversationHudMetrics({
+    conversationId: 'conv-p02-swarm-standby',
+    isStreaming: false,
+    isSubagentRunning: false,
+    runningSubagentCount: 0,
+    allowDbActiveStepInference: true,
+    contextSteps: mainContextSteps,
+    steps: [...mainContextSteps, ...childStandbySteps],
+  });
+  assert.equal(swarmStandby.isStreaming, false, '子智能体 swarm_wait/status=9 待命不得拉活主会话');
+  assert.equal(swarmStandby.isSubagentRunning, false);
+  assert.equal(swarmStandby.session.activeToolStepCount, 0, 'swarm_wait 与子智能体 status=9 不得计入 activeToolStepCount');
+  assert.equal(swarmStandby.session.inFlightToolDurationSeconds, 0, 'swarm_wait 与子智能体 status=9 不得计入 inFlightToolDurationSeconds');
+  assert.ok(
+    swarmStandby.session.currentTurnDurationSeconds <= 20,
+    `全部子智能体待命后本轮用时应冻结在最后完结步而非外推 300s，实际=${swarmStandby.session.currentTurnDurationSeconds}`
+  );
+
+  // 场景 C：前台仍流式 (isStreaming=true) 时，swarm_wait/status=9 仍不计入进行中工具执行时间，但保留轮次挂钟活跃契约
+  const foregroundStreamingWithWait = buildConversationHudMetrics({
+    conversationId: 'conv-p02-fg-streaming',
+    isStreaming: true,
+    allowDbActiveStepInference: true,
+    steps: [
+      { idx: 0, stepType: 14, status: 3, startTimeSeconds: nowSec - 20, endTimeSeconds: nowSec - 20 },
+      { idx: 1, stepType: 21, status: 2, toolCallName: 'default_api:swarm_wait', startTimeSeconds: nowSec - 15 },
+      { idx: 2, stepType: 21, status: 9, toolCallName: 'run_command', startTimeSeconds: nowSec - 10 },
+    ],
+  });
+  assert.equal(foregroundStreamingWithWait.session.activeToolStepCount, 0, 'swarm_wait 与 status=9 不得计入 activeToolStepCount');
+  assert.equal(foregroundStreamingWithWait.session.inFlightToolDurationSeconds, 0, 'swarm_wait 与 status=9 不得计入 inFlightToolDurationSeconds');
+  assert.ok(foregroundStreamingWithWait.session.currentTurnDurationSeconds >= 10, '前台流式时仍保留 status=9 轮次挂钟活跃');
+});
+
+test('P0-3 回归：主会话派发步 childConversationIds 混入主会话自身或无关 UUID 时，所有关联子库完结后仍应正确归一化并停表', async (t) => {
+  const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-hud-p03-'));
+  const convDir = path.join(baseDir, 'antigravity', 'conversations');
+  await fs.promises.mkdir(convDir, { recursive: true });
+  t.after(async () => {
+    await fs.promises.rm(baseDir, { recursive: true, force: true });
+  });
+
+  const mainId = 'c1111111-1111-4111-8111-111111111111';
+  const childId = 'd2222222-2222-4222-8222-222222222222';
+  const strayUuid = 'e3333333-3333-4333-8333-333333333333';
+  const createSchema = (db) => {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, data BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    `);
+  };
+
+  const mainDb = new DatabaseSync(path.join(convDir, `${mainId}.db`));
+  const childDb = new DatabaseSync(path.join(convDir, `${childId}.db`));
+  t.after(() => {
+    try { mainDb.close(); } catch {}
+    try { childDb.close(); } catch {}
+  });
+  createSchema(mainDb);
+  createSchema(childDb);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  mainDb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 0)').run(mainId, mainId);
+  mainDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 14, 3, ?)').run(
+    Buffer.from(seconds(1, nowSec - 60))
+  );
+  // 模拟宿主未将已结束的 invoke_subagent 派发步 status=2 更新为 3，且 data 中混入主会话 UUID 与无关 UUID
+  const dispatchData = Buffer.from(
+    JSON.stringify({ parent: mainId, child: childId, unrelatedRef: strayUuid }),
+    'utf8'
+  );
+  mainDb.prepare('INSERT INTO steps (idx, step_type, status, metadata, data) VALUES (1, 127, 2, ?, ?)').run(
+    Buffer.from([...seconds(1, nowSec - 55), ...message(4, string(2, 'invoke_subagent'))]),
+    dispatchData
+  );
+
+  // 子库已正常完结 (status=3)
+  childDb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 0)').run(childId, childId);
+  childDb.prepare('INSERT INTO trajectory_metadata_blob VALUES (?, ?)').run('main', Buffer.from(string(5, mainId)));
+  childDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 15, 3, ?)').run(
+    Buffer.from([...seconds(1, nowSec - 50), ...seconds(6, nowSec - 49), ...seconds(7, nowSec - 45), ...message(9, usageBytes(usage({ outputTokens: 80 })))])
+  );
+  childDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 2, 3, ?)').run(
+    Buffer.from(seconds(1, nowSec - 44))
+  );
+  mainDb.close();
+  childDb.close();
+
+  const engine = new ConversationMetricsEngine({ geminiDir: baseDir });
+  const result = await engine.getConversationMetrics({
+    conversationId: mainId,
+    isStreaming: false,
+  });
+  assert.equal(result.session.subagentCount, 1);
+  assert.equal(result.isSubagentRunning, false, '无关 UUID 混入派发步不得导致 isSubagentRunning 永久卡死');
+  assert.equal(result.runningSubagentCount, 0, '关联子库全部完结后 runningSubagentCount 必须归零');
+  assert.equal(result.isStreaming, false, '关联子库全部完结且主会话空闲时 isStreaming 必须为 false');
+});
+
+test('P1-5 回归：本机第 2 遍回填缺失内联 usage 的模型步时，多条重试 gen_metadata 按竞争仲裁选出最终成功响应绑定步骤', async (t) => {
+  const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-hud-p15-'));
+  const convDir = path.join(baseDir, 'antigravity', 'conversations');
+  await fs.promises.mkdir(convDir, { recursive: true });
+  t.after(async () => {
+    await fs.promises.rm(baseDir, { recursive: true, force: true });
+  });
+
+  const mainId = 'f1111111-1111-4111-8111-111111111111';
+  const db = new DatabaseSync(path.join(convDir, `${mainId}.db`));
+  t.after(() => {
+    try { db.close(); } catch {}
+  });
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB);
+    CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
+  `);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 14, 3, ?)').run(
+    Buffer.from(seconds(1, nowSec - 20))
+  );
+  // step 1 (PLANNER_RESPONSE) 缺少内联 field 9 usage，仅带起止时间与 executionId
+  const execIdBytes = Buffer.from('aabbccdd', 'hex');
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 15, 3, ?)').run(
+    Buffer.from([...seconds(1, nowSec - 15), ...seconds(7, nowSec - 10), ...message(12, execIdBytes)])
+  );
+
+  // gen 0：第 1 次失败/中断重试（outputTokens=0，旧上下文 12000）
+  const genRetryFailed = Buffer.from([
+    ...message(1, [
+      ...message(4, usageBytes(usage({ rawInputTokens: 12000, outputTokens: 0, cachedReadTokens: 0, cacheWriteTokens: 0 }))),
+      ...string(19, 'gemini-3.8-flash'),
+    ]),
+    ...scalar(2, 1),
+    ...message(4, execIdBytes),
+  ]);
+  // gen 1：第 2 次最终成功响应（outputTokens=600，新上下文 18000）
+  const genFinalSuccess = Buffer.from([
+    ...message(1, [
+      ...message(4, usageBytes(usage({ rawInputTokens: 18000, outputTokens: 600, cachedReadTokens: 0, cacheWriteTokens: 0 }))),
+      ...message(11, seconds(1, 1)),
+      ...message(12, seconds(1, 4)),
+      ...string(19, 'gemini-3.8-flash'),
+    ]),
+    ...scalar(2, 1),
+    ...message(4, execIdBytes),
+  ]);
+  db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)').run(genRetryFailed, genRetryFailed.length);
+  db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (1, ?, ?)').run(genFinalSuccess, genFinalSuccess.length);
+  db.close();
+
+  const engine = new ConversationMetricsEngine({ geminiDir: baseDir });
+  const metrics = await engine.getConversationMetrics({ conversationId: mainId, isStreaming: false });
+  assert.equal(metrics.context.usedTokens, 18000, '当前上下文必须取最终成功响应 (18000) 而非失败重试 (12000)');
+  assert.equal(metrics.tokens.uncachedInputTokens, 30000, '总账本应保留重试 + 最终成功之和 (12000 + 18000)');
+  assert.equal(metrics.tokens.outputTokens, 600);
+  assert.ok(metrics.session.outputTps > 100, `最终成功响应 (600 tok / 5s = 120 tok/s) 必须参与 TPS 计算，实际=${metrics.session.outputTps}`);
+});
+
+test('P1-7 回归：超过 128 个终态历史子库时自动降级轻量缓存（释放 rawSteps）且保护活跃主库不被淘汰', async (t) => {
+  const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gb-hud-p17-'));
+  const convDir = path.join(baseDir, 'antigravity', 'conversations');
+  await fs.promises.mkdir(convDir, { recursive: true });
+  t.after(async () => {
+    await fs.promises.rm(baseDir, { recursive: true, force: true });
+  });
+
+  const mainId = '10000000-0000-4000-8000-000000000000';
+  const childCount = 135;
+  const childIds = Array.from({ length: childCount }, (_, i) =>
+    `20000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`
+  );
+  const createSchema = (db) => {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB, data BLOB);
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+    `);
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const mainDb = new DatabaseSync(path.join(convDir, `${mainId}.db`));
+  createSchema(mainDb);
+  mainDb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 0)').run(mainId, mainId);
+  mainDb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 14, 3, ?)').run(
+    Buffer.from(seconds(1, nowSec - 200))
+  );
+  const insertDispatch = mainDb.prepare('INSERT INTO steps (idx, step_type, status, metadata, data) VALUES (?, 127, 3, ?, ?)');
+  const dispatchMeta = Buffer.from([...seconds(1, nowSec - 190), ...message(4, string(2, 'invoke_subagent'))]);
+  for (let i = 0; i < childIds.length; i++) {
+    insertDispatch.run(i + 1, dispatchMeta, Buffer.from(childIds[i], 'utf8'));
+  }
+  mainDb.close();
+
+  const childStepMeta = Buffer.from([
+    ...seconds(1, nowSec - 180),
+    ...seconds(6, nowSec - 179),
+    ...seconds(7, nowSec - 178),
+    ...message(9, usageBytes(usage({ rawInputTokens: 100, outputTokens: 10 }))),
+  ]);
+  const closeStepMeta = Buffer.from(seconds(1, nowSec - 177));
+  const parentBlob = Buffer.from(string(5, mainId));
+  for (const cid of childIds) {
+    const cdb = new DatabaseSync(path.join(convDir, `${cid}.db`));
+    createSchema(cdb);
+    cdb.prepare('INSERT INTO trajectory_meta VALUES (?, ?, 0)').run(cid, cid);
+    cdb.prepare('INSERT INTO trajectory_metadata_blob VALUES (?, ?)').run('main', parentBlob);
+    cdb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 15, 3, ?)').run(childStepMeta);
+    cdb.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 2, 3, ?)').run(closeStepMeta);
+    cdb.close();
+  }
+
+  const engine = new ConversationMetricsEngine({ geminiDir: baseDir });
+  const first = await engine.getConversationMetrics({ conversationId: mainId, isStreaming: false });
+  assert.equal(first.session.subagentCount, childCount);
+  assert.equal(first.tokens.outputTokens, childCount * 10);
+
+  // 验证活跃主库留在主缓存未被 135 个子库淘汰，且终态历史子库已降级到 terminalChildCache 并释放 rawSteps
+  const mainPath = engine.resolveDbPath(mainId);
+  assert.equal(engine.cache.has(mainPath), true, '活跃主库必须受保护保留在主缓存中');
+  assert.equal(engine.terminalChildCache.size, childCount, '135 个终态子库应全部降级入轻量 terminalChildCache');
+  const sampleCompact = engine.terminalChildCache.values().next().value;
+  assert.equal(sampleCompact.isCompactTerminalChild, true);
+  assert.equal(sampleCompact.rawSteps.length, 0, '轻量终态子库缓存必须释放 rawSteps 副本');
+  assert.equal(sampleCompact.generations.size, 0, '轻量终态子库缓存必须释放 generations Map');
+
+  // 第二次读取结果完全一致且全部命中缓存（不再淘汰重建）
+  const second = await engine.getConversationMetrics({ conversationId: mainId, isStreaming: false });
+  assert.equal(second.session.subagentCount, childCount);
+  assert.equal(second.tokens.outputTokens, childCount * 10);
+  assert.equal(engine.cache.has(mainPath), true);
+  assert.equal(engine.terminalChildCache.size, childCount);
+});
+
+
 

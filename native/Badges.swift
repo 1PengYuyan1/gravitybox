@@ -29,20 +29,12 @@ func readablePillTint(_ color: NSColor, fillAlpha: CGFloat = 0.14) -> NSColor {
 
 /// 浅色可读警示橙（#B45309，白底 5.1:1）；深色保持系统橙。
 func accessibleWarningColor() -> NSColor {
-    NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? .systemOrange
-            : NSColor(srgbRed: 0.706, green: 0.325, blue: 0.035, alpha: 1)
-    }
+    Design.warningText
 }
 
 /// 浅色可读错误红（#B91C1C，白底 6.4:1）；深色保持系统红。
 func accessibleDangerColor() -> NSColor {
-    NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? .systemRed
-            : NSColor(srgbRed: 0.725, green: 0.110, blue: 0.110, alpha: 1)
-    }
+    Design.dangerText
 }
 
 final class PillBadge: NSView {
@@ -91,7 +83,7 @@ final class PillBadge: NSView {
         needsDisplay = true
     }
     override func draw(_ rect: NSRect) {
-        let radius = bounds.height / 2
+        let radius = max(1.0, min(Design.Radius.badge, bounds.height / 2) - 0.25)
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         if !emphasized && Self.isNeutralOrInactiveTint(tint, in: effectiveAppearance) {
@@ -439,7 +431,11 @@ func tintedIconBox(
         if neutral {
             return isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(lightNeutralAlpha)
         }
-        return tint.withAlphaComponent(isDark ? darkFillAlpha : lightFillAlpha)
+        var resolved = tint
+        app.performAsCurrentDrawingAppearance {
+            resolved = tint.withAlphaComponent(isDark ? darkFillAlpha : lightFillAlpha)
+        }
+        return resolved
     }
     box.borderWidth = 0.5
     box.borderColor = NSColor(name: nil) { app in
@@ -447,7 +443,11 @@ func tintedIconBox(
         if neutral {
             return isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)
         }
-        return tint.withAlphaComponent(isDark ? darkBorderAlpha : lightBorderAlpha)
+        var resolved = tint
+        app.performAsCurrentDrawingAppearance {
+            resolved = tint.withAlphaComponent(isDark ? darkBorderAlpha : lightBorderAlpha)
+        }
+        return resolved
     }
     box.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
@@ -517,7 +517,8 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
             imgView.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
         ])
     } else {
-        let iconView = symbol(icon.replacingOccurrences(of: ".fill", with: ""), size: 13.5, color: tint)
+        let resolvedIcon = icon.hasSuffix(".fill") ? String(icon.dropLast(5)) : icon
+        let iconView = symbol(resolvedIcon, size: 13.5, color: tint)
         iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
         iconBox.addSubview(iconView)
         NSLayoutConstraint.activate([
@@ -528,4 +529,79 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
     let row = horizontal([iconBox, captions, flexibleSpace(), control], spacing: 11)
     row.alignment = .centerY
     return row
+}
+
+/// 原样英文 Thinking Effort 轻蓝胶囊徽章（Minimal / Extra Low / Low / Medium / High / XHigh / Max / Thinking）。
+final class ThinkingEffortBadge: NSView {
+    override var allowsVibrancy: Bool { false }
+    let label = text("", size: 9.5, weight: .semibold)
+    private(set) var displayLabel: String = ""
+
+    init(_ effortRaw: String? = nil) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        label.setAccessibilityElement(false)
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        addSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5.5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5.5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: 16)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        updateColor()
+        update(effortRaw)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ effortRaw: String?) {
+        guard let mapped = UsageMetricsPresentation.thinkingEffortDisplayLabel(effortRaw) else {
+            displayLabel = ""
+            label.stringValue = ""
+            isHidden = true
+            setAccessibilityLabel("")
+            return
+        }
+        displayLabel = mapped
+        label.stringValue = mapped
+        isHidden = false
+        setAccessibilityLabel(mapped)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard !displayLabel.isEmpty else { return NSSize(width: 0, height: 16) }
+        return NSSize(width: ceil(label.intrinsicContentSize.width) + 11, height: 16)
+    }
+
+    private func updateColor() {
+        label.textColor = readablePillTint(Design.blue, fillAlpha: 0.12)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColor()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !isHidden, bounds.width > 2, bounds.height > 2 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.35, dy: 0.35), xRadius: 4.5, yRadius: 4.5)
+        Design.blue.withAlphaComponent(isDark ? 0.16 : 0.10).setFill()
+        path.fill()
+        Design.blue.withAlphaComponent(isDark ? 0.32 : 0.22).setStroke()
+        path.lineWidth = 0.65
+        path.stroke()
+    }
 }

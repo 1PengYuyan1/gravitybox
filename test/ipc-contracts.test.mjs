@@ -1,5 +1,4 @@
 import test from "node:test";
-import { execSqlite } from './sqlite-helper.mjs';
 import { describe as describeContractGroup } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";
@@ -12,6 +11,8 @@ import { AccountsManager } from "../dist/accounts.js";
 import { canonicalPayload, IdempotencyStore } from "../dist/ipc-idempotency.js";
 import { promisify } from "node:util";
 import { ProtobufWriter } from "../dist/protobuf.js";
+import { resolveClientIpcTarget } from "../dist/platform/ipc.js";
+import { sendBackendRpc, sqliteExec, stopBackendChild } from "./test-ipc.mjs";
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
 describeContractGroup("IPC 契约 · audit-p1-backend", { concurrency: false }, async () => {
@@ -47,13 +48,16 @@ async function makeManager() {
 
 // ---------- C01/C02：IPC 只读推荐不切号，且返回体不含 token ----------
 
-function exchange(directory, request, { timeout = 8000 } = {}) {
+async function exchange(directory, request, { timeout = 8000 } = {}) {
+  const target = await resolveClientIpcTarget(directory);
+  if (!target) throw new Error('IPC target unavailable');
+  const payload = target.authToken ? { ...request, authToken: target.authToken } : request;
   return new Promise((resolve, reject) => {
-    const socket = createConnection(join(directory, 'control.sock'));
+    const socket = createConnection(target.endpoint);
     let value = '';
     const timer = setTimeout(() => { socket.destroy(); reject(new Error('IPC 超时')); }, timeout);
     const finish = error => { clearTimeout(timer); socket.destroy(); error ? reject(error) : resolve(value); };
-    socket.on('connect', () => socket.write(JSON.stringify(request) + '\n'));
+    socket.on('connect', () => socket.write(JSON.stringify(payload) + '\n'));
     socket.on('data', chunk => { value += chunk; if (value.includes('\n')) finish(); });
     socket.on('error', finish);
   });
@@ -150,11 +154,103 @@ test('C01/C02: auto_switch_best 默认只读、execute 需确认，IPC 响应不
       assert.equal(replyGet.account.token, undefined);
       assert.equal(replyGet.account.email, 'active@example.test');
     } finally {
-      backend.child.kill();
-      await sleep(250);
+      await stopBackendChild(backend.child);
     }
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {});
+  }
+});
+
+test('v1.3.0 IPC 契约: usage_summary custom 区间/速度/思考档 与 account_delete 防泄露校验', async () => {
+  const { dir, mgr } = await makeManager();
+  const nowMs = Date.now();
+  const s1Acc = 'SECRET_V130_ACCESS_AAA';
+  const s1Ref = 'SECRET_V130_REFRESH_BBB';
+  const s2Acc = 'SECRET_V130_ACCESS_CCC';
+  const s2Ref = 'SECRET_V130_REFRESH_DDD';
+  try {
+    const acc1 = await mgr.upsertAccount({
+      email: 'primary-contract@example.test',
+      name: 'Primary',
+      refreshToken: s1Ref,
+      accessToken: s1Acc,
+      idToken: 'SECRET_V130_ID_1',
+      expiresIn: 3600,
+    });
+    acc1.quota = seededQuota(nowMs, { percentage: 75, gemini: true, claude: true });
+    await mgr.saveAccount(acc1);
+    const acc2 = await mgr.upsertAccount({
+      email: 'standby-contract@example.test',
+      name: 'Standby',
+      refreshToken: s2Ref,
+      accessToken: s2Acc,
+      idToken: 'SECRET_V130_ID_2',
+      expiresIn: 3600,
+    });
+    acc2.quota = seededQuota(nowMs, { percentage: 60, gemini: true, claude: false });
+    await mgr.saveAccount(acc2);
+    await mgr.setCurrentAccount(acc1.id, 'app');
+
+    const backend = await startBackend(dir);
+    try {
+      const customValidRaw = (await exchange(dir, {
+        command: 'usage_summary',
+        period: 'custom',
+        startDate: '2026-11-20',
+        endDate: '2026-11-26',
+      })).split('\n')[0];
+      const customValid = JSON.parse(customValidRaw);
+      assert.equal(customValid.ok, true);
+      assert.equal(customValid.period, 'custom');
+      assert.equal(customValid.customRange?.startDate, '2026-11-20');
+      assert.equal(customValid.customRange?.endDate, '2026-11-26');
+      assert.equal(Array.isArray(customValid.byModelEffort), true);
+      assert.equal(typeof customValid.hasThinkingEffortVariants, 'boolean');
+      assert.equal('avgOutputTps' in customValid.summary, true);
+      assert.equal('medianOutputTps' in customValid.summary, true);
+      assert.equal('speedSampleCount' in customValid.summary, true);
+      assert.equal('speedOutputTokens' in customValid.summary, true);
+      assert.equal('speedDurationSeconds' in customValid.summary, true);
+
+      const customInvalidRaw = (await exchange(dir, {
+        command: 'usage_summary',
+        period: 'custom',
+        startDate: '2026-11-26',
+        endDate: '2026-11-20',
+      })).split('\n')[0];
+      const customInvalid = JSON.parse(customInvalidRaw);
+      assert.equal(customInvalid.ok, false);
+      assert.ok(typeof customInvalid.error === 'string' && customInvalid.error.length > 0);
+
+      const dashRaw = (await exchange(dir, { command: 'dashboard_summary' })).split('\n')[0];
+      for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(dashRaw.includes(secret), false, `dashboard_summary 不得泄露 ${secret}`);
+      }
+      const dashRes = JSON.parse(dashRaw);
+      assert.equal(dashRes.ok, true);
+
+      const listRaw = (await exchange(dir, { command: 'account_list' })).split('\n')[0];
+      for (const secret of [s1Acc, s1Ref, s2Acc, s2Ref, 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(listRaw.includes(secret), false, `account_list 不得泄露 ${secret}`);
+      }
+      const listRes = JSON.parse(listRaw);
+      assert.equal(listRes.ok, true);
+      assert.equal(Array.isArray(listRes.accounts), true);
+
+      const delRes = JSON.parse((await exchange(dir, { command: 'account_delete', id: acc2.id })).split('\n')[0]);
+      assert.equal(delRes.ok, true);
+      const afterDelList = JSON.parse((await exchange(dir, { command: 'account_list' })).split('\n')[0]);
+      assert.equal(afterDelList.ok, true);
+      assert.equal(
+        afterDelList.accounts.some(a => a.email === 'standby-contract@example.test'),
+        false,
+        '删除 acc2 后 account_list 不得返回已删邮箱',
+      );
+    } finally {
+      await stopBackendChild(backend.child);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {});
   }
 });
 });
@@ -167,6 +263,28 @@ test('幂等性保留所有业务id，传输requestId可变，异目标必须冲
   assert.notDeepEqual(canonicalPayload({id:'a'}),canonicalPayload({id:'b'}));
   assert.notDeepEqual(canonicalPayload({data:{id:'a'}}),canonicalPayload({data:{id:'b'}}));
   const store=new IdempotencyStore();assert.equal(store.reserve('k','account-a',()=>{}),'owner');assert.equal(store.reserve('k','account-b',()=>{}),'conflict');
+});
+
+test('P1-45: IdempotencyStore 超时淘汰未完成条目时同步唤醒 waiters 返回超时错误，避免永久挂起', () => {
+  const store = new IdempotencyStore();
+  const realNow = Date.now;
+  let clock = 1_000_000;
+  Date.now = () => clock;
+  try {
+    assert.equal(store.reserve('slow-key', 'fp-1', () => {}), 'owner');
+    const waiterReplies = [];
+    assert.equal(store.reserve('slow-key', 'fp-1', r => waiterReplies.push(r)), 'waiting');
+    assert.equal(waiterReplies.length, 0);
+
+    // 推进超过 125s 的未完成淘汰窗口，再触发一次 reserve 清理过期项
+    clock += 126_000;
+    const timeoutPayload = { ok: false, error: '请求超时' };
+    assert.equal(store.reserve('other-key', 'fp-2', () => {}, timeoutPayload), 'owner');
+    assert.equal(waiterReplies.length, 1, '超时淘汰时必须立即回调挂起的 waiter');
+    assert.deepEqual(waiterReplies[0], timeoutPayload);
+  } finally {
+    Date.now = realNow;
+  }
 });
 });
 
@@ -186,27 +304,7 @@ async function until(fn, timeoutMs = 6000) {
 }
 
 function rpc(directory, payload) {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection(join(directory, 'control.sock'));
-    let value = '';
-    socket.setTimeout(4000, () => {
-      socket.destroy();
-      reject(new Error('IPC 超时'));
-    });
-    socket.on('connect', () => socket.write(JSON.stringify(payload) + '\n'));
-    socket.on('error', reject);
-    socket.on('data', chunk => {
-      value += chunk;
-      if (value.includes('\n')) {
-        socket.end();
-        try {
-          resolve(JSON.parse(value.split('\n')[0]));
-        } catch (e) {
-          reject(e);
-        }
-      }
-    });
-  });
+  return sendBackendRpc(directory, payload, { timeoutMs: 8000 });
 }
 
 // -------------------------------------------------------------
@@ -241,10 +339,12 @@ test('Main IPC 集成测试: 0.9.0 账号管理、额度策略、Token 用量与
   const f9 = ProtobufWriter.encodeLengthDelimited(9, tInner);
   const genBlob = ProtobufWriter.encodeLengthDelimited(1, Buffer.concat([f19, f4, f9]));
 
-  execSqlite(mockDbPath,
+  sqliteExec(
+    mockDbPath,
     `CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, status INTEGER, step_payload BLOB);
      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-     INSERT INTO gen_metadata (idx, data) VALUES (1, X'${genBlob.toString('hex')}');`,);
+     INSERT INTO gen_metadata (idx, data) VALUES (1, X'${genBlob.toString('hex')}');`
+  );
 
   // 2. 注入沙箱独立凭据，供 account_save_current 提取
   const standaloneDir = join(mockHomeDir, '.gemini');
@@ -425,7 +525,7 @@ test('Main IPC 集成测试: 0.9.0 账号管理、额度策略、Token 用量与
     await until(async () => child.exitCode === 0);
     await sleep(50);
   } finally {
-    if (child.exitCode === null) child.kill('SIGTERM');
+    await stopBackendChild(child);
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
@@ -541,6 +641,10 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
     const preflightRes = await rpc(dir, { command: 'account_switch_preflight' });
     assert.equal(preflightRes.ok, true);
     assert.equal(typeof preflightRes.insidersRunning, 'boolean');
+    assert.equal(typeof preflightRes.uiRunning, 'boolean');
+    assert.equal(typeof preflightRes.detachedDaemonCount, 'number');
+    assert.equal(Array.isArray(preflightRes.detachedDaemonKinds), true);
+    assert.equal(Array.isArray(preflightRes.detachedDaemonPids), true);
 
     // v1.1.3: 验证 account_import_json 与 account_export_backup IPC 契约及 C02 零 Token 透传
     const importFixturePath = join(dir, 'ipc-import-fixture.json');
@@ -564,18 +668,31 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
       assert.equal(importIpcRaw.includes(secret), false, `account_import_json 响应不得泄露 ${secret}`);
     }
 
-    const exportTargetPath = join(dir, 'ipc-exported-backup.json');
-    const unconfirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: false });
-    assert.equal(unconfirmedExport.ok, false, '未显式 confirmed: true 的导出请求必须被拒绝');
+    const blockedInStateExport = await rpc(dir, { command: 'account_export_backup', path: join(dir, 'ipc-exported-backup.json'), confirmed: true });
+    assert.equal(blockedInStateExport.ok, false, 'C1-03: 导出到状态目录内必须被拒绝');
 
-    const confirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: true });
-    assert.equal(confirmedExport.ok, true);
-    assert.equal(confirmedExport.path, exportTargetPath);
-    assert.equal(confirmedExport.count, 3);
-    const exportIpcRaw = JSON.stringify(confirmedExport);
-    for (const secret of ['SECRET_IPC_ACCESS_TOKEN', 'SECRET_IPC_REFRESH_TOKEN', 'SECRET_IPC_ID_TOKEN', 'access_token', 'refresh_token', 'id_token']) {
-      assert.equal(exportIpcRaw.includes(secret), false, `account_export_backup 响应不得泄露 ${secret}`);
+    const exportOutDir = await mkdtemp(join(tmpdir(), 'gb-ipc-export-'));
+    try {
+      const exportTargetPath = join(exportOutDir, 'ipc-exported-backup.json');
+      const unconfirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: false });
+      assert.equal(unconfirmedExport.ok, false, '未显式 confirmed: true 的导出请求必须被拒绝');
+
+      const confirmedExport = await rpc(dir, { command: 'account_export_backup', path: exportTargetPath, confirmed: true });
+      assert.equal(confirmedExport.ok, true);
+      assert.equal(confirmedExport.path, exportTargetPath);
+      assert.equal(confirmedExport.count, 3);
+      const exportIpcRaw = JSON.stringify(confirmedExport);
+      for (const secret of ['SECRET_IPC_ACCESS_TOKEN', 'SECRET_IPC_REFRESH_TOKEN', 'SECRET_IPC_ID_TOKEN', 'access_token', 'refresh_token', 'id_token']) {
+        assert.equal(exportIpcRaw.includes(secret), false, `account_export_backup 响应不得泄露 ${secret}`);
+      }
+    } finally {
+      await rm(exportOutDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
+
+    const invalidReorderStr = await rpc(dir, { command: 'account_reorder', ids: 'not-an-array' });
+    assert.equal(invalidReorderStr.ok, false, 'account_reorder 传入非数组 ids 必须拒绝');
+    const invalidReorderElem = await rpc(dir, { command: 'account_reorder', ids: [123] });
+    assert.equal(invalidReorderElem.ok, false, 'account_reorder 传入非字符串元素 ids 必须拒绝');
 
     const mainSource = await readFile(fileURLToPath(new URL('../src/main.ts', import.meta.url)), 'utf8');
     assert.ok(!/if\s*\(\s*\['pause',\s*'restore',\s*'stop'\]/.test(mainSource), 'pause/restore 不得无差别取消所有任务');
@@ -585,7 +702,66 @@ test('P0-02/P1-15/P1-17/P1-19/P1-20: 维护目录动态双语、resume切回中�
     await until(async () => child.exitCode === 0, 10000);
     await sleep(50);
   } finally {
-    if (child.exitCode === null) child.kill('SIGTERM');
+    await stopBackendChild(child);
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test('B-02: stop 命令先排空账本与读池并先回包后释放 backend.lock，立即同目录重启无锁竞争', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-ipc-stop-drain-'));
+  await mkdir(join(dir, '词典'), { recursive: true });
+  await mkdir(join(dir, 'profile'), { recursive: true });
+  await mkdir(join(dir, 'home'), { recursive: true });
+  await mkdir(join(dir, 'appsupport'), { recursive: true });
+  await mkdir(join(dir, 'gemini'), { recursive: true });
+  const { existsSync } = await import('node:fs');
+  const spawnStopFixture = async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL('../dist/main.js', import.meta.url)),
+        '--state-dir', dir,
+        '--app', '/nonexistent',
+        '--profile', join(dir, 'profile'),
+        '--gemini-dir', join(dir, 'gemini'),
+        '--home-dir', join(dir, 'home'),
+        '--app-support-dir', join(dir, 'appsupport'),
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false' } }
+    );
+    let stderr = '';
+    child.stderr.on('data', (bytes) => { stderr += String(bytes); });
+    await until(async () => {
+      try {
+        return (await rpc(dir, { command: 'status', includeTasks: false })).ok;
+      } catch {
+        return false;
+      }
+    }, 15000);
+    return { child, stderr: () => stderr };
+  };
+  let first = null;
+  let second = null;
+  try {
+    first = await spawnStopFixture();
+    const usageRes = await rpc(dir, { command: 'usage_summary', period: 'today' });
+    assert.equal(usageRes.ok, true);
+    const stopRes = await rpc(dir, { command: 'stop' });
+    assert.equal(stopRes.ok, true);
+    await until(async () => first.child.exitCode !== null, 10000);
+    assert.equal(first.child.exitCode, 0);
+    assert.equal(first.stderr(), '');
+    assert.equal(existsSync(join(dir, 'usage-ledger-v2.sqlite.lock')), false);
+
+    second = await spawnStopFixture();
+    const statusRes = await rpc(dir, { command: 'status', includeTasks: false });
+    assert.equal(statusRes.ok, true);
+    assert.equal(second.stderr(), '');
+    await rpc(dir, { command: 'stop' });
+    await until(async () => second.child.exitCode === 0, 10000);
+  } finally {
+    if (first?.child) await stopBackendChild(first.child);
+    if (second?.child) await stopBackendChild(second.child);
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

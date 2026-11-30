@@ -5,6 +5,7 @@ import { cpus } from 'node:os';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { nativeTargetTriple } from './native-target.mjs';
 
 const run = promisify(execFile);
 
@@ -21,8 +22,8 @@ export async function nativeBuildArgs(root, output, { uiTest = false, typecheck 
   return [
     ...modeFlags,
     ...(uiTest ? ['-D', 'NATIVE_UI_TEST'] : []),
-    '-parse-as-library', '-target', 'arm64-apple-macosx14.0',
-    ...['Cocoa', 'ServiceManagement', 'Security', 'ApplicationServices'].flatMap(name => ['-framework', name]),
+    '-parse-as-library', '-target', nativeTargetTriple(),
+    ...['Cocoa', 'ServiceManagement', 'Security', 'ApplicationServices', 'CFNetwork'].flatMap(name => ['-framework', name]),
     ...sources,
     ...(uiTest ? [join(root, 'test/native-ui.swift')] : []),
     ...(typecheck || !output ? [] : ['-o', output]),
@@ -30,6 +31,8 @@ export async function nativeBuildArgs(root, output, { uiTest = false, typecheck 
 }
 
 async function hashCommonSwiftInputs(hash, root) {
+  // 编译目标必须进入指纹，避免跨架构或部署目标复用缓存。
+  hash.update(`target:${nativeTargetTriple()}\n`);
   try {
     const { stdout } = await run('/usr/bin/swiftc', ['--version'], { cwd: root });
     hash.update(`swiftc:${stdout.trim()}\n`);

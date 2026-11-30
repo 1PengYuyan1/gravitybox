@@ -81,15 +81,14 @@ test('F03: corrupt/future legacy ledgers remain byte-for-byte intact with a pers
 test('F04: failed manifest creation precedes every move; a prepared crash plan can reconcile without overwriting', async t => {
   const f = await fixture(t); await mkdir(join(f.profile, 'Cache')); await writeFile(join(f.profile, 'Cache', 'sample'), 'cache');
   const m = new CacheMaintenance(f.profile, f.trash, async () => false, { geminiDir: f.gemini });
-  const scan = await m.scan(); const now = Date.now, stamp = now();
-  await mkdir(join(f.trash, `GravityBox-缓存-${stamp}`, '恢复清单.json'), { recursive: true });
-  Date.now = () => stamp;
-  try { await assert.rejects(m.clear(scan.token, ['Cache'])); }
-  finally { Date.now = now; }
+  const scan = await m.scan();
+  await rm(f.trash, { recursive: true, force: true });
+  await writeFile(f.trash, 'blocked-trash-file');
+  await assert.rejects(m.clear(scan.token, ['Cache']));
   assert.equal(await readFile(join(f.profile, 'Cache', 'sample'), 'utf8'), 'cache');
   const source = join(f.dir, 'source'), target = join(f.dir, 'target'), journal = join(f.dir, 'journal.json');
   await writeFile(source, 'original');
-  const stat = await lstat(source); const identity = `${stat.dev}:${stat.ino}`;
+  const stat = await (process.platform === 'win32' ? lstat(source, { bigint: true }) : lstat(source)); const identity = `${stat.dev}:${stat.ino}`;
   await writeFile(journal, JSON.stringify({ transaction: { phase: 'prepared', purpose: 'clear', moves: [{ from: source, to: target, identity }] } }));
   await rename(source, target);
   await reconcileMoves(journal, await readMaintenanceManifest(journal), async () => {});

@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 
 private final class CopyTextMenuItem: NSMenuItem {
     weak var label: NSTextField?
@@ -66,7 +67,61 @@ func symbol(_ name: String, size: CGFloat = 22, color: NSColor = .controlAccentC
 func button(_ title: String, target: AnyObject?, action: Selector) -> NSButton {
     let view = DesignButton(title: title, target: target, action: action)
     view.bezelStyle = .rounded; view.isBordered = false; view.font = .systemFont(ofSize: 12, weight: .medium)
-    view.setAccessibilityLabel(title); return view
+    return view
+}
+func makePrivacyEyeButton(target: AnyObject?, action: Selector, symbolSize: CGFloat = 13.5, buttonSize: CGFloat = 24) -> DesignButton {
+    let btn = DesignButton(title: "", target: target, action: action)
+    btn.bezelStyle = .rounded
+    btn.isBordered = false
+    btn.isQuietAccessory = true
+    btn.hidesQuietHoverBackground = true
+    btn.preferredIconButtonSize = buttonSize
+    btn.imagePosition = .imageOnly
+    btn.controlSize = .small
+    btn.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        btn.widthAnchor.constraint(equalToConstant: buttonSize),
+        btn.heightAnchor.constraint(equalToConstant: buttonSize)
+    ])
+    applyPrivacyEyeButtonState(btn, masked: AccountIdentity.isPrivacyMaskEnabled, symbolSize: symbolSize)
+    return btn
+}
+func applyPrivacyEyeButtonState(_ btn: NSButton, masked: Bool, symbolSize: CGFloat = 13.5, includeShortcutHint: Bool = true, animated: Bool = false) {
+    let previousVal = btn.accessibilityValue() as? Int
+    let nextVal = masked ? 1 : 0
+    let initialized = previousVal != nil
+    let stateChanged = initialized && previousVal != nextVal
+    let hasRealSymbol = (btn.image?.size.width ?? 0) > 2 && (btn.image?.size.height ?? 0) > 2
+    if !initialized || stateChanged || !hasRealSymbol {
+        let symbolName = masked ? "eye.slash" : "eye"
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: symbolSize, weight: .medium))
+        img?.isTemplate = true
+        if let designBtn = btn as? DesignButton {
+            designBtn.setImage(img, animated: animated && stateChanged && hasRealSymbol)
+        } else {
+            btn.image = img
+        }
+    }
+    btn.contentTintColor = nil
+    btn.needsDisplay = true
+    let actionTitle = masked
+        ? L10n.t("accounts.privacy.show", fallback: "显示账号信息")
+        : L10n.t("accounts.privacy.hide", fallback: "隐藏账号信息")
+    btn.toolTip = nil
+    btn.setAccessibilityLabel(actionTitle)
+    btn.setAccessibilityHelp(includeShortcutHint ? "\(actionTitle) (⇧⌘M)" : actionTitle)
+    btn.setAccessibilityValue(nextVal)
+}
+func applyPrivacyFadeTransition(to views: [NSView], duration: CFTimeInterval = 0.14) {
+    for view in views where !view.isHidden && Design.shouldAnimate(in: view) {
+        view.wantsLayer = true
+        let transition = CATransition()
+        transition.type = .fade
+        transition.duration = duration
+        transition.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        view.layer?.add(transition, forKey: "gb-privacy-fade")
+    }
 }
 class DesignCardBox: NSBox {
     var enablesHoverHighlight: Bool = false {
@@ -155,6 +210,10 @@ final class SheetVisualEffectView: NSVisualEffectView {
         layer?.masksToBounds = true
     }
     required init?(coder: NSCoder) { fatalError() }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -212,6 +271,11 @@ final class PillSelectionView: NSView {
         }
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let rect = bounds.insetBy(dx: 0.5, dy: 1.0)
@@ -258,20 +322,31 @@ final class DesignDividerView: NSView {
 func divider() -> NSView {
     DesignDividerView()
 }
-func pageHeader(title: String, actions: NSView? = nil) -> NSView {
+func pageHeader(title: String, titleAccessory: NSView? = nil, actions: NSView? = nil) -> NSView {
     let titleLabel = text(title, size: 24, weight: .semibold)
     titleLabel.identifier = NSUserInterfaceItemIdentifier("page-title")
     titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
     titleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-    guard let actions else { return titleLabel }
+    let leadingView: NSView
+    if let titleAccessory {
+        titleAccessory.setContentHuggingPriority(.required, for: .horizontal)
+        titleAccessory.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let titleGroup = horizontal([titleLabel, titleAccessory], spacing: 6)
+        titleGroup.alignment = .centerY
+        titleGroup.detachesHiddenViews = true
+        leadingView = titleGroup
+    } else {
+        leadingView = titleLabel
+    }
+    guard let actions else { return leadingView }
     actions.setContentHuggingPriority(.required, for: .horizontal)
     actions.setContentCompressionResistancePriority(.required, for: .horizontal)
-    let row = horizontal([titleLabel, flexibleSpace(), actions])
+    let row = horizontal([leadingView, flexibleSpace(), actions])
     row.alignment = .centerY
     return row
 }
-func pageStack(title: String, actions: NSView? = nil) -> NSStackView {
-    vertical([pageHeader(title: title, actions: actions)], spacing: 20)
+func pageStack(title: String, titleAccessory: NSView? = nil, actions: NSView? = nil) -> NSStackView {
+    vertical([pageHeader(title: title, titleAccessory: titleAccessory, actions: actions)], spacing: 20)
 }
 func fixedPage(_ stack: NSStackView) -> NSView {
     let container = NSView()
@@ -291,11 +366,20 @@ final class TopAlignedDocument: NSView { override var isFlipped: Bool { true } }
 final class StickyHeaderScrollView: NSScrollView {
     let headerHost = NSVisualEffectView()
     let headerDivider = DesignDividerView()
+    let subHeaderView: NSView?
     var onViewportHeightChanged: ((CGFloat) -> Void)?
     private var lastReportedViewportHeight: CGFloat = -1
     private var boundsObserver: NSObjectProtocol?
 
-    init(headerView: NSView) {
+    var resolvedHeaderHeight: CGFloat {
+        if let subHeaderView, !subHeaderView.isHidden {
+            return 86
+        }
+        return 52
+    }
+
+    init(headerView: NSView, subHeaderView: NSView? = nil) {
+        self.subHeaderView = subHeaderView
         super.init(frame: .zero)
         drawsBackground = false
         hasVerticalScroller = true
@@ -307,21 +391,36 @@ final class StickyHeaderScrollView: NSScrollView {
         headerHost.blendingMode = .withinWindow
         headerHost.state = .active
         headerHost.wantsLayer = true
+        headerHost.layer?.masksToBounds = true
         headerView.translatesAutoresizingMaskIntoConstraints = false
         headerDivider.translatesAutoresizingMaskIntoConstraints = false
         headerDivider.isHidden = true
         headerHost.addSubview(headerView)
+        if let subHeaderView {
+            subHeaderView.translatesAutoresizingMaskIntoConstraints = false
+            headerHost.addSubview(subHeaderView)
+        }
         headerHost.addSubview(headerDivider)
-        NSLayoutConstraint.activate([
+        var constraints: [NSLayoutConstraint] = [
             headerView.leadingAnchor.constraint(equalTo: headerHost.leadingAnchor, constant: 24),
             headerView.trailingAnchor.constraint(equalTo: headerHost.trailingAnchor, constant: -24),
             headerView.topAnchor.constraint(equalTo: headerHost.topAnchor, constant: 13),
-            headerView.bottomAnchor.constraint(equalTo: headerHost.bottomAnchor, constant: -5),
             headerDivider.leadingAnchor.constraint(equalTo: headerHost.leadingAnchor, constant: 24),
             headerDivider.trailingAnchor.constraint(equalTo: headerHost.trailingAnchor, constant: -24),
             headerDivider.bottomAnchor.constraint(equalTo: headerHost.bottomAnchor),
             headerDivider.heightAnchor.constraint(equalToConstant: 1)
-        ])
+        ]
+        if let subHeaderView {
+            constraints.append(contentsOf: [
+                headerView.heightAnchor.constraint(equalToConstant: 34),
+                subHeaderView.leadingAnchor.constraint(equalTo: headerHost.leadingAnchor, constant: 24),
+                subHeaderView.trailingAnchor.constraint(equalTo: headerHost.trailingAnchor, constant: -24),
+                subHeaderView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 6)
+            ])
+        } else {
+            constraints.append(headerView.bottomAnchor.constraint(equalTo: headerHost.bottomAnchor, constant: -5))
+        }
+        NSLayoutConstraint.activate(constraints)
         addSubview(headerHost)
 
         contentView.postsBoundsChangedNotifications = true
@@ -352,9 +451,10 @@ final class StickyHeaderScrollView: NSScrollView {
     }
 
     override func layout() {
-        let headerH: CGFloat = 52
+        let headerH = resolvedHeaderHeight
         let expectedH = max(0, bounds.height - headerH)
         if abs(headerHost.frame.width - bounds.width) > 0.5
+            || abs(headerHost.frame.height - headerH) > 0.5
             || abs(contentView.frame.origin.y - headerH) > 0.5
             || abs(contentView.frame.height - expectedH) > 0.5 {
             tile()
@@ -362,9 +462,15 @@ final class StickyHeaderScrollView: NSScrollView {
         super.layout()
     }
 
+    func refreshHeaderHeight() {
+        tile()
+        headerHost.needsLayout = true
+        needsLayout = true
+    }
+
     override func tile() {
         super.tile()
-        let headerH: CGFloat = 52
+        let headerH = resolvedHeaderHeight
         headerHost.frame = NSRect(x: 0, y: 0, width: bounds.width, height: headerH)
         var clipFrame = contentView.frame
         clipFrame.origin.y = headerH
@@ -383,12 +489,17 @@ final class StickyHeaderScrollView: NSScrollView {
     }
 }
 
-func scrollPage(_ stack: NSStackView) -> NSView {
+private func containsSubview(withIdentifier target: String, in root: NSView) -> Bool {
+    if root.identifier?.rawValue == target { return true }
+    return root.subviews.contains { containsSubview(withIdentifier: target, in: $0) }
+}
+
+func scrollPage(_ stack: NSStackView, stickySubHeader: NSView? = nil) -> NSView {
     if let first = stack.arrangedSubviews.first,
-       (first.identifier?.rawValue == "page-title" || first.subviews.contains(where: { $0.identifier?.rawValue == "page-title" })) {
+       containsSubview(withIdentifier: "page-title", in: first) {
         stack.removeArrangedSubview(first)
         first.removeFromSuperview()
-        let scroll = StickyHeaderScrollView(headerView: first)
+        let scroll = StickyHeaderScrollView(headerView: first, subHeaderView: stickySubHeader)
         let document = TopAlignedDocument()
         document.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = document

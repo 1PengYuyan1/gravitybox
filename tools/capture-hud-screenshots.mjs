@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CDP } from '../dist/cdp.js';
-import { TEST_CHROME_PATH, TEST_CHROME_VERSION } from './setup-test-browser.mjs';
+import { TEST_CHROME_PATH } from './setup-test-browser.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
@@ -18,7 +19,6 @@ function resolveChromeBinary() {
     process.env.CHROME_PATH,
     process.env.PUPPETEER_EXECUTABLE_PATH,
     TEST_CHROME_PATH,
-    join(root, '..', 'gravitybox', '.cache', `test-chrome-${TEST_CHROME_VERSION}-mac-arm64`, 'chrome-headless-shell'),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   ].filter(Boolean);
   for (const candidate of candidates) {
@@ -40,7 +40,7 @@ function buildShowcaseHtml({ locale, dark, compactBarOnly }) {
     ? ' — all 36 unit tests passed with 96.7% cache hit rate.'
     : ' 的并发事务拆分与回归校验，36 个单元测试全部通过，缓存命中率保持在 96.7%。';
   const draftPlaceholder = isEn ? '@ledger.ts Add boundary tests' : '@ledger.ts 补充边界测试';
-  const modelPillLabel = compactBarOnly ? 'Gemini 4 Hydrogen' : 'Gemini 4 Hydrogen';
+  const modelPillLabel = 'Gemini 4 Hydrogen';
 
   const bgGradient = dark
     ? 'linear-gradient(155deg, #0f131a 0%, #090c11 100%)'
@@ -512,7 +512,7 @@ export async function captureHudScreenshots({ outDir = defaultOutDir } = {}) {
           const bootPayload = {
             origin,
             path: '/',
-            dictionary: { version: '2.33.0', entries: {} },
+            dictionary: { version: '2.36.0', entries: {} },
             conservative: true,
             runtimeId: `hud-shot-${fileName}`,
             shortcutEnabled: false,
@@ -579,9 +579,25 @@ export async function captureHudScreenshots({ outDir = defaultOutDir } = {}) {
     return generated;
   } finally {
     try { cdp?.close(); } catch {}
-    try { chrome?.kill('SIGTERM'); } catch {}
-    try { server.close(); } catch {}
-    await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+      const exited = once(chrome, 'exit').catch(() => {});
+      try { chrome.kill('SIGTERM'); } catch {}
+      await Promise.race([
+        exited,
+        new Promise((resolveWait) => setTimeout(resolveWait, 3000)),
+      ]);
+      if (chrome.exitCode === null && chrome.signalCode === null) {
+        try { chrome.kill('SIGKILL'); } catch {}
+        await Promise.race([
+          exited,
+          new Promise((resolveWait) => setTimeout(resolveWait, 1000)),
+        ]);
+      }
+    }
+    await new Promise((resolveClose) => {
+      try { server.close(() => resolveClose()); } catch { resolveClose(); }
+    });
+    await rm(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch(() => {});
   }
 }
 

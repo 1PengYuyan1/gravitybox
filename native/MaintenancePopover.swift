@@ -83,10 +83,7 @@ extension CachePage {
     }
 
     func formatCount(_ count: Int) -> String {
-        let fmt = NumberFormatter()
-        fmt.numberStyle = .decimal
-        fmt.locale = L10n.shared.foundationLocale
-        return fmt.string(from: NSNumber(value: max(0, count))) ?? "\(max(0, count))"
+        InterfaceText.formatInteger(max(0, count))
     }
 
     private func localizedRetentionWindowTitle() -> String {
@@ -153,7 +150,7 @@ extension CachePage {
         let defaultIcon: String
         switch rawId {
         case "conversations": defaultIcon = "bubble.left.and.bubble.right"
-        case "gravitybox": defaultIcon = "lock.shield"
+        case "gravitybox": defaultIcon = "person.text.rectangle"
         default: defaultIcon = "folder.badge.gearshape"
         }
         let icon = !rawIcon.isEmpty ? rawIcon : defaultIcon
@@ -215,7 +212,7 @@ extension CachePage {
 
         switch kind {
         case .runtime:
-            headerIcon = "sparkles"
+            headerIcon = "memorychip"
             headerTint = Design.blue
             headerTitle = L10n.t("maintenance.popover.runtime.title")
             headerSubtitle = L10n.t("maintenance.popover.runtime.subtitle")
@@ -276,7 +273,7 @@ extension CachePage {
         case .history:
             let amberTint = Design.color(0xD97706, 0xFBBF24)
             let winTitle = localizedRetentionWindowTitle()
-            headerIcon = "clock.arrow.circlepath"
+            headerIcon = "list.bullet.rectangle.portrait"
             headerTint = amberTint
             headerTitle = L10n.t("maintenance.popover.history.title", ["window": winTitle])
             headerSubtitle = L10n.t("maintenance.popover.history.subtitle")
@@ -380,7 +377,8 @@ extension CachePage {
                         trailingSecondary: nil
                     ))
                 } else {
-                    for titleStr in itemTitles.prefix(6) {
+                    let visibleLimit = 6
+                    for titleStr in itemTitles.prefix(visibleLimit) {
                         bodyRows.append(makePopoverEntryRow(
                             icon: "checkmark.circle",
                             tint: Design.blue,
@@ -388,6 +386,12 @@ extension CachePage {
                             subtitle: "",
                             trailingPrimary: nil,
                             trailingSecondary: nil
+                        ))
+                    }
+                    if itemTitles.count > visibleLimit {
+                        let more = itemTitles.count - visibleLimit
+                        bodyRows.append(makePopoverEmptyRow(
+                            L10n.t("maintenance.popover.more_items", ["count": more], fallback: "另有 \(more) 项已包含在本次快照中")
                         ))
                     }
                 }

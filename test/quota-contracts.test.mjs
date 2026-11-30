@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AccountsManager, formatResetCountdown, refreshResetDescription, accountCredentialReadiness, generateDeviceProfile, MockKeychainAdapter, syncAccountToKeychain, resolveQuotaStaleSeconds, hasExpiredQuotaWindow } from "../dist/accounts.js";
+import { buildLiveProbeResultFromRpc } from "../dist/account-probe.js";
 import { buildDashboardAggregate, mergeLiveQuotaWithSaved } from "../dist/main.js";
 import { normalizeIndependentArgonQuota } from "../dist/quota.js";
 
@@ -43,8 +44,6 @@ async function makeManager() {
 
 test('B01: carried 分组只记 stale_groups，顶层 last_updated 不再刷成 now，且标明部分刷新', async () => {
   const { dir, mgr } = await makeManager();
-  const previousProbe = process.env.GRAVITYBOX_PROBE_LS;
-  process.env.GRAVITYBOX_PROBE_LS = 'false';
   try {
     const nowMs = Date.now();
     const oldObserved = Math.floor(nowMs / 1000) - 3600; // 1 小时前的 Claude 快照
@@ -66,17 +65,20 @@ test('B01: carried 分组只记 stale_groups，顶层 last_updated 不再刷成 
     const freshReset = new Date(nowMs + BUCKET_RESET_MS).toISOString();
     const bucket = (id, window, p) => ({ bucketId: id, window, remainingFraction: p, resetTime: freshReset });
     // 本轮只返回 Gemini（Claude 未返回 → 必须沿用并计入 stale_groups）。
-    const fakeFetch = async value => {
-      const url = String(value);
-      const body = url.includes('loadCodeAssist')
-        ? {}
-        : url.includes('fetchAvailableModels')
-        ? { models: { 'gemini-3.8-flash': { quotaInfo: { remainingFraction: 0.8 } } } }
-        : { groups: [{ displayName: 'Gemini', buckets: [bucket('gemini-5h', '5h', 0.8), bucket('gemini-week', 'week', 0.7)] }] };
-      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-    };
+    mgr.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+      {
+        email: account.email,
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { modelId: 'gemini-3.8-flash', quotaInfo: { remainingFraction: 0.8 } },
+            { modelId: 'claude-opus-4-6', quotaInfo: { remainingFraction: 0.6 } },
+          ],
+        },
+      },
+      { groups: [{ displayName: 'Gemini', buckets: [bucket('gemini-5h', '5h', 0.8), bucket('gemini-week', 'week', 0.7)] }] },
+    );
 
-    const refreshed = await mgr.refreshQuota(account.id, fakeFetch);
+    const refreshed = await mgr.refreshQuota(account.id, async () => { throw new Error('unexpected cloud call'); });
     const quota = refreshed.quota;
     assert.ok(Array.isArray(quota.stale_groups) && quota.stale_groups.length >= 1, '必须产生 stale_groups');
     const staleClaude = quota.stale_groups.find(item => /claude/i.test(item.name));
@@ -84,7 +86,7 @@ test('B01: carried 分组只记 stale_groups，顶层 last_updated 不再刷成 
     assert.equal(staleClaude.observed_at <= oldObserved, true, 'stale_groups 必须携带最后真实采样时间');
     assert.equal(quota.last_updated <= oldObserved, true, '顶层 last_updated 不得刷成 now');
     assert.equal(quota.last_updated >= oldObserved - 5, true, '顶层 last_updated 应取最旧分组观察时间');
-    assert.match(refreshed.quota_refresh_error, /Claude/);
+    assert.ok(quota.refresh_state.missingFamilies.includes('claude'), 'refresh_state.missingFamilies 必须标注缺失的 Claude');
     assert.equal(quota.refresh_state.complete, false, '沿用旧值必须明确标为部分刷新');
     const oldClaude = quota.quota_groups.find(group => /claude/i.test(group.display_name));
     assert.equal(oldClaude.buckets[0].stale, true);
@@ -92,37 +94,34 @@ test('B01: carried 分组只记 stale_groups，顶层 last_updated 不再刷成 
     const geminiGroup = quota.quota_groups.find(group => /gemini/i.test(group.display_name) && !/argon/i.test(group.display_name));
     assert.ok(geminiGroup && geminiGroup.observed_at > oldObserved, '本轮成功返回的 Gemini 分组应更新观察时间');
   } finally {
-    if (previousProbe === undefined) delete process.env.GRAVITYBOX_PROBE_LS; else process.env.GRAVITYBOX_PROBE_LS = previousProbe;
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
-test('B01: 真正缺 Gemini 时仍保留明确错误，且 stale_groups 解释沿用数据', async () => {
+test('B01: 真正缺 Gemini 时仍保留明确缺失状态，且 stale_groups 解释沿用数据', async () => {
   const { dir, mgr } = await makeManager();
-  const previousProbe = process.env.GRAVITYBOX_PROBE_LS;
-  process.env.GRAVITYBOX_PROBE_LS = 'false';
   try {
     const nowMs = Date.now();
     const account = await mgr.upsertAccount({ email: 'gemini-missing@example.test', refreshToken: 'r', accessToken: 'a', expiresIn: 3600 });
     account.quota = seededQuota(nowMs, { percentage: 60, gemini: true, claude: false });
     await mgr.saveAccount(account);
-    const fakeFetch = async () => new Response(JSON.stringify({ models: { 'claude-opus-4-6': { quotaInfo: { remainingFraction: 0.6 } } } }), { status: 200, headers: { 'content-type': 'application/json' } });
-    // fetchAvailableModels 返回模型但没有分组；quota summary 只返回 Claude 分组。
-    const fakeFetch2 = async value => {
-      const url = String(value);
-      const body = url.includes('loadCodeAssist')
-        ? {}
-        : url.includes('fetchAvailableModels')
-        ? { models: { 'claude-opus-4-6': { quotaInfo: { remainingFraction: 0.6 } } } }
-        : { groups: [{ displayName: 'Claude/GPT', buckets: [{ bucketId: 'claude-week', window: 'week', remainingFraction: 0.6, resetTime: new Date(nowMs + BUCKET_RESET_MS).toISOString() }] }] };
-      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-    };
-    const refreshed = await mgr.refreshQuota(account.id, fakeFetch2);
-    assert.match(String(refreshed.quota_refresh_error), /Gemini/i, '真正缺失 Gemini 周期仍须明确报错');
+    mgr.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+      {
+        email: account.email,
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { modelId: 'gemini-3.8-flash', quotaInfo: { remainingFraction: 0.6 } },
+            { modelId: 'claude-opus-4-6', quotaInfo: { remainingFraction: 0.6 } },
+          ],
+        },
+      },
+      { groups: [{ displayName: 'Claude/GPT', buckets: [{ bucketId: 'claude-week', window: 'week', remainingFraction: 0.6, resetTime: new Date(nowMs + BUCKET_RESET_MS).toISOString() }] }] },
+    );
+    const refreshed = await mgr.refreshQuota(account.id, async () => { throw new Error('unexpected cloud call'); });
+    assert.equal(refreshed.quota.refresh_state.complete, false);
+    assert.ok(refreshed.quota.refresh_state.missingFamilies.includes('gemini'), '真正缺失 Gemini 周期须在 refresh_state.missingFamilies 中标出');
     assert.ok(refreshed.quota.stale_groups?.some(item => /gemini/i.test(item.name)), '缺失的 Gemini 分组须同时列入 stale_groups');
-    void fakeFetch;
   } finally {
-    if (previousProbe === undefined) delete process.env.GRAVITYBOX_PROBE_LS; else process.env.GRAVITYBOX_PROBE_LS = previousProbe;
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
@@ -459,18 +458,20 @@ test('阶段2验证 - B02: 残缺配额不覆盖已有 Gemini 双周期且明确
   await mgr.saveAccount(a);
   mgr.probeLiveLanguageServer = async () => null;
 
-  // 模拟接口只返回 Claude 周限额，缺少 Gemini
-  const fakeFetch = async url => {
-    const u = String(url);
-    const body = u.includes('loadCodeAssist')
-      ? {}
-      : u.includes('fetchAvailableModels')
-      ? { models: { 'gemini-2.5-pro': { quotaInfo: { remainingFraction: 0.8 } } } }
-      : { groups: [{ displayName: 'Claude/GPT', buckets: [bucket('claude-week', 'week', 0.7)] }] };
-    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
-  };
+  // 模拟本地探测只返回 Claude 周限额，缺少 Gemini
+  mgr.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: a.email,
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-2.5-pro', quotaInfo: { remainingFraction: 0.8 } },
+        ],
+      },
+    },
+    { groups: [{ displayName: 'Claude/GPT', buckets: [bucket('claude-week', 'week', 0.7)] }] },
+  );
 
-  const refreshed = await mgr.refreshQuota(a.id, fakeFetch);
+  const refreshed = await mgr.refreshQuota(a.id, async () => { throw new Error('unexpected cloud call'); });
   const overview = mgr.getAccountQuotaOverview(refreshed);
 
   assert.equal(overview.geminiFiveHourRemaining, null, '旧 5 小时值不得冒充本轮数据');
@@ -480,7 +481,8 @@ test('阶段2验证 - B02: 残缺配额不覆盖已有 Gemini 双周期且明确
   assert.equal(overview.familyWindows.gemini.weekly.remaining, .3);
   assert.equal(overview.familyWindows.gemini.weekly.stale, true);
   assert.equal(overview.claudeWeeklyRemaining, 70, 'Claude 每周配额必须正确合并');
-  assert.ok(refreshed.quota_refresh_error?.includes('Gemini'), '缺失 Gemini 周期时必须有明确警示信息');
+  assert.equal(refreshed.quota.refresh_state.complete, false);
+  assert.ok(refreshed.quota.refresh_state.missingFamilies.includes('gemini'), '缺失 Gemini 周期时必须在 missingFamilies 中明确标出');
 });
 
 test('阶段2验证 - B03: Argon 未知配额 (percentage_known=false) 保持为 null，不被兜底成 100%', async () => {
@@ -662,7 +664,7 @@ test('N04 · P1: Argon 周额度独立归属，普通 Gemini 与 Argon 互不污
 describeContractGroup("配额与推荐 · repair-20261023", { concurrency: false }, async () => {
 async function fixture(t){const d=await mkdtemp(join(tmpdir(),'gb-repair-'));t.after(async()=>{try{await rm(d,{recursive:true,force:true,maxRetries:10,retryDelay:50});}catch{}});return d;}
 test('实时匹配账号的新窗口优先于保存值，明确FREE不丢失',async t=>{const d=await fixture(t),m=new AccountsManager(d),saved={id:'a',email:'synthetic@example.invalid',quota:{marker:80}};const result=await buildDashboardAggregate({listAccounts:async()=>({accounts:[saved],active_account:saved,active_account_id:'a'}),getAutoSwitchConfig:async()=>({enabled:false}),probeLiveLanguageServer:async()=>({email:saved.email,quota:{marker:25}}),getAccount:async()=>saved,getAccountQuotaOverview:a=>({fiveHourRemaining:a.quota.marker}),getUsageSummary:async()=>{throw Error('isolated')},getPricingTable:async()=>({})});assert.equal(result.accounts.fiveHourRemaining,25);assert.equal(m.getAccountQuotaOverview({quota:{models:[],last_updated:Date.now()/1000,subscription_tier:'FREE'}}).subscriptionTier,'FREE');});
-test('3501只允许本轮官方项目上下文恢复，不使用旧项目或默认目录满额',async t=>{const d=await fixture(t),origin='https://daily-cloudcode-pa.googleapis.com',m=new AccountsManager(d,{providerContext:{origin,userAgent:'antigravity/2.25.0',appVersion:'2.25.0'}});m.probeLiveLanguageServer=async()=>null;const a=await m.upsertAccount({email:'synthetic@example.invalid',refreshToken:'synthetic-refresh',accessToken:'synthetic-access',expiresIn:3600});a.token.project_id='wrong-old';await m.saveAccount(a);const seen=[];const transport=async(url,options)=>{const body=JSON.parse(options.body);seen.push({url,body});if(url.endsWith(':loadCodeAssist'))return Response.json({cloudaicompanionProject:'fresh-official',currentTier:{id:'free-tier'}});if(url.endsWith(':fetchAvailableModels'))return Response.json({models:{'gemini-test':{quotaInfo:{remainingFraction:1}}}});if(url.endsWith(':retrieveUserQuota'))return Response.json({buckets:[]});if(!body.project)return Response.json({error:{status:'PERMISSION_DENIED',message:'license (#3501)'}},{status:403});assert.equal(body.project,'fresh-official');return Response.json({groups:[{displayName:'Gemini Models',buckets:[{window:'weekly',remainingFraction:.73}]}]})};const fresh=await m.refreshQuota(a.id,transport);assert.equal(m.getAccountQuotaOverview(fresh).geminiWeeklyRemaining,73);assert.equal(m.getAccountQuotaOverview(fresh).geminiFiveHourRemaining,null);assert.equal(fresh.quota.refresh_state.projectContextRecovered,true);assert.ok(seen.every(r=>r.body.project!=='wrong-old'));});
+test('离线账号刷新绝不直连云端也不伪造默认满额',async t=>{const d=await fixture(t),m=new AccountsManager(d);m.probeLiveLanguageServer=async()=>null;const a=await m.upsertAccount({email:'synthetic@example.invalid',refreshToken:'synthetic-refresh',accessToken:'synthetic-access',expiresIn:3600});let cloudCalls=0;await assert.rejects(m.refreshQuota(a.id,async()=>{cloudCalls++;throw new Error('unexpected cloud call');}),/切换/);assert.equal(cloudCalls,0);assert.equal(m.getAccountQuotaOverview(await m.getAccount(a.id)).geminiWeeklyRemaining,null);assert.equal(m.getAccountQuotaOverview(await m.getAccount(a.id)).geminiFiveHourRemaining,null);});
 test('Argon独立计量桶可补充模型自身配额，未给周期不冒充每周',()=>{const rows=normalizeIndependentArgonQuota({buckets:[{modelId:'gemini-4-argon',remainingFraction:.42,resetTime:'2030-01-01T00:00:00Z'},{modelId:'gemini-other',remainingFraction:1}]},Date.now()/1000);assert.equal(rows.length,1);assert.equal(rows[0].own_percentage,42);assert.equal(rows[0].family_weekly,null);assert.equal(rows[0].family_5h,null);});
 });
 
@@ -796,73 +798,43 @@ test('AccountsManager: 双窗口额度熔合 (Fix #3426 真实 5h 覆盖) 与智
     }), /无法核实/);
 
     // -----------------------------------------------------------------
-    // 门禁整改验证 B: refreshQuota 真实配额网络拉取、Token 刷新与双窗口全链路
+    // 门禁整改验证 B: refreshQuota 本地实时探测与双窗口全链路（零云端直连）
     // -----------------------------------------------------------------
-    savedAcc.token.access_token = 'pending_refresh';
-    await mgr.saveAccount(savedAcc);
-
-    const mockFetch = async (url) => {
-      const u = String(url);
-      if (u.includes('oauth2.googleapis.com/token')) {
-        return {
-          ok: true,
-          json: async () => ({
-            access_token: 'refreshed-oauth-access-token-999',
-            expires_in: 3600,
-            refresh_token: '1//refreshed-keychain-refresh-token',
-          }),
-        };
-      }
-      if (u.includes('loadCodeAssist')) {
-        return {
-          ok: true,
-          json: async () => ({
-            cloudaicompanionProject: 'test-project-alpha',
-            paid_tier: { id: 'TIER_PRO', name: 'Google One AI Premium' },
-          }),
-        };
-      }
-      if (u.includes('fetchAvailableModels')) {
-        return {
-          ok: true,
-          json: async () => ({
-            models: {
-              'gemini-3.8-flash': {
-                quotaInfo: { remainingFraction: 1.0, resetTime: reset5h },
-                displayName: 'Gemini 3.8 Flash',
-              },
+    mgr.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+      {
+        email: savedAcc.email,
+        paidTier: { id: 'TIER_PRO', name: 'Google One AI Premium' },
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            {
+              modelId: 'gemini-3.8-flash',
+              label: 'Gemini 3.8 Flash',
+              quotaInfo: { remainingFraction: 1.0, resetTime: reset5h },
             },
-          }),
-        };
-      }
-      if (u.includes('retrieveUserQuotaSummary')) {
-        return {
-          ok: true,
-          json: async () => ({
-            groups: [
-              {
-                displayName: 'Gemini',
-                buckets: [
-                  { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.45, resetTime: reset5h },
-                  { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.78, resetTime: new Date(Date.now() + 7 * 86400000).toISOString() },
-                ],
-              },
+          ],
+        },
+      },
+      {
+        groups: [
+          {
+            displayName: 'Gemini',
+            buckets: [
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.45, resetTime: reset5h },
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.78, resetTime: new Date(Date.now() + 7 * 86400000).toISOString() },
             ],
-          }),
-        };
-      }
-      return { ok: false, status: 404, json: async () => ({}) };
-    };
+          },
+        ],
+      },
+    );
 
-    const refreshedAcc = await mgr.refreshQuota(savedAcc.id, mockFetch);
-    assert.equal(refreshedAcc.token.access_token, 'refreshed-oauth-access-token-999');
-    assert.equal(refreshedAcc.quota?.subscription_tier, 'Google One AI Premium');
-    assert.equal(refreshedAcc.token.project_id, 'test-project-alpha');
+    const refreshedAcc = await mgr.refreshQuota(savedAcc.id, async () => { throw new Error('unexpected cloud call'); });
+    assert.equal(refreshedAcc.quota?.source, 'live');
+    assert.equal(refreshedAcc.quota?.subscription_tier, 'PRO');
 
     const quotaOverview = mgr.getAccountQuotaOverview(refreshedAcc);
     assert.equal(quotaOverview.fiveHourRemaining, 45);
     assert.equal(quotaOverview.weeklyRemaining, 78);
-    assert.equal(quotaOverview.subscriptionTier, 'Google One AI Premium');
+    assert.equal(quotaOverview.subscriptionTier, 'PRO');
     assert.ok(quotaOverview.resetTime);
   } finally {
     await rm(sandbox, { recursive: true, force: true });
@@ -1038,25 +1010,16 @@ test('live RetrieveUserQuotaSummary 失败返回空分组时自动回退云端�
     });
 
     let cloudCalled = false;
-    const cloudFetch = async value => {
+    const cloudFetch = async () => {
       cloudCalled = true;
-      const url = String(value);
-      if (url.includes('loadCodeAssist')) return Response.json({});
-      if (url.includes('fetchAvailableModels')) {
-        return Response.json({ models: { 'gemini-3.8-flash': { quotaInfo: { remainingFraction: 0.85 } } } });
-      }
-      return Response.json({
-        groups: [
-          { displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.85, resetTime: resetIso }, { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.8, resetTime: resetIso }] },
-          { displayName: 'Claude/GPT', buckets: [{ bucketId: 'claude-weekly', window: 'weekly', remainingFraction: 0.7, resetTime: resetIso }] },
-        ],
-      });
+      throw new Error('unexpected cloud call');
     };
 
     const refreshed = await mgr.refreshQuota(account.id, cloudFetch);
-    assert.equal(cloudCalled, true, 'live 仅缺分组时应回退云端补全分组');
-    assert.equal(refreshed.quota.source, 'cloud');
-    assert.equal(refreshed.quota.stale_groups, undefined);
+    assert.equal(cloudCalled, false, 'live 缺分组时绝不回退云端直连');
+    assert.equal(refreshed.quota.source, 'live');
+    assert.ok(Array.isArray(refreshed.quota.stale_groups) && refreshed.quota.stale_groups.length >= 1);
+    assert.equal(refreshed.quota.refresh_state.complete, false);
     assert.equal(refreshed.quota_refresh_error, null);
 
     // 验证 buildDashboardAggregate 在 live 恢复完整分组时清除旧 savedQuota.stale_groups
@@ -1157,8 +1120,8 @@ test('动态配额过期阈值：30/60 分钟自动刷新下在周期窗口内�
   }
 });
 
-test('mergeLiveQuotaWithSaved 与 refreshQuota 防止已过期 live reset_time 污染并回退云端核实最新窗口', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'gb-quota-overdue-'));
+test('重置窗口纠偏：live 缺分组不伪改 last_updated；过期 live 桶保留未过期 saved 桶且强刷可回退云端', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-reset-overdue-'));
   const origin = 'https://daily-cloudcode-pa.googleapis.com';
   const mgr = new AccountsManager(dir, {
     providerContext: { origin, userAgent: 'antigravity/2.33.0', appVersion: '2.33.0' },
@@ -1232,37 +1195,42 @@ test('mergeLiveQuotaWithSaved 与 refreshQuota 防止已过期 live reset_time �
     assert.equal(g5Bucket.reset_time, future5hIso, '已过期 live 缓存桶不得覆盖未过期的 saved 新窗口');
     assert.equal(g5Bucket.remaining_fraction, 0.9);
 
-    // 3. 强刷时若 live 仍返回已过期窗口，则自动回退云端核实最新周期
+    // 3. 强刷时即便 live 返回已过期窗口，也绝不回退云端；仅在 live 本身返回最新周期时更新
     const account = await mgr.upsertAccount({
       email: 'overdue-fallback@example.test',
       refreshToken: 'synthetic-refresh-overdue',
       accessToken: 'synthetic-access-overdue',
       expiresIn: 3600,
     });
-    account.token.project_id = 'proj-overdue';
     await mgr.saveAccount(account);
 
-    mgr.probeLiveLanguageServer = async () => ({
-      email: account.email,
-      tier: 'ULTRA',
-      quota: {
-        ...staleCachedLive,
-        refresh_state: {
-          complete: true,
-          endpointsAttempted: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
-          endpointsSucceeded: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
+    let liveReturnFresh = false;
+    mgr.probeLiveLanguageServer = async () => {
+      if (!liveReturnFresh) {
+        return {
+          email: account.email,
+          tier: 'ULTRA',
+          quota: {
+            ...staleCachedLive,
+            refresh_state: {
+              complete: true,
+              endpointsAttempted: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
+              endpointsSucceeded: ['live:GetUserStatus', 'live:RetrieveUserQuotaSummary'],
+            },
+          },
+        };
+      }
+      return buildLiveProbeResultFromRpc(
+        {
+          email: account.email,
+          userTier: { id: 'g1-ultra-tier' },
+          cascadeModelConfigData: {
+            clientModelConfigs: [
+              { modelId: 'gemini-3.8-flash', quotaInfo: { remainingFraction: 1.0, resetTime: future5hIso } },
+            ],
+          },
         },
-      },
-    });
-    const refreshed = await mgr.refreshQuota(account.id, async (url) => {
-      if (String(url).endsWith(':loadCodeAssist')) {
-        return Response.json({ cloudaicompanionProject: 'proj-overdue', currentTier: { id: 'g1-ultra-tier' } });
-      }
-      if (String(url).endsWith(':fetchAvailableModels')) {
-        return Response.json({ models: { 'gemini-3.8-flash': { quotaInfo: { remainingFraction: 1.0, resetTime: future5hIso } } } });
-      }
-      if (String(url).endsWith(':retrieveUserQuotaSummary')) {
-        return Response.json({
+        {
           groups: [
             {
               displayName: 'Gemini Models',
@@ -1272,13 +1240,84 @@ test('mergeLiveQuotaWithSaved 与 refreshQuota 防止已过期 live reset_time �
               ],
             },
           ],
-        });
-      }
-      return Response.json({});
-    });
+        },
+      );
+    };
+
+    let cloudCalls = 0;
+    const noCloud = async () => {
+      cloudCalls++;
+      throw new Error('unexpected cloud call');
+    };
+    const expiredLiveOnly = await mgr.refreshQuota(account.id, noCloud);
+    assert.equal(cloudCalls, 0);
+    assert.equal(expiredLiveOnly.quota.source, 'live');
+
+    liveReturnFresh = true;
+    const refreshed = await mgr.refreshQuota(account.id, noCloud);
+    assert.equal(cloudCalls, 0);
     const ov = mgr.getAccountQuotaOverview(refreshed, { nowMs });
     assert.equal(ov.geminiFiveHourRemaining, 100);
     assert.equal(ov.familyWindows.gemini.fiveHour?.stale, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('P1-13: OAuth 429/503/invalid_client 保留快照且不影响备用推荐，仅 invalid_grant 触发重新授权', async () => {
+  const { evaluateStandbyCandidate } = await import('../dist/account-quota.js');
+  const { bt } = await import('../dist/i18n.js');
+  const dir = await mkdtemp(join(tmpdir(), 'gb-oauth-429-'));
+  try {
+    const mgr = new AccountsManager(dir);
+    await mgr.init();
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const resetIso = new Date(nowMs + 4 * 3600 * 1000).toISOString();
+    const seed = {
+      models: [{ name: 'gemini-3.8-flash', percentage: 85, percentage_known: true, reset_time: resetIso }],
+      quota_groups: [{
+        display_name: 'Gemini',
+        buckets: [
+          { bucket_id: 'gemini-5h', window: '5h', remaining_fraction: 0.85, remaining_fraction_known: true, reset_time: resetIso },
+          { bucket_id: 'gemini-week', window: 'weekly', remaining_fraction: 0.85, remaining_fraction_known: true, reset_time: resetIso },
+        ],
+      }],
+      last_updated: nowSec,
+      is_forbidden: false,
+      model_forwarding_rules: {},
+    };
+
+    for (const [label, status, expectedCode, expectedReadiness] of [
+      ['429 限流', 429, 'oauth_rate_limited', 'needs_refresh'],
+      ['503 故障', 503, 'oauth_server_error', 'needs_refresh'],
+      ['invalid_client 配置错误', 401, 'oauth_client_error', 'needs_refresh'],
+      ['invalid_grant 撤权', 400, 'refresh_failed', 'needs_authorization'],
+    ]) {
+      const acc = await mgr.upsertAccount({
+        email: `oauth-${status}-${expectedCode}@example.test`,
+        refreshToken: `1//ref-${expectedCode}`,
+        accessToken: 'pending_refresh',
+        expiryTimestamp: nowSec - 120,
+      });
+      acc.quota = JSON.parse(JSON.stringify(seed));
+      acc.quota_refresh_error_code = expectedCode;
+      acc.quota_refresh_error = bt(`account_cloud.err.${expectedCode}`);
+      await mgr.saveAccount(acc);
+
+      const after = await mgr.getAccount(acc.id);
+      assert.equal(after.quota_refresh_error_code, expectedCode, `${label}: 错误码不匹配`);
+      assert.equal(after.quota?.models?.[0]?.percentage, 85, `${label}: 必须保留既有配额快照`);
+      const readiness = accountCredentialReadiness(after, nowSec);
+      assert.equal(readiness.state, expectedReadiness, `${label}: 就绪状态不匹配`);
+      const candidate = evaluateStandbyCandidate(after, 'all', { nowMs });
+      if (expectedReadiness === 'needs_authorization') {
+        assert.equal(candidate, null, `${label}: 明确撤权不得进入备用推荐`);
+      } else {
+        assert.ok(candidate !== null, `${label}: 暂时限流/故障不得剔除备用推荐资格`);
+      }
+      assert.ok(bt(`account_cloud.err.${expectedCode}`));
+    }
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }

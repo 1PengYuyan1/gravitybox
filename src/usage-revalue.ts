@@ -2,10 +2,28 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { aggregateLedger, isUnpricedZeroSentinel, type AggregateOptions } from './usage-aggregate.js';
+import { aggregateLedger, isUnpricedZeroSentinel, safeRollback, type AggregateOptions } from './usage-aggregate.js';
 import { matchPricingKeys, resolveContextTierPricing, resolvePricingForTimestamp, type ApiPricing } from './pricing.js';
 import { resolveDatabaseModelFullName } from './usage-types.js';
 import { bt } from './i18n.js';
+
+const REVALUE_RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+function renameFileSyncWithRetry(src: string, dest: string): void {
+    const maxRetries = process.platform === 'win32' ? 6 : 0;
+    const sleepBuf = maxRetries > 0 ? new Int32Array(new SharedArrayBuffer(4)) : null;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            renameSync(src, dest);
+            return;
+        } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code;
+            if (attempt >= maxRetries || !code || !REVALUE_RETRYABLE_RENAME_CODES.has(code)) {
+                throw error;
+            }
+            if (sleepBuf) Atomics.wait(sleepBuf, 0, 0, Math.min(200, 20 * (2 ** attempt)));
+        }
+    }
+}
 function digest(value: unknown): string { return createHash('sha256').update(JSON.stringify(value)).digest('hex'); }
 function feesDigest(db: DatabaseSync): string {
     const hash = createHash('sha256');
@@ -30,9 +48,10 @@ export function writeRateLocksJsonMirror(db: DatabaseSync, ratesPath: string): v
     }
     const tmpRates = `${ratesPath}.${process.pid}.${randomUUID()}.tmp`;
     writeFileSync(tmpRates, JSON.stringify({ version: 1, profiles, entries }) + '\n', { mode: 0o600 });
-    chmodSync(tmpRates, 0o600);
-    renameSync(tmpRates, ratesPath);
+    if (process.platform !== 'win32') chmodSync(tmpRates, 0o600);
+    renameFileSyncWithRetry(tmpRates, ratesPath);
 }
+
 export function revalueLedger(db: DatabaseSync, path: string, options: AggregateOptions & {
     action: 'preview' | 'apply' | 'restore';
     mode?: 'force_all' | 'unpriced_only';
@@ -107,7 +126,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         finally {
             baseline.close();
         }
-        chmodSync(backup, 0o600);
+        if (process.platform !== 'win32') chmodSync(backup, 0o600);
         const liveFileSet = options.liveFiles ? new Set(options.liveFiles) : null;
         const extraPriceKeys = Object.keys(options.prices);
         const candidateLocks = new Map(backupLocks);
@@ -147,7 +166,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
             const newPriceMissingCw = cw > 0 && (!Number.isFinite(effectiveNewPrice.cacheWrite) || effectiveNewPrice.cacheWrite! < 0);
             if (newPriceMissingCw) {
                 unknown++;
-                if (options.mode === 'unpriced_only') continue;
+                continue;
             }
             const unpriced = !lock || zeroSentinel || lockedMissingCw;
             if (options.mode !== 'unpriced_only' || unpriced) {
@@ -160,8 +179,9 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         const after = aggregateLedger(db, {
             ...options,
             accountId: 'all',
+            environmentId: 'all',
             accounts: [],
-            ignoreLegacyRates: true,
+            ignoreLegacyRates: false,
             dryRunRateLocks: candidateLocks,
         }).all_time.estimated_usd;
         const candidateDb = new DatabaseSync(candidate);
@@ -177,11 +197,11 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         finally {
             candidateDb.close();
         }
-        chmodSync(candidate, 0o600);
+        if (process.platform !== 'win32') chmodSync(candidate, 0o600);
         const changes: {
             key: string;
             before: number | null;
-            after: number;
+            after: number | null;
         }[] = [];
         let changedCount = 0;
         for (const [key, row] of candidateLocks) {
@@ -190,6 +210,13 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
                 changedCount++;
                 if (changes.length < 100)
                     changes.push({ key, before: old ? Number(old.usd) : null, after: Number(row.usd) });
+            }
+        }
+        for (const [key, old] of backupLocks) {
+            if (!candidateLocks.has(key)) {
+                changedCount++;
+                if (changes.length < 100)
+                    changes.push({ key, before: Number(old.usd), after: null });
             }
         }
         if (revision(db) !== sourceRevision || feesDigest(db) !== sourceFeesDigest)
@@ -203,8 +230,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
     const receiptPath = join(reviews, options.previewId + '.json');
     const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
     const ratesPath = join(dirname(path), 'usage-rate-locks.json');
-    const currentRateDigest = existsSync(ratesPath) ? createHash('sha256').update(readFileSync(ratesPath)).digest('hex') : null;
-    if (receipt.schema !== 1 || receipt.sourceRevision !== revision(db) || options.action === 'apply' && (receipt.priceDigest !== digest(options.prices) || receipt.rateDigest !== currentRateDigest))
+    if (receipt.schema !== 1 || receipt.sourceRevision !== revision(db) || (options.action === 'apply' && receipt.priceDigest !== digest(options.prices)))
         throw Error(bt('revalue.err.changed_after_preview'));
     if (options.action === 'restore' && (receipt.phase !== 'applied' || receipt.appliedFeesDigest !== feesDigest(db)))
         throw Error(bt('revalue.err.rates_changed_after_confirm'));
@@ -218,25 +244,33 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         db.exec('BEGIN IMMEDIATE; DELETE FROM rate_locks; INSERT INTO rate_locks SELECT * FROM reviewed.rate_locks; INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),0); COMMIT;');
     }
     catch (error) {
-        db.exec('ROLLBACK');
+        safeRollback(db);
         throw error;
     }
     finally {
-        db.exec('DETACH DATABASE reviewed');
+        try {
+            db.exec('DETACH DATABASE reviewed');
+        } catch {
+            // 忽略 DETACH 二次异常，避免掩盖原始事务错误
+        }
     }
+    const tmpReceipt = `${receiptPath}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(tmpReceipt, JSON.stringify({ ...receipt, phase: options.action === 'restore' ? 'restored' : 'applied', appliedFeesDigest: feesDigest(db), completedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(tmpReceipt, 0o600);
+    renameFileSyncWithRetry(tmpReceipt, receiptPath);
     if (options.action === 'restore') {
         const beforeRatesPath = join(reviews, options.previewId + '-rates-before.json');
         if (existsSync(beforeRatesPath)) {
             const tmpRates = `${ratesPath}.${process.pid}.${randomUUID()}.tmp`;
             writeFileSync(tmpRates, readFileSync(beforeRatesPath), { mode: 0o600 });
-            renameSync(tmpRates, ratesPath);
+            if (process.platform !== 'win32') chmodSync(tmpRates, 0o600);
+            renameFileSyncWithRetry(tmpRates, ratesPath);
         } else if (receipt.rateDigest === null && existsSync(ratesPath)) {
             unlinkSync(ratesPath);
         }
     } else if (existsSync(ratesPath)) {
         writeRateLocksJsonMirror(db, ratesPath);
     }
-    writeFileSync(receiptPath, JSON.stringify({ ...receipt, phase: options.action === 'restore' ? 'restored' : 'applied', appliedFeesDigest: feesDigest(db), completedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
     return { before: receipt.before, after: options.action === 'restore' ? receipt.before : receipt.after, previewId: receipt.previewId, backupPath: receipt.backup,
         message: options.action === 'restore' ? bt('revalue.msg.restored') : bt('revalue.msg.applied') };
 }

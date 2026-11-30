@@ -3,17 +3,75 @@ import { cpus } from 'node:os';
 import { promisify } from 'node:util';
 import { readdir, mkdir, readFile, writeFile, appendFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { sourceDigest, collectReleaseArtifacts, checkReleaseConsistency, renderReleaseConsistency } from './release-integrity.mjs';
+import {
+  WIN_RELEASE_BUILD_META_REL,
+  sourceDigest,
+  windowsSourceDigest,
+  vendorEvidence,
+  collectReleaseArtifacts,
+  checkReleaseConsistency,
+  renderReleaseConsistency,
+  fileSha256,
+} from './release-integrity.mjs';
 import { describeValidationScope, parseTargetAppVersionArg, recordedScopeFields, resolveValidationScope, VALIDATION_SCOPE_TARGETED } from './release-scope.mjs';
 import { computeSwiftInputsDigest, nativeBuildArgs } from './native-build.mjs';
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Only records Windows release binary hashes into `.cache/verified-release.json` when
+ * `.cache/win-release-build.meta.json` matches the current `winDigest` and actual disk files.
+ * Prevents stale release binaries from being stamped as verified.
+ */
+export async function resolveVerifiedWinBinaryHashes(projectRoot, winDigest) {
+  const metaPath = join(projectRoot, WIN_RELEASE_BUILD_META_REL);
+  const winHelperBin = join(projectRoot, 'windows', 'win-helper', 'target', 'release', 'gravitybox-win-helper.exe');
+  const winDesktopBin = join(projectRoot, 'windows', 'app', 'src-tauri', 'target', 'release', 'gravitybox-desktop.exe');
+  if (!existsSync(metaPath) || !existsSync(winHelperBin) || !existsSync(winDesktopBin)) {
+    return { winHelperSha256: null, desktopBinarySha256: null };
+  }
+  try {
+    const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+    if (
+      meta?.windowsDigest !== winDigest ||
+      !SHA256_HEX_RE.test(String(meta.winHelperSha256 ?? '')) ||
+      !SHA256_HEX_RE.test(String(meta.desktopBinarySha256 ?? ''))
+    ) {
+      return { winHelperSha256: null, desktopBinarySha256: null };
+    }
+    const [actualHelper, actualDesktop] = await Promise.all([
+      fileSha256(winHelperBin),
+      fileSha256(winDesktopBin),
+    ]);
+    if (actualHelper !== meta.winHelperSha256 || actualDesktop !== meta.desktopBinarySha256) {
+      return { winHelperSha256: null, desktopBinarySha256: null };
+    }
+    return { winHelperSha256: actualHelper, desktopBinarySha256: actualDesktop };
+  } catch {
+    return { winHelperSha256: null, desktopBinarySha256: null };
+  }
+}
+
 const root = fileURLToPath(new URL('../', import.meta.url)), run = promisify(execFile);
 const argv = process.argv.slice(2);
+const isWin = process.platform === 'win32';
+const isMac = process.platform === 'darwin';
 
 let failureReported = false;
+
+function npmStepCommand(args) {
+  const npmExecPath = process.env.npm_execpath;
+  if (npmExecPath && existsSync(npmExecPath)) {
+    return { binary: process.execPath, args: [npmExecPath, ...args] };
+  }
+  if (isWin) {
+    return { binary: 'cmd.exe', args: ['/d', '/s', '/c', 'npm', ...args] };
+  }
+  return { binary: 'npm', args };
+}
 
 async function reportFailureToStepSummary({ name, binary, args, error, detail, completedSteps = [] }) {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
@@ -85,6 +143,7 @@ async function reportSuccessToStepSummary({ version, scope, digest, steps }) {
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (!summaryPath) return;
 
+  const platformLabel = isWin ? 'Windows' : isMac ? 'macOS' : process.platform;
   const lines = [
     `## ✅ Release Gate 门禁校验全部通过 (v${version})`,
     '',
@@ -93,8 +152,8 @@ async function reportSuccessToStepSummary({ version, scope, digest, steps }) {
     `| **版本号** | \`v${version}\` |`,
     `| **门禁范围** | ${describeValidationScope(scope)} |`,
     `| **源码指纹** | \`${digest.slice(0, 16)}...\` |`,
-    `| **运行环境** | macOS (${process.arch}) / Node ${process.version} |`,
-    '| **原生 UI 夹具** | 默认不运行；按需执行 `npm run test:native-ui`，安装后另行人工验收 |',
+    `| **运行环境** | ${platformLabel} (${process.arch}) / Node ${process.version} |`,
+    `| **原生 UI 夹具** | ${isWin ? '已按存在情况检查 Windows Rust/Tauri 与前端构建；桌面端交互另行验收' : isMac ? '默认不运行；按需执行 `npm run test:native-ui`，安装后另行人工验收' : `当前平台（${process.platform}）仅运行跨平台 Node/词典/隐私校验，跳过原生客户端构建`} |`,
     '',
     '### 已通过的校验步骤',
     '',
@@ -120,18 +179,34 @@ async function main() {
   /* 先做参数格式/重复校验，避免跑完构建才发现 CLI 写错。 */
   const earlyTarget = parseTargetAppVersionArg(argv);
   const dictOnly = argv.includes('--dict-only');
+  const skipBuild = dictOnly && argv.includes('--skip-build');
+  const skipPrivacy = dictOnly && argv.includes('--skip-privacy');
   if (argv.includes('--auto-extract')) throw Error('验证不修改适配输入；请先显式运行 i18n:extract -- --register-bundle，审阅后再验证');
   const initialDigest = await sourceDigest(root);
-  const version = JSON.parse(await readFile(join(root, 'package.json'))).version;
+  const initialWinDigest = isWin ? await windowsSourceDigest(root) : null;
+  const version = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
   const out = join(root, '质检报告', `${version}-改造验收`); await mkdir(out, { recursive: true });
   const completedSteps = [];
   const timings = [];
-  if (!dictOnly) process.stdout.write('[verify] 原生 UI 夹具不纳入默认门禁；按需运行 npm run test:native-ui，安装后另行人工验收\n');
-  async function step(name, binary, args, { env } = {}) {
+  if (!dictOnly) {
+    if (isWin) {
+      process.stdout.write('[verify] Windows 环境自动跳过 macOS Swift 检查，执行 Node 测试与按需 Rust/Tauri 原生检查\n');
+    } else if (isMac) {
+      process.stdout.write('[verify] 原生 UI 夹具不纳入默认门禁；按需运行 npm run test:native-ui，安装后另行人工验收\n');
+    } else {
+      process.stdout.write(`[verify] 当前平台（${process.platform}）仅运行跨平台 Node、隐私与词典门禁，跳过 macOS/Windows 原生客户端检查\n`);
+    }
+  }
+  async function step(name, binary, args, { env, cwd } = {}) {
     process.stdout.write(`检查：${name}\n`);
     const started = performance.now();
     try {
-      const result = await run(binary, args, { cwd: root, maxBuffer: 4e6, ...(env ? { env } : {}) });
+      const result = await run(binary, args, {
+        cwd: cwd ?? root,
+        maxBuffer: 16e6,
+        windowsHide: true,
+        ...(env ? { env } : {}),
+      });
       await writeFile(join(out, `${name}.log`), result.stdout + result.stderr);
       completedSteps.push(name);
       const durationMs = performance.now() - started;
@@ -146,10 +221,12 @@ async function main() {
     }
   }
 
-  const privacyPromise = step('隐私门禁', process.execPath, [join(root, 'tools/check-privacy.mjs')]);
+  const privacyPromise = skipPrivacy
+    ? Promise.resolve()
+    : step('隐私门禁', process.execPath, [join(root, 'tools/check-privacy.mjs')]);
 
   let swiftPromise = null;
-  if (!dictOnly) {
+  if (!dictOnly && isMac) {
     await mkdir(join(root, '.cache'), { recursive: true });
     const swiftBinaryPath = join(root, '.cache/GravityBox-native-verified');
     const swiftMetaPath = join(root, '.cache/GravityBox-native-verified.meta.json');
@@ -181,9 +258,15 @@ async function main() {
     }
   }
 
-  await step('清理孤儿构建产物', process.execPath, [join(root, 'tools/clean-dist.mjs')]);
-  await step('构建', process.execPath, [join(root, 'node_modules/typescript/bin/tsc')]);
-  await step('运行时', process.execPath, [join(root, 'tools/copy-runtime.mjs')]);
+  if (skipBuild) {
+    if (!existsSync(join(root, 'dist', 'bundle.js'))) {
+      throw new Error('--skip-build 要求先完成 npm run build，未找到 dist/bundle.js');
+    }
+  } else {
+    await step('清理孤儿构建产物', process.execPath, [join(root, 'tools/clean-dist.mjs')]);
+    await step('构建', process.execPath, [join(root, 'node_modules/typescript/bin/tsc')]);
+    await step('运行时', process.execPath, [join(root, 'tools/copy-runtime.mjs')]);
+  }
   await step('价格资产', process.execPath, [join(root, 'tools/sync-pricing-feed.mjs')]);
 
   const { SUPPORTED_BUNDLES } = await import(pathToFileURL(join(root, 'dist', 'bundle.js')).href);
@@ -225,9 +308,10 @@ async function main() {
   async function runNoVendorGatesBatch(tasks) {
     if (!tasks.length) return;
     const { loadDictLayers, properNounViolations, runCoverageReport } = await import(pathToFileURL(join(root, 'tools/coverage-report.mjs')).href);
+    const { inlineSlotViolations } = await import(pathToFileURL(join(root, 'tools/extract-inline-groups-ast.mjs')).href);
     const dictDir = join(root, 'dict');
     const dictLoaded = await loadDictLayers(dictDir);
-    const preloadedDict = { ...dictLoaded, violations: properNounViolations(dictLoaded.entries) };
+    const preloadedDict = { ...dictLoaded, violations: properNounViolations(dictLoaded.entries), slotViolations: inlineSlotViolations(dictLoaded.entries) };
     for (const task of tasks) {
       const name = `词典门禁-${task.targetVersion}`;
       process.stdout.write(`检查：${name}\n`);
@@ -304,14 +388,54 @@ async function main() {
       GRAVITYBOX_SKIP_REPO_PRIVACY_TEST: '1',
       ...(shouldVerifyLatestVendor ? { GRAVITYBOX_SKIP_VENDOR_PROVENANCE_TEST: '1' } : {}),
     };
-    const settled = await Promise.allSettled([
+    const parallelChecks = [
       privacyPromise,
-      swiftPromise,
-      step('UI测试类型检查', process.execPath, [join(root, 'tools/native-build.mjs'), '--typecheck', '--ui-test']),
       step('单元与集成', process.execPath, [join(root, 'tools/run-tests.mjs')], { env: unitTestEnv }),
-      step('浏览器回归', process.execPath, [join(root, 'test/browser.mjs')]),
       runDictionaryGates(),
-    ]);
+    ];
+
+    if (isMac) {
+      parallelChecks.push(
+        swiftPromise,
+        step('UI测试类型检查', process.execPath, [join(root, 'tools/native-build.mjs'), '--typecheck', '--ui-test']),
+        step('浏览器回归', process.execPath, [join(root, 'test/browser.mjs')]),
+      );
+    } else if (isWin) {
+      const winHelperManifest = join(root, 'windows', 'win-helper', 'Cargo.toml');
+      const winAppDir = join(root, 'windows', 'app');
+      const winAppCargo = join(winAppDir, 'src-tauri', 'Cargo.toml');
+
+      const winNativeChecks = (async () => {
+        if (existsSync(winHelperManifest)) {
+          await step('WinHelper-Cargo测试', 'cargo', ['test'], { cwd: join(root, 'windows', 'win-helper') });
+        }
+        if (existsSync(join(winAppDir, 'package.json'))) {
+          if (!existsSync(join(winAppDir, 'node_modules'))) {
+            throw new Error('Windows桌面端缺少 node_modules，请先在 windows/app 执行 npm ci');
+          }
+          const npmBuild = npmStepCommand(['run', 'build']);
+          await step('Windows桌面端-前端构建', npmBuild.binary, npmBuild.args, { cwd: winAppDir });
+        }
+        if (existsSync(winAppCargo)) {
+          await step('Windows桌面端-Cargo测试', 'cargo', ['test'], { cwd: join(winAppDir, 'src-tauri') });
+        }
+      })();
+      parallelChecks.push(winNativeChecks);
+
+      const hasExplicitBrowser = Boolean(
+        argv.includes('--with-browser') ||
+        process.env.CHROME_BIN ||
+        process.env.CHROME_PATH ||
+        process.env.PUPPETEER_EXECUTABLE_PATH
+      );
+      if (hasExplicitBrowser) {
+        parallelChecks.push(step('浏览器回归', process.execPath, [join(root, 'test/browser.mjs')]));
+      } else {
+        process.stdout.write('[verify] Windows 环境未指定测试浏览器（CHROME_BIN），跳过浏览器回归（传入 --with-browser 或 CHROME_BIN 可启用）\n');
+      }
+    }
+
+    const settled = await Promise.allSettled(parallelChecks);
     const failed = settled.find(item => item.status === 'rejected');
     if (failed) throw failed.reason;
   }
@@ -320,7 +444,11 @@ async function main() {
     process.stdout.write(`[verify] 词典门禁-${historical}：本轮未验证（定向发布 ${scope.targetAppVersions.join('、')}），不视为通过\n`);
   }
 
-  const digest = await sourceDigest(root); if (digest !== initialDigest) throw new Error('验证期间源码发生变化，请重新检查');
+  const digest = await sourceDigest(root);
+  if (digest !== initialDigest) throw new Error('验证期间源码发生变化，请重新检查');
+  const winDigest = isWin ? await windowsSourceDigest(root) : null;
+  if (isWin && winDigest !== initialWinDigest) throw new Error('验证期间 Windows 源码发生变化，请重新检查');
+
   if (dictOnly) {
     await reportSuccessToStepSummary({ version, scope, digest, steps: completedSteps });
     await writeFile(join(out, 'gate-timings.json'), JSON.stringify({ totalMs: performance.now() - startedAt, steps: timings }, null, 2) + '\n');
@@ -328,30 +456,72 @@ async function main() {
     return;
   }
   await mkdir(join(root, '.cache'), { recursive: true });
-  await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
-    digest,
-    artifacts: await collectReleaseArtifacts(root),
-    nativeBinarySha256: createHash('sha256').update(await readFile(join(root, '.cache/GravityBox-native-verified'))).digest('hex'),
-    at: new Date().toISOString(),
-    version,
-    nativeUi: { included: false, command: 'npm run test:native-ui' },
-    ...recordedScopeFields(scope),
-  }));
 
-  /* 发布一致性：当前源码 / 已验证记录 / 成品 DMG sidecar 与实际哈希 / 验收摘要 / 已安装 build-info。
-     开发阶段默认只警告（历史摘要与旧 sidecar 不应阻断日常验证）；最终发版加 --strict 让任何不一致失败。 */
+  if (isWin) {
+    const { winHelperSha256, desktopBinarySha256 } = await resolveVerifiedWinBinaryHashes(root, winDigest);
+    await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
+      platform: 'win32',
+      arch: process.arch,
+      digest,
+      windowsDigest: winDigest,
+      vendorEvidence: await vendorEvidence(root),
+      artifacts: await collectReleaseArtifacts(root),
+      winHelperSha256,
+      desktopBinarySha256,
+      at: new Date().toISOString(),
+      version,
+      ...recordedScopeFields(scope),
+    }, null, 2) + '\n');
+  } else if (isMac) {
+    await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
+      digest,
+      vendorEvidence: await vendorEvidence(root),
+      artifacts: await collectReleaseArtifacts(root),
+      nativeBinarySha256: createHash('sha256').update(await readFile(join(root, '.cache/GravityBox-native-verified'))).digest('hex'),
+      at: new Date().toISOString(),
+      version,
+      nativeUi: { included: false, command: 'npm run test:native-ui' },
+      ...recordedScopeFields(scope),
+    }));
+  } else {
+    await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
+      platform: process.platform,
+      arch: process.arch,
+      digest,
+      vendorEvidence: await vendorEvidence(root),
+      artifacts: await collectReleaseArtifacts(root),
+      at: new Date().toISOString(),
+      version,
+      ...recordedScopeFields(scope),
+    }, null, 2) + '\n');
+  }
+
+  /* 发布一致性：macOS 核对 DMG / sidecar / 已安装应用；其他平台跳过 macOS DMG 一致性检查。 */
   const strict = argv.includes('--strict');
-  const release = await checkReleaseConsistency({ root, digest, strict });
-  for (const line of renderReleaseConsistency(release)) process.stdout.write(line + '\n');
-  if (strict && release.warnings.length) throw new Error(`发布一致性检查未通过（--strict，${release.warnings.length} 项警告），见上方明细`);
+  if (isMac) {
+    const release = await checkReleaseConsistency({ root, digest, strict });
+    for (const line of renderReleaseConsistency(release)) process.stdout.write(line + '\n');
+    if (strict && release.warnings.length) throw new Error(`发布一致性检查未通过（--strict，${release.warnings.length} 项警告），见上方明细`);
+  } else if (isWin) {
+    process.stdout.write('[verify] Windows 平台跳过 macOS DMG 发布一致性检查\n');
+  } else {
+    process.stdout.write(`[verify] ${process.platform} 平台跳过 macOS DMG 发布一致性检查\n`);
+  }
   if (scope.mode === VALIDATION_SCOPE_TARGETED) process.stdout.write(`[verify] 发布通过仅覆盖 ${scope.targetAppVersions.join('、')}；${scope.historicalUnverified.join('、') || '无历史版本'} 本轮未验证，不得宣称通过。\n`);
   await reportSuccessToStepSummary({ version, scope, digest, steps: completedSteps });
   await writeFile(join(out, 'gate-timings.json'), JSON.stringify({ totalMs: performance.now() - startedAt, steps: timings }, null, 2) + '\n');
   process.stdout.write('全部自动检查通过\n');
 }
 
-const invokedDirectly = typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (invokedDirectly) {
+function isDirectEntry() {
+  if (typeof process.argv[1] !== 'string') return false;
+  if (isWin) {
+    return resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase();
+  }
+  return import.meta.url === pathToFileURL(process.argv[1]).href;
+}
+
+if (isDirectEntry()) {
   main().catch(async error => {
     console.error(`[verify] ${error?.message ?? error}`);
     await reportGenericErrorToStepSummary(error);

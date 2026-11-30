@@ -1,5 +1,4 @@
 import test from 'node:test';
-import { execSqlite } from './sqlite-helper.mjs';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createConnection } from 'node:net';
@@ -10,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   MISSING_OAUTH_CLIENT_PATTERN,
+  buildAccountQuotaOverview,
   computeAccountRemaining,
   computeStandbyRefreshStatus,
   evaluateStandbyCandidate,
@@ -21,6 +21,7 @@ import { AccountSwitchService } from '../dist/account-switch.js';
 import { replaceTopicRow } from '../dist/account-state.js';
 import { bt, getActiveLocale, setActiveLocale } from '../dist/i18n.js';
 import { ProtobufWriter as Writer } from '../dist/protobuf.js';
+import { sendBackendRpc, sqliteExec, stopBackendChild, waitForBackendReady } from './test-ipc.mjs';
 
 function makeQuota({
   lastUpdatedSec,
@@ -148,48 +149,13 @@ async function createStateVscdb(vscdbPath, { accessToken, refreshToken, expirySe
     'CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);',
     ...rows.map(r => `INSERT OR REPLACE INTO ItemTable(key, value) VALUES('${r.key}', '${r.value}');`),
   ].join('\n');
-  execSqlite(vscdbPath, sql);
+  sqliteExec(vscdbPath, sql);
 }
 
 const pause = ms => new Promise(r => setTimeout(r, ms));
-async function stopChild(child) {
-  if (!child || child.exitCode !== null) return;
-  child.kill('SIGTERM');
-  await Promise.race([once(child, 'exit'), pause(3000)]);
-  if (child.exitCode === null) {
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-  }
-}
-async function waitReady(dir) {
-  for (let i = 0; i < 300; i++) {
-    try {
-      await access(join(dir, 'control.sock'));
-      await new Promise((res, rej) => {
-        const s = createConnection(join(dir, 'control.sock'));
-        s.once('connect', () => { s.destroy(); res(); });
-        s.once('error', rej);
-      });
-      return;
-    } catch {}
-    await pause(20);
-  }
-  throw new Error('backend socket not ready');
-}
-const rpc = (dir, payload) => new Promise((resolve, reject) => {
-  const s = createConnection(join(dir, 'control.sock'));
-  let buf = '';
-  s.on('error', reject);
-  s.on('connect', () => s.write(JSON.stringify(payload) + '\n'));
-  s.setTimeout(10_000, () => { s.destroy(); reject(new Error('rpc timeout')); });
-  s.on('data', chunk => {
-    buf += chunk;
-    if (buf.includes('\n')) {
-      s.end();
-      resolve(JSON.parse(buf.split('\n')[0]));
-    }
-  });
-});
+const stopChild = child => stopBackendChild(child);
+const waitReady = dir => waitForBackendReady(dir);
+const rpc = (dir, payload) => sendBackendRpc(dir, payload, { timeoutMs: 10_000 });
 
 test('Scenario 1: computeStandbyRefreshStatus, plain-language OAuth patterns, IPC projection & revision', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'gb-standby-s1-'));
@@ -232,18 +198,18 @@ test('Scenario 1: computeStandbyRefreshStatus, plain-language OAuth patterns, IP
   assert.equal(liveStatus.canBackgroundRefresh, true);
   assert.deepEqual(liveStatus.cooldownElapsedFamilies, []);
 
-  // 2) cloud_auto via local OAuth client or valid >= 300s access_token
+  // 2) 离线备用号即使配置本地 OAuth Client 或未过期 access_token，也不再后台直连云端
   const oauthStatus = computeStandbyRefreshStatus(coolingAcc, { isActive: false, hasLocalOAuthClient: true, nowMs });
-  assert.equal(oauthStatus.mode, 'cloud_auto');
-  assert.equal(oauthStatus.canBackgroundRefresh, true);
+  assert.equal(oauthStatus.mode, 'snapshot_cooling');
+  assert.equal(oauthStatus.canBackgroundRefresh, false);
 
   const freshTokenAcc = {
     ...coolingAcc,
     token: { ...coolingAcc.token, access_token: 'valid-access', expiry_timestamp: nowSec + 600 },
   };
   const validTokenStatus = computeStandbyRefreshStatus(freshTokenAcc, { isActive: false, hasLocalOAuthClient: false, nowMs });
-  assert.equal(validTokenStatus.mode, 'cloud_auto');
-  assert.equal(validTokenStatus.canBackgroundRefresh, true);
+  assert.equal(validTokenStatus.mode, 'snapshot_cooling');
+  assert.equal(validTokenStatus.canBackgroundRefresh, false);
 
   // 3) snapshot_cooling (expired token + no OAuth client + all future resets)
   const coolingStatus = computeStandbyRefreshStatus(coolingAcc, { isActive: false, hasLocalOAuthClient: false, nowMs });
@@ -319,6 +285,41 @@ test('Scenario 1: computeStandbyRefreshStatus, plain-language OAuth patterns, IP
   const projectedActive = projectAccountForIpc(activeErrAcc, { isActive: true, hasLocalOAuthClient: false, nowMs });
   assert.equal(projectedActive.standbyRefreshStatus.mode, 'live_active');
   assert.equal(projectedActive.quota_refresh_error, bt('account_cloud.err.missing_oauth_client_active_live'));
+
+  // Remote SSH active standby account must treat standbyRefreshStatus as live_active (can refresh anytime)
+  const remoteActiveStatus = computeStandbyRefreshStatus(coolingAcc, {
+    isActive: false,
+    isRemoteActive: true,
+    hasLocalOAuthClient: false,
+    nowMs,
+  });
+  assert.equal(remoteActiveStatus.mode, 'live_active');
+  assert.equal(remoteActiveStatus.canBackgroundRefresh, true);
+  assert.deepEqual(remoteActiveStatus.cooldownElapsedFamilies, []);
+
+  const normalizedRemoteActive = projectAccountForIpcNormalized(elapsedAcc, mgr, {
+    isActive: false,
+    hasLocalOAuthClient: false,
+    nowMs,
+    activeRemoteEnvIds: ['ssh:remote-ssh-node'],
+    quotaSourceEnvironmentId: 'ssh:remote-ssh-node',
+    revisionWithReadiness: true,
+  });
+  assert.equal(normalizedRemoteActive.standbyRefreshStatus.mode, 'live_active');
+  assert.equal(normalizedRemoteActive.standbyRefreshStatus.canBackgroundRefresh, true);
+  assert.ok(normalizedRemoteActive.revision.endsWith(':needs_refresh:live_active'));
+
+  // Offline standby without SSH stays snapshot_cooling / snapshot_cooldown_elapsed
+  const normalizedOfflineElapsed = projectAccountForIpcNormalized(elapsedAcc, mgr, {
+    isActive: false,
+    hasLocalOAuthClient: false,
+    nowMs,
+    activeRemoteEnvIds: [],
+    quotaSourceEnvironmentId: 'local',
+    revisionWithReadiness: true,
+  });
+  assert.equal(normalizedOfflineElapsed.standbyRefreshStatus.mode, 'snapshot_cooldown_elapsed');
+  assert.equal(normalizedOfflineElapsed.standbyRefreshStatus.canBackgroundRefresh, false);
 });
 
 test('Scenario 2: refreshAllQuotas skips expired standby without OAuth client and clears stale missing_oauth_client error', async t => {
@@ -397,6 +398,22 @@ test('Scenario 2: refreshAllQuotas skips expired standby without OAuth client an
   const standbyAfterDirect = await mgr.getAccount(standbyAcc.id);
   assert.equal(standbyAfterDirect.quota_refresh_error, null);
   assert.equal(standbyAfterDirect.quota_refresh_error_code, null);
+
+  // Even when OAuth Client env vars are present and standby has a valid access_token, refreshAllQuotas must skip standby with zero network calls
+  process.env.GRAVITYBOX_GOOGLE_CLIENT_ID = 'mock-id.apps.googleusercontent.com';
+  process.env.GRAVITYBOX_GOOGLE_CLIENT_SECRET = 'mock-secret';
+  standbyAfterDirect.token.access_token = 'valid-standby-access';
+  standbyAfterDirect.token.expiry_timestamp = nowSec + 3600;
+  await mgr.saveAccount(standbyAfterDirect);
+  let networkCalls = 0;
+  const resWithEnv = await mgr.refreshAllQuotas(async () => {
+    networkCalls++;
+    throw new Error('unexpected network call');
+  });
+  assert.equal(networkCalls, 0);
+  assert.equal(resWithEnv.accounts.length, 1);
+  assert.equal(resWithEnv.accounts[0].id, activeAcc.id);
+  assert.equal(resWithEnv.skippedStandby, 1);
 });
 
 test('Scenario 3: opportunistic token harvest (strict email match, >+60s expiry, live & outgoing switch)', async t => {
@@ -789,7 +806,7 @@ AccountsManager.prototype.probeLiveLanguageServer = async () => ({
   const child = spawn(
     process.execPath,
     [
-      '--import', preload,
+      '--import', pathToFileURL(preload).href,
       fileURLToPath(new URL('../dist/main.js', import.meta.url)),
       '--state-dir', dir,
       '--app', '/nonexistent',
@@ -842,8 +859,9 @@ AccountsManager.prototype.probeLiveLanguageServer = async () => ({
   assert.match(task.result.message, /已更新 1 个账号，其余 1 个备用账号将在切换后自动更新/);
 });
 
-test('Scenario 6: maybeScheduleAutoQuotaRefresh skips expired standby and triggers Pre-expiry Last-Mile Snap once per token expiry', { timeout: 20_000 }, async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'gb-standby-s6-'));
+test('Scenario 6: Pre-expiry Last-Mile Snap removed & Manual-Only mode performs zero background or overdue refreshes', { timeout: 20_000 }, async t => {
+  // 6A: quotaRefreshMinutes = 30 -> fresh active + valid-token standby in [315, 420]s window must NOT fire Last-Mile Snap
+  const dir = await mkdtemp(join(tmpdir(), 'gb-standby-s6a-'));
   await mkdir(join(dir, '词典'), { recursive: true });
   await mkdir(join(dir, 'profile'), { recursive: true });
   await mkdir(join(dir, 'home'), { recursive: true });
@@ -860,7 +878,6 @@ test('Scenario 6: maybeScheduleAutoQuotaRefresh skips expired standby and trigge
   const futureIso = new Date((nowSec + 3600) * 1000).toISOString();
   const mgr = new AccountsManager(dir);
 
-  // Active account: recently updated -> NOT overdue
   const activeFresh = await mgr.upsertAccount({
     email: 'active-s6@example.invalid',
     refreshToken: '1//act-s6',
@@ -877,7 +894,6 @@ test('Scenario 6: maybeScheduleAutoQuotaRefresh skips expired standby and trigge
   await mgr.saveAccount(activeFresh);
   await mgr.setCurrentAccount(activeFresh.id);
 
-  // Standby 1: expired token, old quota -> must NOT count as overdue for refreshAllQuotas
   const expiredStandby = await mgr.upsertAccount({
     email: 'expired-s6@example.invalid',
     refreshToken: '1//exp-s6',
@@ -894,7 +910,6 @@ test('Scenario 6: maybeScheduleAutoQuotaRefresh skips expired standby and trigge
   });
   await mgr.saveAccount(expiredStandby);
 
-  // Standby 2: harvested valid token in [315, 420]s window, last_updated >= 300s ago -> MUST fire single refreshQuota once
   const snapStandby = await mgr.upsertAccount({
     email: 'snap-s6@example.invalid',
     refreshToken: '1//snap-s6',
@@ -941,7 +956,7 @@ AccountsManager.prototype.refreshQuota = async function(id) {
   const child = spawn(
     process.execPath,
     [
-      '--import', preload,
+      '--import', pathToFileURL(preload).href,
       fileURLToPath(new URL('../dist/main.js', import.meta.url)),
       '--state-dir', dir,
       '--app', '/nonexistent',
@@ -961,7 +976,172 @@ AccountsManager.prototype.refreshQuota = async function(id) {
   await pause(450);
 
   const { readFile } = await import('node:fs/promises');
-  const calls = (await readFile(logFile, 'utf8')).trim().split('\n').filter(Boolean);
-  assert.equal(calls.includes('refreshAllQuotas'), false, 'expired standby must not trigger refreshAllQuotas');
-  assert.deepEqual(calls.filter(c => c.startsWith('refreshQuota:')), [`refreshQuota:${snapStandby.id}`], 'last-mile snap must fire exactly once');
+  const calls = (await readFile(logFile, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean);
+  assert.equal(calls.includes('refreshAllQuotas'), false, 'fresh active + standby must not trigger refreshAllQuotas');
+  assert.deepEqual(calls.filter(c => c.startsWith('refreshQuota:')), [], 'Pre-expiry Last-Mile Snap must no longer fire');
+
+  // 6B: quotaRefreshMinutes = 0 (Manual Only) -> even with overdue reset window & stale active quota, status / account_list / scheduler must perform zero forced or background refreshes
+  const manualDir = await mkdtemp(join(tmpdir(), 'gb-standby-s6b-'));
+  await mkdir(join(manualDir, '词典'), { recursive: true });
+  await mkdir(join(manualDir, 'profile'), { recursive: true });
+  await mkdir(join(manualDir, 'home'), { recursive: true });
+  await mkdir(join(manualDir, 'appsupport'), { recursive: true });
+  await mkdir(join(manualDir, 'gemini'), { recursive: true });
+  await writeFile(join(manualDir, 'config.json'), JSON.stringify({
+    schema: 2,
+    appLanguage: 'zh-Hans',
+    applicationChannel: 'stable',
+    quotaRefreshMinutes: 0,
+  }));
+
+  const manualMgr = new AccountsManager(manualDir);
+  const pastIso = new Date((nowSec - 120) * 1000).toISOString();
+  const overdueActive = await manualMgr.upsertAccount({
+    email: 'manual-active@example.invalid',
+    refreshToken: '1//act-manual',
+    accessToken: 'at-act-manual',
+    expiryTimestamp: nowSec + 3600,
+  });
+  overdueActive.quota = makeQuota({
+    lastUpdatedSec: nowSec - 7200,
+    gemini5h: 0.4,
+    gemini5hResetIso: pastIso,
+    geminiWeekly: 0.8,
+    geminiWeeklyResetIso: futureIso,
+  });
+  await manualMgr.saveAccount(overdueActive);
+  await manualMgr.setCurrentAccount(overdueActive.id);
+
+  const manualLogFile = join(manualDir, 'manual-calls.log');
+  const manualPreload = join(manualDir, 'preload.mjs');
+  await writeFile(
+    manualPreload,
+    `import { appendFileSync } from 'node:fs';
+import { AccountsManager } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/accounts.js')).href)};
+const logFile = ${JSON.stringify(manualLogFile)};
+const origSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, delay, ...args) => origSetTimeout(fn, delay === 5000 ? 60 : delay, ...args);
+const origSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, delay, ...args) => origSetInterval(fn, delay === 30000 ? 120 : delay, ...args);
+const overdueQuota = ${JSON.stringify(overdueActive.quota)};
+AccountsManager.prototype.probeLiveLanguageServer = async (_fetchImpl, opts = {}) => {
+  if (opts && opts.forceRefresh) appendFileSync(logFile, 'forceProbe\\n');
+  return { email: 'manual-active@example.invalid', name: 'Manual', tier: 'PRO', accountType: 'consumer', quota: overdueQuota };
+};
+AccountsManager.prototype.refreshAllQuotas = async () => {
+  appendFileSync(logFile, 'refreshAllQuotas\\n');
+  return { accounts: [], failures: [], skippedStandby: 0 };
+};
+AccountsManager.prototype.refreshQuota = async function(id) {
+  appendFileSync(logFile, 'refreshQuota:' + id + '\\n');
+  return await this.getAccount(id);
+};`,
+  );
+
+  const manualChild = spawn(
+    process.execPath,
+    [
+      '--import', pathToFileURL(manualPreload).href,
+      fileURLToPath(new URL('../dist/main.js', import.meta.url)),
+      '--state-dir', manualDir,
+      '--app', '/nonexistent',
+      '--profile', join(manualDir, 'profile'),
+      '--gemini-dir', join(manualDir, 'gemini'),
+      '--home-dir', join(manualDir, 'home'),
+      '--app-support-dir', join(manualDir, 'appsupport'),
+    ],
+    { cwd: manualDir, stdio: 'ignore', env },
+  );
+  t.after(async () => {
+    await stopChild(manualChild);
+    await rm(manualDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  await waitReady(manualDir);
+  await rpc(manualDir, { command: 'status' });
+  await rpc(manualDir, { command: 'account_list' });
+  await pause(450);
+
+  const manualCalls = (await readFile(manualLogFile, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean);
+  assert.deepEqual(manualCalls, [], 'Manual-Only mode must never fire forceProbe, refreshQuota, or refreshAllQuotas automatically');
+});
+
+test('P1-10: daily 窗口参与冷却时间与约束计算（不混入 5h/weekly），且未匹配 other 模型不回退 gemini/claude', () => {
+  const nowSec = Math.floor(Date.UTC(2026, 10, 22, 12, 0, 0) / 1000);
+  const nowMs = nowSec * 1000;
+  const reset5hIso = new Date((nowSec + 4 * 3600) * 1000).toISOString();
+  const resetDailyIso = new Date((nowSec + 2 * 3600) * 1000).toISOString();
+  const resetDailyExpiredIso = new Date((nowSec - 60) * 1000).toISOString();
+  const resetWeeklyIso = new Date((nowSec + 6 * 86400) * 1000).toISOString();
+
+  const accWithDailyConstraint = {
+    id: 'acc-daily-1',
+    email: 'daily-constraint@example.invalid',
+    disabled: false,
+    token: {
+      access_token: 'expired',
+      refresh_token: '1//refresh',
+      expires_in: 0,
+      expiry_timestamp: nowSec - 600,
+      token_type: 'Bearer',
+      is_gcp_tos: false,
+    },
+    quota: {
+      last_updated: nowSec - 60,
+      is_forbidden: false,
+      subscription_tier: 'PRO',
+      model_forwarding_rules: {},
+      models: [
+        {
+          name: 'gemini-3.8-flash',
+          model_id: 'gemini-3.8-flash',
+          display_name: 'Gemini 3.8 Flash',
+          family: 'gemini',
+          percentage: 90,
+          percentage_known: true,
+          own_percentage: 90,
+          own_percentage_known: true,
+          reset_time: reset5hIso,
+        },
+      ],
+      quota_groups: [
+        {
+          group_id: 'gemini',
+          display_name: 'Gemini Models',
+          family: 'gemini',
+          observed_at: nowSec - 60,
+          buckets: [
+            { bucket_id: 'g-5h', window: '5h', remaining_fraction: 0.9, remaining_fraction_known: true, reset_time: reset5hIso, observed_at: nowSec - 60 },
+            { bucket_id: 'g-daily', window: 'daily', remaining_fraction: 0.15, remaining_fraction_known: true, reset_time: resetDailyIso, observed_at: nowSec - 60 },
+            { bucket_id: 'g-weekly', window: 'weekly', remaining_fraction: 0.8, remaining_fraction_known: true, reset_time: resetWeeklyIso, observed_at: nowSec - 60 },
+          ],
+        },
+      ],
+    },
+  };
+
+  const overview = buildAccountQuotaOverview(accWithDailyConstraint, { nowMs });
+  assert.equal(overview.familyWindows.gemini.fiveHour?.remaining, 0.9, '5h 窗口必须保持纯 5h 语义');
+  assert.equal(overview.familyWindows.gemini.weekly?.remaining, 0.8, 'weekly 窗口必须保持纯 weekly 语义');
+  assert.equal(overview.familyWindows.gemini.daily?.remaining, 0.15, 'daily 窗口应独立保留');
+  assert.equal(computeAccountRemaining(accWithDailyConstraint, 'gemini', { nowMs }), 15, 'daily 约束应拉低账号有效剩余');
+
+  const refreshCooling = computeStandbyRefreshStatus(accWithDailyConstraint, { hasLocalOAuthClient: false, nowMs, overview });
+  assert.equal(refreshCooling.mode, 'snapshot_cooling');
+  assert.equal(refreshCooling.nextResetAt, resetDailyIso, 'nextResetAt 应识别更早重置的 daily 窗口');
+
+  // daily 窗口已过重置点 -> 触发 cooldown_elapsed
+  const accDailyElapsed = structuredClone(accWithDailyConstraint);
+  accDailyElapsed.quota.quota_groups[0].buckets[1].reset_time = resetDailyExpiredIso;
+  const elapsedOverview = buildAccountQuotaOverview(accDailyElapsed, { nowMs });
+  const refreshElapsed = computeStandbyRefreshStatus(accDailyElapsed, { hasLocalOAuthClient: false, nowMs, overview: elapsedOverview });
+  assert.equal(refreshElapsed.mode, 'snapshot_cooldown_elapsed');
+  assert.deepEqual(refreshElapsed.cooldownElapsedFamilies, ['gemini']);
+
+  // 未匹配的 other 模型（账号目录中不存在 acme-nova-1）必须返回 null，不得回退到 gemini/claude
+  assert.equal(
+    evaluateStandbyCandidate(accWithDailyConstraint, 'acme-nova-1', { nowMs, minPercentage: 10 }),
+    null,
+    '无法匹配的 other 模型不得借用 gemini/claude 窗口误判为可用候选'
+  );
 });

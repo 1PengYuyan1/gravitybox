@@ -2,9 +2,10 @@ import { readdir, lstat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { DataDirectoryName } from './application-target.js';
-import { SqliteReadSnapshot, runUsageDbScanInWorker } from './sqlite-read.js';
-import { ProtobufReader } from './protobuf.js';
+import { runUsageDbScanInWorker } from './sqlite-read.js';
+import { ProtobufReader, skipProtobufField } from './protobuf.js';
 import { USAGE_PROJECTION_VERSION } from './protobuf-projection.js';
+import { extractThinkingEffort } from './model-identity.js';
 import type { LedgerEvent } from './usage-ledger.js';
 import {
   isFileCacheEntryReusable,
@@ -14,6 +15,47 @@ import {
   type TokenUsageSummary,
 } from './usage-types.js';
 import { bt } from './i18n.js';
+
+const MAX_DURATION_SECONDS = 86400;
+
+/**
+ * Parse a google.protobuf.Duration message (varint field 1 seconds + varint field 2 nanos)
+ * bounded to [0, 86400] seconds; returns rounded positive seconds or undefined.
+ */
+export function parseProtobufDurationSeconds(buf: Buffer | Uint8Array | null | undefined): number | undefined {
+  if (!buf || buf.length === 0) return undefined;
+  const rawBuf = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
+  let offset = 0;
+  let seconds = 0;
+  let nanos = 0;
+  while (offset < rawBuf.length) {
+    const tagRes = ProtobufReader.readVarint(rawBuf, offset);
+    if (!tagRes) return undefined;
+    const [tag, afterTag] = tagRes;
+    if (!Number.isSafeInteger(tag) || tag < 8 || tag > 0xffffffff) return undefined;
+    const fieldNum = tag >>> 3;
+    const wireType = tag & 0x07;
+    if (wireType === 0) {
+      const valRes = ProtobufReader.readVarint(rawBuf, afterTag);
+      if (!valRes) return undefined;
+      const [val, nextOffset] = valRes;
+      if (fieldNum === 1) seconds = val;
+      else if (fieldNum === 2) nanos = val;
+      offset = nextOffset;
+    } else {
+      const cursor = { pos: afterTag };
+      if (!skipProtobufField(rawBuf, cursor, wireType)) return undefined;
+      offset = cursor.pos;
+    }
+  }
+  if (!Number.isFinite(seconds) || !Number.isFinite(nanos) || seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 || seconds > MAX_DURATION_SECONDS) {
+    return undefined;
+  }
+  const total = seconds + nanos / 1e9;
+  if (!Number.isFinite(total) || total < 0 || total > MAX_DURATION_SECONDS) return undefined;
+  const rounded = Math.round(total * 1e6) / 1e6;
+  return rounded > 0 ? rounded : undefined;
+}
 
 export interface DiscoveredDbStat {
   dev: number;
@@ -26,6 +68,17 @@ export interface DiscoveredDbStat {
   at: number;
 }
 
+export type UsageWorkerScanner = (
+  req: { dbPath: string },
+  signal?: AbortSignal
+) => Promise<
+  Awaited<ReturnType<typeof runUsageDbScanInWorker>> & {
+    trajectoryType?: number;
+    forkStepIndex?: number;
+    forkParentCascadeId?: string;
+  }
+>;
+
 export interface UsageScanContext {
   discoveredStats: Map<string, DiscoveredDbStat>;
   fileCache: Map<string, FileCacheEntry>;
@@ -35,6 +88,7 @@ export interface UsageScanContext {
   loadUsageLedger: () => Promise<void>;
   upsertLedger: (event: LedgerEvent) => void;
   getLedgerEvent: (eventKey: string) => LedgerEvent | undefined;
+  scanDbWorker?: UsageWorkerScanner;
 }
 
 export interface StepLinkCandidate {
@@ -122,17 +176,6 @@ export function resolveLinkedStepTimestamp(
   return 0;
 }
 
-export async function querySqlite(
-  dbPath: string,
-  sql: string,
-  signal?: AbortSignal,
-  reader?: SqliteReadSnapshot
-): Promise<{ ok: boolean; rows: any[]; error?: string }> {
-  if (reader) return reader.query(sql);
-  const owned = new SqliteReadSnapshot(dbPath, signal);
-  try { return await owned.query(sql); } finally { await owned.close(); }
-}
-
 export async function discoverDatabaseFiles(
   geminiDir: string,
   dataDirectoryNames: readonly DataDirectoryName[],
@@ -197,64 +240,26 @@ export async function discoverDatabaseFiles(
     try {
       const st = await lstat(archivePath);
       if (st.isFile() && !st.isSymbolicLink()) {
+        const wal = await lstat(archivePath + '-wal').catch(() => null);
+        const walMtimeMs = wal?.mtimeMs ?? 0;
+        const walSize = wal?.size ?? 0;
         discoveredStats.set(archivePath, {
           dev: st.dev,
           ino: st.ino,
           birthtimeMs: st.birthtimeMs,
           mtimeMs: st.mtimeMs,
           size: st.size,
-          walMtimeMs: 0,
-          walSize: 0,
+          walMtimeMs,
+          walSize,
           at: now,
         });
-        list.push({ path: archivePath, mtime: st.mtimeMs });
+        list.push({ path: archivePath, mtime: Math.max(st.mtimeMs, walMtimeMs) });
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') issue(archivePath, error); }
   }
 
   list.sort((a, b) => b.mtime - a.mtime);
   return { paths: list.slice(0, maxFiles).map(x => x.path), errors, discoveredCount: list.length };
-}
-
-export async function blobRows(
-  dbPath: string,
-  table: 'gen_metadata' | 'steps',
-  column: 'data' | 'metadata',
-  where: string,
-  onRows?: (rows: any[]) => void,
-  knownIndex?: any[],
-  signal?: AbortSignal,
-  reader?: SqliteReadSnapshot
-): Promise<{ ok: boolean; rows: any[]; error?: string }> {
-  const index = knownIndex ? { ok: true, rows: knownIndex } : await querySqlite(dbPath, `SELECT idx, length(${column}) as size FROM ${table} WHERE ${where} ORDER BY idx;`, signal, reader);
-  if (!index.ok) return index;
-  const result: any[] = [];
-  let batch: any[] = [], bytes = 0;
-  const flush = async () => {
-    signal?.throwIfAborted();
-    if (!batch.length) return;
-    const ids = batch.map(row => Number(row.idx)).filter(Number.isSafeInteger);
-    if (ids.length !== batch.length) throw new Error(bt('scanner.err.unsupported_row_index'));
-    const reply = await querySqlite(dbPath, `SELECT idx, length(${column}) as size, ${column} as data_blob FROM ${table} WHERE idx IN (${ids.join(',')}) ORDER BY idx;`, signal, reader);
-    if (!reply.ok) throw new Error(reply.error);
-    if (onRows) onRows(reply.rows); else result.push(...reply.rows);
-    batch = []; bytes = 0;
-  };
-  try {
-    for (const row of index.rows) {
-      if (row.size > 16777216) {
-        await flush();
-        const projected = reader ? await reader.projectBlob(table, column, Number(row.idx)) : null;
-        const value = projected?.ok ? projected.rows[0] : { ...row, data_hex: '' };
-        if (onRows) onRows([value]); else result.push(value); continue;
-      }
-      if (batch.length >= 200 || (bytes + row.size > 2 * 1024 * 1024 && batch.length)) await flush();
-      batch.push(row); bytes += Number(row.size) || 0;
-    }
-    await flush();
-    result.sort((a, b) => Number(a.idx) - Number(b.idx));
-    return { ok: true, rows: result };
-  } catch (error) { return { ok: false, rows: [], error: (error as Error).message }; }
 }
 
 export function isTransientSqliteReadError(message = ''): boolean {
@@ -274,6 +279,7 @@ export async function scanDatabaseEvents(ctx: UsageScanContext, dbPath: string, 
   events: GenerationEvent[];
   generationsScanned: number;
   skippedLargeRecords: number;
+  excludedForkedGenIndices?: number[];
   hasError?: boolean;
   error?: string;
   usedCached?: boolean;
@@ -284,6 +290,9 @@ export async function scanDatabaseEvents(ctx: UsageScanContext, dbPath: string, 
     if (!lastResult.hasError || signal?.aborted || !isTransientSqliteReadError(lastResult.error)) break;
     await new Promise(resolve => setTimeout(resolve, attempt * 100));
     if (signal?.aborted) break;
+    lastResult = await scanDatabaseEventsOnce(ctx, dbPath, true, signal);
+  }
+  if (!lastResult.hasError && lastResult.changedDuringScan && !signal?.aborted) {
     lastResult = await scanDatabaseEventsOnce(ctx, dbPath, true, signal);
   }
   if (lastResult.hasError && !signal?.aborted && await isInitializingOrRemovedDb(dbPath, lastResult.error)) {
@@ -303,10 +312,12 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
   events: GenerationEvent[];
   generationsScanned: number;
   skippedLargeRecords: number;
+  excludedForkedGenIndices?: number[];
   hasError?: boolean;
   error?: string;
   usedCached?: boolean;
   cacheHit?: boolean;
+  changedDuringScan?: boolean;
 }> {
   let fileStat: { dev: number; ino: number; birthtimeMs: number; mtimeMs: number; size: number } | null = null;
   let walMtimeMs = 0;
@@ -363,7 +374,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     // ignore
   }
 
-  const workerScan = await runUsageDbScanInWorker({ dbPath }, signal);
+  const workerScan = await (ctx.scanDbWorker ?? runUsageDbScanInWorker)({ dbPath }, signal);
   if (!workerScan.ok) {
     const cached = ctx.fileCache.get(dbPath);
     const errText = workerScan.changedDuringRead ? bt('scanner.err.changed_across_batches') : workerScan.error;
@@ -432,7 +443,30 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     return { events: [], generationsScanned: 0, skippedLargeRecords: 0, hasError: false };
   }
 
+  const forkScan = workerScan as {
+    trajectoryType?: number;
+    forkStepIndex?: number;
+    forkParentCascadeId?: string;
+  };
+  const hasForkCutoff =
+    typeof forkScan.forkParentCascadeId === 'string' &&
+    forkScan.forkParentCascadeId.trim().length > 0 &&
+    typeof forkScan.forkStepIndex === 'number' &&
+    Number.isSafeInteger(forkScan.forkStepIndex) &&
+    forkScan.forkStepIndex >= 0;
+  const forkStepIndex = hasForkCutoff ? forkScan.forkStepIndex! : -1;
+  const excludedForkedGenIndices: number[] = [];
+
   const validTimestamp = (value: number) => Number.isSafeInteger(value) && value >= 946684800 && value <= Date.now() / 1000 + 86400;
+  const siblingModelIds = new Set<string>();
+  for (const row of workerScan.genRows) {
+    if (!row.data_blob || (row.size > 16 * 1024 * 1024 && !row.projected)) continue;
+    const blob = Buffer.from(row.data_blob.buffer, row.data_blob.byteOffset, row.data_blob.byteLength);
+    const wrapped = ProtobufReader.findField(blob, 1);
+    if (!wrapped) continue;
+    const mid = ProtobufReader.findString(wrapped, 19);
+    if (mid && mid.trim()) siblingModelIds.add(mid.trim());
+  }
   const pendingStepLinks: { event: GenerationEvent; indices: number[]; execution: Buffer | null; usage: Buffer }[] = [];
   for (const row of workerScan.genRows) {
     generationsScanned++;
@@ -443,6 +477,17 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     if (!row.data_blob) continue;
 
     const blob = Buffer.from(row.data_blob.buffer, row.data_blob.byteOffset, row.data_blob.byteLength);
+    let stepIndices: number[] | null | undefined;
+    if (hasForkCutoff) {
+      stepIndices = ProtobufReader.stepIndices(blob);
+      if (stepIndices !== null && stepIndices.length > 0 && stepIndices.every(i => i <= forkStepIndex)) {
+        const genIdx = Number(row.idx);
+        if (Number.isSafeInteger(genIdx) && genIdx >= 0) {
+          excludedForkedGenIndices.push(genIdx);
+        }
+        continue;
+      }
+    }
     const wrapped = ProtobufReader.findField(blob, 1);
     if (!wrapped) continue;
 
@@ -480,7 +525,13 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     if (!validTimestamp(timestamp)) timestamp = 0;
 
     const modelEnum = ProtobufReader.findVarint(wrapped, 3) ?? ProtobufReader.findVarint(usage, 1) ?? null;
-    const assignedModel = resolveDatabaseModelFullName(modelId, label, modelEnum, { canonicalUnknown: true });
+    const thinkingEffort = extractThinkingEffort(modelId, label);
+    const ttftSeconds = parseProtobufDurationSeconds(ProtobufReader.findField(wrapped, 11));
+    const streamingDurationSeconds = parseProtobufDurationSeconds(ProtobufReader.findField(wrapped, 12));
+    const assignedModel = resolveDatabaseModelFullName(modelId, label, modelEnum, {
+      canonicalUnknown: true,
+      ...(siblingModelIds.size > 0 ? { siblingModelIds } : {}),
+    });
     const lockModelKey = modelId || label || '未知模型';
 
     const observedCtx = ctx.lookupObservedContext(timestamp);
@@ -499,17 +550,20 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       source_id: sourceId, generation_index: Number(row.idx), legacy_event_key: legacyKey,
       account_confidence: canAttributeToCurrent ? 'observed' : 'unknown',
       model: assignedModel,
+      ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
       input_tokens: inputTokens,
       output_tokens: outputTokens,
       cached_tokens: cachedTokens,
       ...(cacheWriteTokens > 0 ? { cache_write_tokens: cacheWriteTokens } : {}),
       total_tokens: totalTokens,
       timestamp_seconds: timestamp,
+      ...(streamingDurationSeconds !== undefined ? { streaming_duration_seconds: streamingDurationSeconds } : {}),
+      ...(ttftSeconds !== undefined ? { ttft_seconds: ttftSeconds } : {}),
       ...(accountId ? { account_id: accountId, account_email: accountEmail } : (accountEmail ? { account_email: accountEmail } : {})),
       ...(accountType ? { account_type: accountType } : {}),
     };
     if (timestamp === 0) {
-      const indices = ProtobufReader.stepIndices(blob);
+      const indices = stepIndices !== undefined ? stepIndices : ProtobufReader.stepIndices(blob);
       if (indices !== null) {
         pendingStepLinks.push({ event: eventObj, indices, execution: ProtobufReader.findField(blob, 4), usage });
       }
@@ -564,7 +618,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       error: bt('scanner.err.changed_across_batches'),
     };
   }
-  const observedAt = performance.timeOrigin + performance.now();
+  const observedAt = Date.now();
   for (const event of events) event.source_observed_at = observedAt;
   await ctx.loadUsageLedger();
   for (const event of events) {
@@ -574,20 +628,41 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
   const unknownTime = events.some(event => event.timestamp_seconds <= 0);
   const hasError = !stepOk && unknownTime;
   const timeError = hasError ? bt('scanner.err.timestamp_read_failed') : undefined;
-  ctx.setFileCacheEntry(dbPath, {
-    mtimeMs: after.mtimeMs,
-    size: after.size,
-    walMtimeMs: afterWal?.mtimeMs ?? 0,
-    walSize: afterWal?.size ?? 0,
+  const changedDuringScan = Boolean(
+    fileStat && (
+      after.mtimeMs !== fileStat.mtimeMs ||
+      after.size !== fileStat.size ||
+      (afterWal?.mtimeMs ?? 0) !== walMtimeMs ||
+      (afterWal?.size ?? 0) !== walSize
+    )
+  );
+  if (changedDuringScan) {
+    // Do not bind a snapshot read before/during a WAL append to the newer file fingerprint.
+    ctx.fileCache.delete(dbPath);
+  } else {
+    ctx.setFileCacheEntry(dbPath, {
+      mtimeMs: after.mtimeMs,
+      size: after.size,
+      walMtimeMs: afterWal?.mtimeMs ?? 0,
+      walSize: afterWal?.size ?? 0,
+      events,
+      generationsScanned,
+      skippedLargeRecords,
+      projectionVersion: USAGE_PROJECTION_VERSION,
+      hasError,
+      error: timeError,
+      lastSuccessAt: hasError ? ctx.fileCache.get(dbPath)?.lastSuccessAt : Math.floor(Date.now() / 1000),
+    });
+    if (!hasError) ctx.markFileCacheDirty();
+  }
+
+  return {
     events,
     generationsScanned,
     skippedLargeRecords,
-    projectionVersion: USAGE_PROJECTION_VERSION,
+    ...(excludedForkedGenIndices.length > 0 ? { excludedForkedGenIndices } : {}),
     hasError,
     error: timeError,
-    lastSuccessAt: hasError ? ctx.fileCache.get(dbPath)?.lastSuccessAt : Math.floor(Date.now() / 1000),
-  });
-  if (!hasError) ctx.markFileCacheDirty();
-
-  return { events, generationsScanned, skippedLargeRecords, hasError, error: timeError };
+    ...(changedDuringScan ? { changedDuringScan: true } : {}),
+  };
 }

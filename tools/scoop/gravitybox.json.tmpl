@@ -1,0 +1,36 @@
+{
+    "version": "{{VERSION}}",
+    "description": "Lightweight, non-invasive companion toolbox for Google Antigravity",
+    "homepage": "https://github.com/Enzoo404/gravitybox",
+    "license": "MIT",
+    "notes": [
+        "Requires Windows 10/11 x64, system WebView2 runtime, and official stable Google Antigravity.",
+        "Persistent user data is stored in %APPDATA%\\GravityBox and preserved across upgrades."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Enzoo404/gravitybox/releases/download/v{{VERSION}}/GravityBox-{{VERSION}}-win-x64.zip",
+            "hash": "{{SHA256}}"
+        }
+    },
+    "extract_dir": "GravityBox",
+    "shortcuts": [
+        [
+            "GravityBox.exe",
+            "GravityBox"
+        ]
+    ],
+    "checkver": {
+        "github": "https://github.com/Enzoo404/gravitybox"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Enzoo404/gravitybox/releases/download/v$version/GravityBox-$version-win-x64.zip",
+                "hash": {
+                    "url": "$url.sha256"
+                }
+            }
+        }
+    }
+}

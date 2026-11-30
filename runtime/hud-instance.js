@@ -28,6 +28,15 @@ function isRawNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+/**
+ * HR-11: 单调时钟毫秒值，隔离系统墙钟 NTP 校时或手动回拨/前跳对前端走表增量的干扰。
+ */
+function monotonicNowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 function trimFallbackTrailingZeros(text) {
   return String(text).replace(/(\d+)\.(\d*[1-9])?0+(?=[KMBkmb]?$)/g, (_m, intPart, frac) =>
     frac ? `${intPart}.${frac}` : intPart
@@ -161,6 +170,229 @@ function computeContextProgressColor(ratio, isDark = false) {
   return `rgb(${ch(0)}, ${ch(1)}, ${ch(2)})`;
 }
 
+function clampColorByte(value) {
+  return Math.min(255, Math.max(0, value));
+}
+
+function clampUnit(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
+function linearUnitToSrgbByte(c) {
+  const clamped = clampUnit(c);
+  const srgb =
+    clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+  return clampColorByte(srgb * 255);
+}
+
+function srgbByteToLinearUnit(c255) {
+  const cs = clampUnit(c255 / 255);
+  return cs <= 0.04045 ? cs / 12.92 : Math.pow((cs + 0.055) / 1.055, 2.4);
+}
+
+function parseColorAlphaToken(token) {
+  if (token === undefined || token === null) return 1;
+  const trimmed = String(token).trim();
+  if (!trimmed) return NaN;
+  if (trimmed.endsWith('%')) {
+    const pct = parseFloat(trimmed.slice(0, -1));
+    return Number.isFinite(pct) ? clampUnit(pct / 100) : NaN;
+  }
+  const num = parseFloat(trimmed);
+  return Number.isFinite(num) ? clampUnit(num) : NaN;
+}
+
+function parseRgbChannelToken(token) {
+  const trimmed = String(token || '').trim();
+  if (!trimmed) return NaN;
+  if (trimmed.endsWith('%')) {
+    const pct = parseFloat(trimmed.slice(0, -1));
+    return Number.isFinite(pct) ? clampColorByte((pct / 100) * 255) : NaN;
+  }
+  const num = parseFloat(trimmed);
+  return Number.isFinite(num) ? clampColorByte(num) : NaN;
+}
+
+function parseUnitOrPercent(token, percentScale = 1) {
+  const trimmed = String(token || '').trim();
+  if (!trimmed) return NaN;
+  if (trimmed.endsWith('%')) {
+    const pct = parseFloat(trimmed.slice(0, -1));
+    return Number.isFinite(pct) ? (pct / 100) * percentScale : NaN;
+  }
+  const num = parseFloat(trimmed);
+  return Number.isFinite(num) ? num : NaN;
+}
+
+/**
+ * 解析 CSS 颜色字符串（Hex / rgb / rgba / color(srgb...) / color(srgb-linear...) / oklab / oklch）
+ * @param {string} raw
+ * @returns {{ r: number, g: number, b: number, a: number } | null}
+ */
+export function parseCssColor(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (!s || s === 'none' || s === 'inherit' || s === 'initial' || s === 'unset') return null;
+  if (s === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+
+  const hexMatch = s.match(/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/);
+  if (hexMatch) {
+    const h = hexMatch[1];
+    if (h.length === 3 || h.length === 4) {
+      return {
+        r: parseInt(h[0] + h[0], 16),
+        g: parseInt(h[1] + h[1], 16),
+        b: parseInt(h[2] + h[2], 16),
+        a: h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1,
+      };
+    }
+    return {
+      r: parseInt(h.slice(0, 2), 16),
+      g: parseInt(h.slice(2, 4), 16),
+      b: parseInt(h.slice(4, 6), 16),
+      a: h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1,
+    };
+  }
+
+  const rgbMatch = s.match(/^rgba?\(\s*([^)]+)\s*\)$/);
+  if (rgbMatch) {
+    const body = rgbMatch[1].trim();
+    const slashParts = body.split('/');
+    if (slashParts.length > 2) return null;
+    const rgbPart = slashParts[0].trim();
+    const alphaToken = slashParts.length === 2 ? slashParts[1] : undefined;
+    const channels = rgbPart.includes(',')
+      ? rgbPart.split(',').map((t) => t.trim())
+      : rgbPart.split(/\s+/);
+    if (channels.length === 4 && alphaToken === undefined) {
+      const r = parseRgbChannelToken(channels[0]);
+      const g = parseRgbChannelToken(channels[1]);
+      const b = parseRgbChannelToken(channels[2]);
+      const a = parseColorAlphaToken(channels[3]);
+      if (![r, g, b, a].every(Number.isFinite)) return null;
+      return { r, g, b, a };
+    }
+    if (channels.length !== 3) return null;
+    const r = parseRgbChannelToken(channels[0]);
+    const g = parseRgbChannelToken(channels[1]);
+    const b = parseRgbChannelToken(channels[2]);
+    const a = parseColorAlphaToken(alphaToken);
+    if (![r, g, b, a].every(Number.isFinite)) return null;
+    return { r, g, b, a };
+  }
+
+  const colorSpaceMatch = s.match(/^color\(\s*(srgb|srgb-linear)\s+([^)]+)\s*\)$/);
+  if (colorSpaceMatch) {
+    const space = colorSpaceMatch[1];
+    const slashParts = colorSpaceMatch[2].trim().split('/');
+    if (slashParts.length > 2) return null;
+    const channels = slashParts[0].trim().split(/\s+/);
+    if (channels.length !== 3) return null;
+    const c0 = parseUnitOrPercent(channels[0], 1);
+    const c1 = parseUnitOrPercent(channels[1], 1);
+    const c2 = parseUnitOrPercent(channels[2], 1);
+    const a = parseColorAlphaToken(slashParts.length === 2 ? slashParts[1] : undefined);
+    if (![c0, c1, c2, a].every(Number.isFinite)) return null;
+    if (space === 'srgb-linear') {
+      return {
+        r: linearUnitToSrgbByte(c0),
+        g: linearUnitToSrgbByte(c1),
+        b: linearUnitToSrgbByte(c2),
+        a,
+      };
+    }
+    return {
+      r: clampColorByte(clampUnit(c0) * 255),
+      g: clampColorByte(clampUnit(c1) * 255),
+      b: clampColorByte(clampUnit(c2) * 255),
+      a,
+    };
+  }
+
+  const oklabMatch = s.match(/^(oklab|oklch)\(\s*([^)]+)\s*\)$/);
+  if (oklabMatch) {
+    const fn = oklabMatch[1];
+    const slashParts = oklabMatch[2].trim().split('/');
+    if (slashParts.length > 2) return null;
+    const parts = slashParts[0].trim().split(/\s+/);
+    if (parts.length !== 3) return null;
+    const L = parseUnitOrPercent(parts[0], 1);
+    let aLab;
+    let bLab;
+    if (fn === 'oklab') {
+      aLab = parseUnitOrPercent(parts[1], 0.4);
+      bLab = parseUnitOrPercent(parts[2], 0.4);
+    } else {
+      const C = parseUnitOrPercent(parts[1], 0.4);
+      const hStr = parts[2].trim();
+      let hDeg = parseFloat(hStr);
+      if (hStr.endsWith('rad')) hDeg = (parseFloat(hStr) * 180) / Math.PI;
+      else if (hStr.endsWith('grad')) hDeg = parseFloat(hStr) * 0.9;
+      else if (hStr.endsWith('turn')) hDeg = parseFloat(hStr) * 360;
+      const rad = (hDeg * Math.PI) / 180;
+      aLab = C * Math.cos(rad);
+      bLab = C * Math.sin(rad);
+    }
+    const alpha = parseColorAlphaToken(slashParts.length === 2 ? slashParts[1] : undefined);
+    if (![L, aLab, bLab, alpha].every(Number.isFinite)) return null;
+    const l_ = L + 0.3963377774 * aLab + 0.2158037573 * bLab;
+    const m_ = L - 0.1055613458 * aLab - 0.0638541728 * bLab;
+    const s_ = L - 0.0894841775 * aLab - 1.291485548 * bLab;
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const s3 = s_ * s_ * s_;
+    const lr = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s3;
+    const lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s3;
+    const lb = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s3;
+    return {
+      r: linearUnitToSrgbByte(lr),
+      g: linearUnitToSrgbByte(lg),
+      b: linearUnitToSrgbByte(lb),
+      a: alpha,
+    };
+  }
+
+  return null;
+}
+
+function perceivedLuminance(rgba) {
+  return 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+}
+
+function wcagRelativeLuminance(rgba) {
+  return (
+    0.2126 * srgbByteToLinearUnit(rgba.r) +
+    0.7152 * srgbByteToLinearUnit(rgba.g) +
+    0.0722 * srgbByteToLinearUnit(rgba.b)
+  );
+}
+
+function alphaCompositeColor(fg, bg) {
+  if (!fg || !bg || fg.a >= 0.999) return fg;
+  const a = clampUnit(fg.a);
+  return {
+    r: fg.r * a + bg.r * (1 - a),
+    g: fg.g * a + bg.g * (1 - a),
+    b: fg.b * a + bg.b * (1 - a),
+    a: 1,
+  };
+}
+
+/**
+ * 计算两种颜色之间的 WCAG 2.x 相对对比度 (1.0 ~ 21.0)
+ * @param {{ r: number, g: number, b: number, a: number }} c1
+ * @param {{ r: number, g: number, b: number, a: number }} c2
+ * @returns {number}
+ */
+export function computeContrastRatio(c1, c2) {
+  if (!c1 || !c2) return 0;
+  const l1 = wcagRelativeLuminance(c1);
+  const l2 = wcagRelativeLuminance(c2);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
 function createDefaultMetrics(conversationId = 'default', sessionRevision = 1) {
   return {
     conversationId,
@@ -273,10 +505,12 @@ export class HudInstance {
     this.cascadeId = cascadeId || 'default-pane';
     this.paneSlotId = options.paneSlotId || this.cascadeId;
     this.isPrimaryPane = Boolean(options.isPrimaryPane);
-    this.isSubpane = Boolean(options.isSubpane);
+    this.paneKind = options.paneKind || (options.isSubpane ? 'subagent' : 'main');
+    this.isSubpane = Boolean(options.isSubpane || this.paneKind !== 'main');
     this.locale = normalizeHudLocale(options.locale || options.languageMode || 'zh-Hans');
     this.languageMode = this.locale === 'zh-Hans' ? 'zh' : this.locale;
     this.onBridgeEvent = typeof options.onBridgeEvent === 'function' ? options.onBridgeEvent : null;
+    this.onPopoverOpen = typeof options.onPopoverOpen === 'function' ? options.onPopoverOpen : null;
     this.allocateRevision = typeof options.allocateRevision === 'function' ? options.allocateRevision : null;
     this.onVisibilityResume = typeof options.onVisibilityResume === 'function' ? options.onVisibilityResume : null;
     this.currentConvId = null;
@@ -418,7 +652,7 @@ export class HudInstance {
       this.runningSubagentCount = this.domRunningSubagentCount;
       this.isStreaming = this.domIsStreaming;
       this.hasActiveWork = Boolean(this.domIsStreaming || this.isSubagentRunning);
-      this.streamResumeAtMs = this.hasActiveWork ? Date.now() : 0;
+      this.streamResumeAtMs = this.hasActiveWork ? monotonicNowMs() : 0;
       this.activityPhase = this.computeMergedActivityPhase();
       this.sessionRevision = this.allocateRevision
         ? Math.max(this.sessionRevision + 1, this.allocateRevision())
@@ -452,7 +686,11 @@ export class HudInstance {
           (this.lastMetrics?.session?.activeToolStepCount || 0) > 0
       );
       if (!wasActiveWork && this.hasActiveWork) {
-        this.streamResumeAtMs = Date.now();
+        this.streamResumeAtMs = monotonicNowMs();
+        if (this.lastMetrics?.availability === 'remote_unbridged') {
+          this.turnHighWaterMark = null;
+          this.frozenClockSnapshot = null;
+        }
       }
       this.activityPhase = this.computeMergedActivityPhase();
       this.syncStreamingClass();
@@ -470,13 +708,19 @@ export class HudInstance {
   computeMergedActivityPhase(metricsOverride = null) {
     const refMetrics = metricsOverride || this.lastMetrics;
     const subpaneDbActive =
-      Boolean(this.isSubpane || refMetrics?.session?.isSubagentTrajectory) &&
+      Boolean(
+        this.isSubpane ||
+          this.paneKind === 'btw' ||
+          this.paneKind === 'subagent' ||
+          refMetrics?.session?.isSubagentTrajectory
+      ) &&
       ((refMetrics?.session?.activeModelStepCount || 0) > 0 ||
         (refMetrics?.session?.activeToolStepCount || 0) > 0);
     const subagentTrajectoryStreaming = this.isSubagentBackendStreaming(refMetrics);
-    // 当前分栏前台模型未处于流式轮次时（除非是独立子智能体分栏且底层数据库实锤存在活跃步或后端判定子轨迹流式中），小圆点保持灰色 idle
+    // 当前分栏前台模型未处于流式轮次时（除非是独立子智能体/BTW 分栏且底层数据库实锤存在活跃步或后端判定子轨迹流式中），小圆点保持灰色 idle
     if (!this.domIsStreaming && !subpaneDbActive && !subagentTrajectoryStreaming) return 'idle';
-    if (this.domActivityPhase === 'executing' || this.backendActivityPhase === 'executing') {
+    const refBackendPhase = metricsOverride?.activityPhase ?? this.backendActivityPhase;
+    if (this.domActivityPhase === 'executing' || refBackendPhase === 'executing') {
       return 'executing';
     }
     return 'generating';
@@ -554,7 +798,11 @@ export class HudInstance {
           (this.lastMetrics?.session?.activeToolStepCount || 0) > 0
       );
       if (!wasActiveWork && this.hasActiveWork) {
-        this.streamResumeAtMs = Date.now();
+        this.streamResumeAtMs = monotonicNowMs();
+        if (this.lastMetrics?.availability === 'remote_unbridged') {
+          this.turnHighWaterMark = null;
+          this.frozenClockSnapshot = null;
+        }
       }
       this.activityPhase = this.computeMergedActivityPhase();
       if (!this.hasActiveWork) {
@@ -609,7 +857,7 @@ export class HudInstance {
    * 避免立刻用过期的 this.lastMetrics 刷旧 DOM，等待真实 updateMetrics 到来后再统一校准或恢复。
    */
   freezeActiveClocksForPendingIdle() {
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     const s = this.lastMetrics?.session || {};
     const turns = this.turnClockAnchor?.turns ?? (isRawNumber(s.turns) ? s.turns : 0);
     const cappedBackendSec = isRawNumber(s.currentTurnDurationSeconds)
@@ -624,7 +872,7 @@ export class HudInstance {
     );
     const liveTurnSec = this.turnClockAnchor
       ? Math.max(
-          this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000,
+          this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000),
           matchesTurn(this.turnHighWaterMark) ? (this.turnHighWaterMark.seconds ?? 0) : 0
         )
       : Math.max(
@@ -683,6 +931,7 @@ export class HudInstance {
       conversationId: this.currentConvId,
       cascadeId: this.cascadeId,
       paneSlotId: this.paneSlotId,
+      paneKind: this.paneKind,
       sessionRevision: this.sessionRevision,
       modelId: this.currentModelId,
       ...(typeof this.currentModelCapacity === 'number' && this.currentModelCapacity > 0
@@ -790,6 +1039,8 @@ export class HudInstance {
       this.streamResumeAtMs = 0;
       if (
         metrics.availability !== 'cached' &&
+        metrics.availability !== 'remote_stale' &&
+        metrics.availability !== 'remote_unbridged' &&
         isRawNumber(metrics.session?.currentTurnDurationSeconds)
       ) {
         const rawTurns = isRawNumber(metrics.session?.turns) ? metrics.session.turns : 0;
@@ -893,10 +1144,134 @@ export class HudInstance {
     }
   }
 
+  readRootCssVar(name) {
+    if (typeof document === 'undefined' || !document.documentElement) return '';
+    const root = document.documentElement;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        const cs = window.getComputedStyle(root);
+        if (cs && typeof cs.getPropertyValue === 'function') {
+          const val = String(cs.getPropertyValue(name) || '').trim();
+          if (val) return val;
+        }
+      } catch {}
+    }
+    if (root.style && typeof root.style.getPropertyValue === 'function') {
+      try {
+        const inlineVal = String(root.style.getPropertyValue(name) || '').trim();
+        if (inlineVal) return inlineVal;
+      } catch {}
+    }
+    return '';
+  }
+
+  readThemeProbeStyles() {
+    const probe = this.getShadowEl('#hud-theme-probe');
+    if (
+      !probe ||
+      !this.host?.isConnected ||
+      typeof window === 'undefined' ||
+      typeof window.getComputedStyle !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      return window.getComputedStyle(probe) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  evaluateNativeThemeSync(isDark) {
+    if (
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      !CSS.supports('color', 'color-mix(in srgb, #ffffff 50%, #000000)')
+    ) {
+      return false;
+    }
+    const rawBg = this.readRootCssVar('--background');
+    const rawCard = this.readRootCssVar('--onyx-raised') || this.readRootCssVar('--card');
+    if (isDark ? !rawCard : !rawBg && !rawCard) return false;
+
+    const probeCs = this.readThemeProbeStyles();
+    let cardRgba = probeCs ? parseCssColor(probeCs.backgroundColor) : null;
+    if (!cardRgba || cardRgba.a <= 0) {
+      if (!isDark) {
+        const bgFallback = rawBg ? parseCssColor(rawBg) : null;
+        const raisedFallback = rawCard ? parseCssColor(rawCard) : null;
+        if (bgFallback && raisedFallback && bgFallback.a >= 0.98 && raisedFallback.a >= 0.98) {
+          cardRgba = {
+            r: bgFallback.r * 0.9 + raisedFallback.r * 0.1,
+            g: bgFallback.g * 0.9 + raisedFallback.g * 0.1,
+            b: bgFallback.b * 0.9 + raisedFallback.b * 0.1,
+            a: 1,
+          };
+        } else {
+          cardRgba = bgFallback || raisedFallback;
+        }
+      } else {
+        cardRgba = parseCssColor(rawCard);
+      }
+    }
+    if (!cardRgba || cardRgba.a < 0.98) {
+      return false;
+    }
+
+    if (!isDark) {
+      let bgRgba = probeCs ? parseCssColor(probeCs.borderTopColor) : null;
+      if ((!bgRgba || bgRgba.a <= 0) && rawBg) {
+        bgRgba = parseCssColor(rawBg);
+      }
+      if (bgRgba && bgRgba.a > 0) {
+        if (bgRgba.a < 0.98 || perceivedLuminance(bgRgba) < 128) {
+          return false;
+        }
+      } else if (rawBg) {
+        return false;
+      }
+    }
+
+    const lum = perceivedLuminance(cardRgba);
+    if (isDark ? lum >= 128 : lum < 128) {
+      return false;
+    }
+
+    const rawFg = this.readRootCssVar('--foreground');
+    let fgRgba = probeCs ? parseCssColor(probeCs.color) : null;
+    if ((!fgRgba || fgRgba.a <= 0) && rawFg) {
+      fgRgba = parseCssColor(rawFg);
+    }
+    if (rawFg && (!fgRgba || fgRgba.a < 0.7)) {
+      return false;
+    }
+
+    const fallbackFg = isDark
+      ? { r: 244, g: 244, b: 246, a: 1 }
+      : { r: 10, g: 10, b: 12, a: 1 };
+    const resolvedFg = fgRgba && fgRgba.a >= 0.7 ? alphaCompositeColor(fgRgba, cardRgba) : fallbackFg;
+    if (computeContrastRatio(cardRgba, resolvedFg) < 4.0) {
+      return false;
+    }
+
+    const rawSecFg = this.readRootCssVar('--secondary-foreground') || this.readRootCssVar('--muted-foreground');
+    if (rawSecFg) {
+      const secRgba = parseCssColor(rawSecFg);
+      if (secRgba && secRgba.a > 0) {
+        const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
+        if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   computeThemeSignature() {
     if (typeof document === 'undefined') return '';
     const bodyCls = document.body?.className || '';
     const htmlCls = document.documentElement?.className || '';
+    const bodyStyle = document.body?.getAttribute?.('style') || '';
     const htmlStyle = document.documentElement?.getAttribute?.('style') || '';
     const bodyDataTheme = document.body?.getAttribute?.('data-theme') || '';
     const htmlDataTheme = document.documentElement?.getAttribute?.('data-theme') || '';
@@ -904,7 +1279,15 @@ export class HudInstance {
       typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)')?.matches
         ? '1'
         : '0';
-    return `${bodyCls}|${htmlCls}|${htmlStyle}|${bodyDataTheme}|${htmlDataTheme}|${sysDark}`;
+    const rootOnyxRaised = this.readRootCssVar('--onyx-raised');
+    const rootCard = this.readRootCssVar('--card');
+    const rootBg = this.readRootCssVar('--background');
+    const rootFg = this.readRootCssVar('--foreground');
+    const rootSecFg = this.readRootCssVar('--secondary-foreground');
+    const rootMutedFg = this.readRootCssVar('--muted-foreground');
+    const rootCardBorder = this.readRootCssVar('--card-border');
+    const rootBorder = this.readRootCssVar('--border');
+    return `${bodyCls}|${htmlCls}|${bodyStyle}|${htmlStyle}|${bodyDataTheme}|${htmlDataTheme}|${sysDark}|${rootOnyxRaised}|${rootCard}|${rootBg}|${rootFg}|${rootSecFg}|${rootMutedFg}|${rootCardBorder}|${rootBorder}`;
   }
 
   syncTheme() {
@@ -914,35 +1297,49 @@ export class HudInstance {
     const bodyDataTheme = (document.body?.getAttribute?.('data-theme') || '').toLowerCase();
     const htmlDataTheme = (document.documentElement?.getAttribute?.('data-theme') || '').toLowerCase();
 
-    const explicitDark =
+    const bodyExplicitDark = Boolean(
       bodyCls?.contains('theme-dark') ||
       bodyCls?.contains('dark') ||
       bodyCls?.contains('dark-theme') ||
       bodyCls?.contains('vs-dark') ||
-      htmlCls?.contains('dark') ||
-      htmlCls?.contains('theme-dark') ||
-      bodyDataTheme.includes('dark') ||
-      htmlDataTheme.includes('dark');
-
-    const explicitLight =
+      bodyDataTheme.includes('dark')
+    );
+    const bodyExplicitLight = Boolean(
       bodyCls?.contains('theme-light') ||
       bodyCls?.contains('light') ||
       bodyCls?.contains('light-theme') ||
+      bodyDataTheme.includes('light')
+    );
+    const htmlExplicitDark = Boolean(
+      htmlCls?.contains('dark') ||
+      htmlCls?.contains('theme-dark') ||
+      htmlDataTheme.includes('dark')
+    );
+    const htmlExplicitLight = Boolean(
       htmlCls?.contains('light') ||
       htmlCls?.contains('theme-light') ||
-      bodyDataTheme.includes('light') ||
-      htmlDataTheme.includes('light');
+      htmlDataTheme.includes('light')
+    );
 
     let isDark = false;
-    if (explicitDark) {
-      isDark = true;
-    } else if (explicitLight) {
+    // 优先级：body 显式声明 > html 显式声明 > computedStyle (colorScheme/backgroundColor alpha>0.05) > :root 主题变量亮度 > 系统 matchMedia
+    if (bodyExplicitLight && !bodyExplicitDark) {
       isDark = false;
+    } else if (bodyExplicitDark) {
+      isDark = true;
+    } else if (htmlExplicitLight && !htmlExplicitDark) {
+      isDark = false;
+    } else if (htmlExplicitDark) {
+      isDark = true;
     } else {
       let resolvedByComputed = false;
       if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
         try {
-          const csScheme = (window.getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+          const bodyScheme = document.body
+            ? (window.getComputedStyle(document.body).colorScheme || '').toLowerCase()
+            : '';
+          const htmlScheme = (window.getComputedStyle(document.documentElement).colorScheme || '').toLowerCase();
+          const csScheme = bodyScheme === 'dark' || bodyScheme === 'light' ? bodyScheme : htmlScheme;
           if (csScheme === 'dark') {
             isDark = true;
             resolvedByComputed = true;
@@ -951,16 +1348,39 @@ export class HudInstance {
             resolvedByComputed = true;
           } else if (document.body) {
             const bg = window.getComputedStyle(document.body).backgroundColor || '';
-            const rgb = bg.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+            const rgb = bg.match(
+              /rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*(\d*\.?\d+))?/i
+            );
             if (rgb) {
-              const lum = 0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3]);
-              if (lum > 0 || !bg.includes('0, 0, 0, 0')) {
+              const alpha = rgb[4] !== undefined ? Number(rgb[4]) : 1;
+              if (Number.isFinite(alpha) && alpha > 0.05) {
+                const lum = 0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3]);
                 isDark = lum < 128;
                 resolvedByComputed = true;
               }
             }
           }
         } catch {}
+      }
+      if (!resolvedByComputed) {
+        const probeCs = this.readThemeProbeStyles();
+        let probeBg = null;
+        if (probeCs) {
+          for (const candidate of [probeCs.borderTopColor, probeCs.borderColor, probeCs.backgroundColor]) {
+            const parsed = parseCssColor(candidate);
+            if (parsed && parsed.a >= 0.98) {
+              probeBg = parsed;
+              break;
+            }
+          }
+        }
+        const rootTokenColor =
+          probeBg ||
+          parseCssColor(this.readRootCssVar('--background') || this.readRootCssVar('--card'));
+        if (rootTokenColor && rootTokenColor.a >= 0.98) {
+          isDark = perceivedLuminance(rootTokenColor) < 128;
+          resolvedByComputed = true;
+        }
       }
       if (!resolvedByComputed) {
         isDark = Boolean(
@@ -971,12 +1391,17 @@ export class HudInstance {
     }
 
     this.isDarkTheme = isDark;
-    if (isDark) {
-      if (this.host.getAttribute('data-theme') !== 'dark') {
-        this.host.setAttribute('data-theme', 'dark');
+    const nextThemeAttr = isDark ? 'dark' : 'light';
+    if (this.host.getAttribute('data-theme') !== nextThemeAttr) {
+      this.host.setAttribute('data-theme', nextThemeAttr);
+    }
+    const useNativeSync = this.evaluateNativeThemeSync(isDark);
+    if (useNativeSync) {
+      if (this.host.getAttribute('data-theme-sync') !== 'native') {
+        this.host.setAttribute('data-theme-sync', 'native');
       }
-    } else if (this.host.hasAttribute('data-theme')) {
-      this.host.removeAttribute('data-theme');
+    } else if (this.host.getAttribute('data-theme-sync') !== null) {
+      this.host.removeAttribute?.('data-theme-sync');
     }
     const meterFillEl = this.getShadowEl('#hud-meter-fill');
     if (meterFillEl && this.lastMetrics?.context?.hasUsageData) {
@@ -1060,7 +1485,24 @@ export class HudInstance {
 
   mount(targetComposer) {
     if (!targetComposer) return;
+    const isRemount = Boolean(this.host || this.shadow);
+    const preservedClocks =
+      this.hasActiveWork &&
+      (this.turnClockAnchor || this.modelClockAnchor || this.toolClockAnchor)
+        ? {
+            turnClockAnchor: this.turnClockAnchor ? { ...this.turnClockAnchor } : null,
+            modelClockAnchor: this.modelClockAnchor ? { ...this.modelClockAnchor } : null,
+            toolClockAnchor: this.toolClockAnchor ? { ...this.toolClockAnchor } : null,
+          }
+        : null;
     this.cleanupListeners();
+    this.activePopoverId = null;
+    this.pinnedPopoverId = null;
+    if (preservedClocks) {
+      this.turnClockAnchor = preservedClocks.turnClockAnchor;
+      this.modelClockAnchor = preservedClocks.modelClockAnchor;
+      this.toolClockAnchor = preservedClocks.toolClockAnchor;
+    }
     this.targetComposer = targetComposer;
 
     const doc = targetComposer.ownerDocument || (typeof document !== 'undefined' ? document : null);
@@ -1091,7 +1533,7 @@ export class HudInstance {
       minWidth: '0',
       height: '24px',
       marginTop: '4px',
-      marginBottom: '0px',
+      marginBottom: '4px',
       pointerEvents: 'none',
       userSelect: 'none',
       transform: 'none',
@@ -1116,6 +1558,7 @@ export class HudInstance {
       targetComposer.parentNode.appendChild(this.host);
     }
     this.hostMountedInDom = Boolean(this.host.isConnected);
+    this.syncTheme();
     this.lastThemeSig = this.computeThemeSignature();
 
     this.syncVerticalCentering();
@@ -1133,6 +1576,9 @@ export class HudInstance {
     this.bindEvents(targetComposer);
     if (this.lastMetrics) {
       this.applyMetricsToDom(this.lastMetrics);
+    }
+    if (isRemount && preservedClocks && this.currentConvId) {
+      this.requestRefresh();
     }
   }
 
@@ -1394,6 +1840,7 @@ export class HudInstance {
           </svg>
         </div>
       </div>
+      <span id="hud-theme-probe" class="hud-theme-probe" aria-hidden="true"></span>
     `;
   }
 
@@ -1619,9 +2066,10 @@ export class HudInstance {
     this.toolClockAnchor = null;
   }
 
-  getLiveClockSeconds(anchor, nowMs = Date.now()) {
+  getLiveClockSeconds(anchor, nowMs = monotonicNowMs()) {
     if (!anchor) return 0;
-    return Math.max(0, anchor.baseSeconds + ((nowMs - anchor.anchorMs) / 1000) * anchor.rate);
+    const deltaSec = Math.max(0, (nowMs - anchor.anchorMs) / 1000);
+    return Math.max(0, anchor.baseSeconds + deltaSec * anchor.rate);
   }
 
   syncSubClock(anchorKey, backendTotal, completedBase, rate, isWorkingNow, nowMs, resumeFloor = 0) {
@@ -1703,7 +2151,7 @@ export class HudInstance {
     return true;
   }
 
-  capPostIdleBackendTurnSec(rawBackendSec, metrics, nowMs = Date.now()) {
+  capPostIdleBackendTurnSec(rawBackendSec, metrics, nowMs = monotonicNowMs()) {
     if (!isRawNumber(rawBackendSec)) return rawBackendSec;
     const s = metrics?.session || {};
     const rawTurns = isRawNumber(s.turns) ? s.turns : 0;
@@ -1731,7 +2179,7 @@ export class HudInstance {
 
   syncTurnClock(metrics, isWorkingNow) {
     const s = metrics?.session || {};
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     const rawBackendSec = isRawNumber(s.currentTurnDurationSeconds) ? Math.max(0, s.currentTurnDurationSeconds) : 0;
     const awaitingNewTurnFlush = isWorkingNow && this.isAwaitingPostIdleNewTurnFlush(metrics);
     const backendSec = isWorkingNow
@@ -1749,7 +2197,7 @@ export class HudInstance {
     if (!isWorkingNow || !this.shadow) {
       if (this.turnClockAnchor) {
         if (!this.turnClockAnchor.awaitingNewTurnFlush) {
-          const liveSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+          const liveSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
           const prevHigh = matchesTurnOrZeroToOne(this.turnHighWaterMark)
             ? this.turnHighWaterMark.seconds
             : 0;
@@ -1820,7 +2268,7 @@ export class HudInstance {
         ...(awaitingNewTurnFlush ? { awaitingNewTurnFlush: true } : {}),
       };
     } else if (turns > this.turnClockAnchor.turns) {
-      const liveSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+      const liveSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
       if (
         (this.turnClockAnchor.turns === 0 && turns === 1 && backendSec < liveSec) ||
         (this.turnClockAnchor.awaitingNewTurnFlush && backendSec <= liveSec + 1.5)
@@ -1839,7 +2287,7 @@ export class HudInstance {
       if (!awaitingNewTurnFlush && this.turnClockAnchor.awaitingNewTurnFlush) {
         delete this.turnClockAnchor.awaitingNewTurnFlush;
       }
-      const liveSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+      const liveSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
       const highFloor =
         !awaitingNewTurnFlush && matchesTurnOrZeroToOne(this.turnHighWaterMark)
           ? this.turnHighWaterMark.seconds
@@ -1859,7 +2307,7 @@ export class HudInstance {
     }
     this.frozenClockSnapshot = null;
     if (!awaitingNewTurnFlush) {
-      const currentLive = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
+      const currentLive = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
       const prevHigh = matchesTurnOrZeroToOne(this.turnHighWaterMark)
         ? this.turnHighWaterMark.seconds
         : 0;
@@ -1922,20 +2370,21 @@ export class HudInstance {
     ) {
       return;
     }
-    const nowMs = Date.now();
+    const nowMs = monotonicNowMs();
     const modelAdvanced = this.updateSubClockDom(this.modelClockAnchor, '#val-model-dur', this.locale, nowMs);
     const toolAdvanced = this.updateSubClockDom(this.toolClockAnchor, '#val-tool-dur', this.locale, nowMs);
     if (modelAdvanced || toolAdvanced) {
       const s = this.lastMetrics?.session || {};
       const rawTurns = isRawNumber(s.turns) ? s.turns : 0;
       const rawSteps = isRawNumber(s.steps) ? s.steps : 0;
+      const sessionCompCount = Math.max(0, Math.floor(Number(s.compactionCount) || 0));
       const liveModel = this.modelClockAnchor ? this.getLiveClockSeconds(this.modelClockAnchor, nowMs) : Number(s.modelDurationSeconds || 0);
       const liveTool = this.toolClockAnchor ? this.getLiveClockSeconds(this.toolClockAnchor, nowMs) : Number(s.toolDurationSeconds || 0);
       const popSession = this.getShadowEl('#hud-popover-session');
       if (popSession) {
         popSession.setAttribute(
           'data-exact-summary',
-          `turns=${rawTurns}; steps=${rawSteps}; modelSec=${liveModel.toFixed(2)}; toolSec=${liveTool.toFixed(2)}; ttftSec=${Number(s.averageTtftSeconds || 0).toFixed(2)}; tps=${Number(s.outputTps || 0).toFixed(2)}`
+          `turns=${rawTurns}; steps=${rawSteps}; modelSec=${liveModel.toFixed(2)}; toolSec=${liveTool.toFixed(2)}; ttftSec=${Number(s.averageTtftSeconds || 0).toFixed(2)}; tps=${Number(s.outputTps || 0).toFixed(2)}; compactions=${sessionCompCount}`
         );
       }
       const baseModelSnap = Number(s.modelDurationSeconds || 0) + Number(s.inFlightModelDurationSeconds || 0);
@@ -1950,22 +2399,26 @@ export class HudInstance {
         })
       );
     }
-    const anchorTurnSec = this.turnClockAnchor.baseSeconds + (nowMs - this.turnClockAnchor.anchorMs) / 1000;
-    const highTurnSec = this.isSameOrMigratedFirstTurn(
+    const anchorTurnSec = this.turnClockAnchor.baseSeconds + Math.max(0, (nowMs - this.turnClockAnchor.anchorMs) / 1000);
+    const hwMatchesAnchor = this.isSameOrMigratedFirstTurn(
       this.turnHighWaterMark,
       this.turnClockAnchor.turns,
       anchorTurnSec
-    )
-      ? this.turnHighWaterMark.seconds
-      : 0;
+    );
+    const highTurnSec = hwMatchesAnchor ? this.turnHighWaterMark.seconds : 0;
     const elapsedSec = Math.max(anchorTurnSec, highTurnSec);
-    if (!this.turnClockAnchor.awaitingNewTurnFlush && highTurnSec > 0 && this.turnHighWaterMark) {
+    if (!this.turnClockAnchor.awaitingNewTurnFlush && hwMatchesAnchor && this.turnHighWaterMark) {
       this.turnHighWaterMark.seconds = Math.max(this.turnHighWaterMark.seconds, elapsedSec);
     }
     const roundedSec = Math.max(0, Math.round(elapsedSec));
     if (roundedSec <= this.turnClockAnchor.lastRenderedSec) return;
     this.turnClockAnchor.lastRenderedSec = roundedSec;
-    this.setTurnDurationText(this.formatCompactTurnDuration(elapsedSec, this.locale));
+    const compactTickDur = this.formatCompactTurnDuration(elapsedSec, this.locale);
+    const tickTurnLabel =
+      this.lastMetrics?.availability === 'remote_unbridged'
+        ? this.t('remoteObservedDur', { dur: compactTickDur })
+        : compactTickDur;
+    this.setTurnDurationText(tickTurnLabel);
     const valTurnDurEl = this.getShadowEl('#val-turn-dur');
     if (valTurnDurEl) {
       const nextCardText = durationText(elapsedSec, this.locale);
@@ -2015,8 +2468,11 @@ export class HudInstance {
     const t = metrics.tokens || {};
     const c = metrics.context || {};
     const b = c.breakdown || {};
+    const isRemoteUnbridged = metrics.availability === 'remote_unbridged';
+    const isRemoteStale = metrics.availability === 'remote_stale';
     const unavailable = metrics.availability === 'unavailable' || metrics.availability === 'loading';
-    const hasContextUsage = !unavailable && c.hasUsageData !== false;
+    const hasTelemetry = !unavailable && !isRemoteUnbridged;
+    const hasContextUsage = hasTelemetry && c.hasUsageData !== false;
 
     const subagentRunning = Boolean(
       metrics.isSubagentRunning ||
@@ -2045,12 +2501,14 @@ export class HudInstance {
     const activeSubagentsBar = formatBarCompactCount(activeSubagents);
     const isWorkingNow = Boolean(this.hasActiveWork || this.isStreaming || this.isSubagentRunning);
     const awaitingNewTurnFlush = isWorkingNow && this.isAwaitingPostIdleNewTurnFlush(metrics);
+    const isFrozenRemoteStale = isRemoteStale && (!this.isStreaming || !metrics.isStreaming);
     const clockActive =
       isWorkingNow &&
       !unavailable &&
+      !isFrozenRemoteStale &&
       (metrics.availability !== 'cached' || Boolean(this.turnClockAnchor));
     this.syncTurnClock(metrics, clockActive);
-    const clockNowMs = Date.now();
+    const clockNowMs = monotonicNowMs();
     const rawBackendTurnSec = isRawNumber(s.currentTurnDurationSeconds)
       ? (isWorkingNow
           ? this.capPostIdleBackendTurnSec(Math.max(0, s.currentTurnDurationSeconds), metrics, clockNowMs)
@@ -2077,6 +2535,7 @@ export class HudInstance {
         frozenTurnSec,
         highWaterCandidate > 0 &&
           (this.turnHighWaterMark?.hasSubagent ||
+            isRemoteUnbridged ||
             (s.turnAborted === true &&
               (rawBackendTurnSec === null ||
                 rawBackendTurnSec <= 0 ||
@@ -2093,7 +2552,7 @@ export class HudInstance {
         : null;
     const liveElapsedSec = clockActive && this.turnClockAnchor
       ? Math.max(
-          this.turnClockAnchor.baseSeconds + (clockNowMs - this.turnClockAnchor.anchorMs) / 1000,
+          this.turnClockAnchor.baseSeconds + Math.max(0, (clockNowMs - this.turnClockAnchor.anchorMs) / 1000),
           hwMatchesRawTurns ? this.turnHighWaterMark.seconds : 0
         )
       : effectiveIdleTurnSec;
@@ -2140,7 +2599,7 @@ export class HudInstance {
       ? this.t('tpsMeasuring')
       : formatRateMetric(s.outputTps, s.outputTpsFormatted, ' tok/s');
 
-    const isSubagentSession = Boolean(this.isSubpane || s.isSubagentTrajectory);
+    const isSubagentSession = Boolean(this.paneKind === 'subagent' || s.isSubagentTrajectory === true);
     if (turnsEl) {
       turnsEl.textContent =
         isSubagentSession && rawTurns === 0 && rawSteps > 0
@@ -2196,13 +2655,13 @@ export class HudInstance {
       rawShortLabel && rawShortLabel !== '—' && rawShortLabel !== 'pending' && rawShortLabel !== 'unknown'
         ? rawShortLabel
         : '';
-    const showMultiModel = !unavailable && Boolean(c.isMultiModel && visibleStages.length > 0 && validShortLabel);
+    const showMultiModel = hasTelemetry && Boolean(c.isMultiModel && visibleStages.length > 0 && validShortLabel);
     const activeStageObj = stages.find((st) => st && st.isActive);
-    const sessionCompCount = unavailable ? 0 : Math.max(0, Math.floor(Number(s.compactionCount) || 0));
+    const sessionCompCount = !hasTelemetry ? 0 : Math.max(0, Math.floor(Number(s.compactionCount) || 0));
     const hasPerModelCompaction =
       isRawNumber(c.activeModelCompactionCount) ||
       stages.some((st) => st && isRawNumber(st.compactionCount));
-    const effectiveModelCompCount = unavailable
+    const effectiveModelCompCount = !hasTelemetry
       ? 0
       : showMultiModel && hasPerModelCompaction
       ? Math.max(
@@ -2321,7 +2780,7 @@ export class HudInstance {
     setTxt('#lbl-ttft-latest', this.t('lblTtftLatest'));
     const latestStepTtftRawFormatted = isZh ? s.latestStepTtftFormatted : s.latestStepTtftFormattedEn;
     const hasLatestStepTtft =
-      !unavailable &&
+      hasTelemetry &&
       isRawNumber(s.latestStepTtftSeconds) &&
       Boolean(latestStepTtftRawFormatted) &&
       latestStepTtftRawFormatted !== '—';
@@ -2331,7 +2790,7 @@ export class HudInstance {
     setTxt('#val-ttft-latest', latestStepTtftText);
     setTxt('#lbl-tps-latest', this.t('lblTpsLatest'));
     const hasLatestStepTps =
-      !unavailable &&
+      hasTelemetry &&
       isRawNumber(s.latestStepOutputTps) &&
       Boolean(s.latestStepOutputTpsFormatted) &&
       s.latestStepOutputTpsFormatted !== '—';
@@ -2359,17 +2818,31 @@ export class HudInstance {
     );
     const statusNoteEl = q('#hud-session-status-note');
     if (statusNoteEl) {
-      if (metrics.availability === 'partial' || metrics.availability === 'cached') {
+      if (isRemoteUnbridged) {
+        statusNoteEl.textContent = this.t('remoteUnbridgedNote');
+        statusNoteEl.removeAttribute('hidden');
+      } else if (
+        metrics.availability === 'partial' ||
+        metrics.availability === 'cached' ||
+        isRemoteStale
+      ) {
         const obsLocale = locale === 'en' ? 'en-US' : 'zh-CN';
-        const obs = metrics.observedAt
-          ? new Date(metrics.observedAt).toLocaleTimeString(obsLocale, {
+        const ts = isRemoteStale
+          ? (metrics.lastSuccessAt ?? metrics.observedAt)
+          : metrics.observedAt;
+        const obs = ts
+          ? new Date(ts).toLocaleTimeString(obsLocale, {
               hour: '2-digit',
               minute: '2-digit',
               second: '2-digit',
               hour12: false,
             })
           : '';
-        const baseNote = metrics.availability === 'cached' ? this.t('noteCached') : this.t('notePartial');
+        const baseNote = isRemoteStale
+          ? this.t('remoteStaleNote')
+          : metrics.availability === 'cached'
+          ? this.t('noteCached')
+          : this.t('notePartial');
         const timePart = obs ? this.t('noteTimeParen', { time: obs }) : '';
         statusNoteEl.textContent = `${baseNote}${timePart}`;
         statusNoteEl.removeAttribute('hidden');
@@ -2455,7 +2928,7 @@ export class HudInstance {
     }
 
     const formatUsdDisplay = (usd, formatted) => {
-      if (unavailable || formatted === '—') return '—';
+      if (!hasTelemetry || formatted === '—') return '—';
       if (isRawNumber(usd)) return compactUsd(usd);
       if (typeof formatted === 'string') {
         const trimmed = formatted.trim();
@@ -2487,13 +2960,13 @@ export class HudInstance {
     const activeRole = activeStageObj?.role;
     const hasActiveRole = activeRole === 'planner' || activeRole === 'executor';
     let popCtxPrefixText = this.t('popCtxPrefix');
-    if (!unavailable && (showMultiModel || hasActiveRole) && validShortLabel) {
+    if (hasTelemetry && (showMultiModel || hasActiveRole) && validShortLabel) {
       popCtxPrefixText = this.t('popCtxPrefixWithModel', { model: validShortLabel });
     }
     setTxt('#pop-ctx-prefix', popCtxPrefixText);
     const popRoleEl = q('#pop-ctx-role');
     if (popRoleEl) {
-      if (!unavailable && validShortLabel && (activeRole === 'planner' || activeRole === 'executor')) {
+      if (hasTelemetry && validShortLabel && (activeRole === 'planner' || activeRole === 'executor')) {
         popRoleEl.textContent =
           activeRole === 'planner' ? this.t('stageRolePlannerBadge') : this.t('stageRoleExecutorBadge');
         popRoleEl.className = `hud-role-badge is-role-${activeRole}`;
@@ -2684,6 +3157,42 @@ export class HudInstance {
       this.renderModelStagesList(stagesListEl, [], isDark);
       modelRow?.removeAttribute('hidden');
       for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-peak']) setTxt(sel, '—');
+    } else if (isRemoteUnbridged) {
+      const cleanHost = typeof metrics.remoteHostLabel === 'string' ? metrics.remoteHostLabel.trim() : '';
+      const hostLabel = cleanHost
+        ? this.t('remoteHostBadge', { host: cleanHost })
+        : this.t('remoteHostFallback');
+      const observedSec =
+        isWorkingNow || (liveElapsedSec !== null && liveElapsedSec > 0)
+          ? Math.max(0, Number(liveElapsedSec || 0))
+          : 0;
+      const hasObservedDur = isWorkingNow || observedSec > 0;
+      const durText = hasObservedDur
+        ? this.t('remoteObservedDur', { dur: this.formatCompactTurnDuration(observedSec, locale) })
+        : this.t('statusRemoteUnbridged');
+      const sep = locale === 'en' ? ': ' : '：';
+      if (capSession) {
+        capSession.setAttribute('aria-label', `${this.t('capsuleSessionLabel')}${sep}${hostLabel} · ${durText}`);
+      }
+      if (capTokens) {
+        capTokens.setAttribute('aria-label', `${this.t('capsuleTokensLabel')}${sep}${this.t('dataUnavailableAria')}`);
+      }
+      if (capContext) {
+        capContext.setAttribute('aria-label', `${this.t('capsuleContextLabel')}${sep}${this.t('dataUnavailableAria')}`);
+      }
+      setTxt('#hud-txt-session .hud-turns', `${hostLabel} `);
+      this.setTurnDurationText(durText, true);
+      setTxt('#hud-txt-session .hud-speed', '');
+      q('#val-tps-latest')?.removeAttribute('hidden');
+      ctxCapsule?.classList?.remove('has-model-tag');
+      modelTagEl?.setAttribute('hidden', '');
+      setElText(modelFullEl, '');
+      setElText(modelShortEl, '');
+      stagesWrapEl?.setAttribute('hidden', '');
+      this.renderModelStagesList(stagesListEl, [], isDark);
+      modelRow?.removeAttribute('hidden');
+      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-peak']) setTxt(sel, '—');
+      setTxt('#val-turn-dur', hasObservedDur ? durationText(observedSec, locale) : '—');
     }
     if (this.activePopoverId) this.repositionActivePopover(false);
   }
@@ -2878,6 +3387,16 @@ export class HudInstance {
 
     if (win && typeof win.addEventListener === 'function') {
       win.addEventListener('resize', () => this.handleWindowResize(), { signal });
+      win.addEventListener(
+        'scroll',
+        (e) => {
+          if (!this.activePopoverId) return;
+          const path = typeof e?.composedPath === 'function' ? e.composedPath() : [];
+          if (this.host && path.includes(this.host)) return;
+          this.repositionActivePopover(false);
+        },
+        { signal, passive: true, capture: true }
+      );
       win.addEventListener('pointerdown', (e) => this.handleGlobalPointerDown(e), {
         signal,
         passive: true,
@@ -2984,7 +3503,7 @@ export class HudInstance {
       try {
         this.resizeObserver.observe(targetComposer);
         const convPane = targetComposer.closest?.(
-          '[data-testid="conversation-view"], [data-media-drop-scope="subpane"]'
+          '[data-testid="conversation-view"], [data-media-drop-scope="subpane"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-content"]'
         );
         if (convPane && convPane !== targetComposer) {
           this.resizeObserver.observe(convPane);
@@ -3121,6 +3640,11 @@ export class HudInstance {
 
   showPopover(id) {
     if (!this.shadow) return;
+    if (this.onPopoverOpen) {
+      try {
+        this.onPopoverOpen(this.paneSlotId);
+      } catch {}
+    }
     this.activePopoverId = id;
     const capsules = this.getShadowCapsules();
     capsules.forEach((cap) => {
@@ -3262,4 +3786,4 @@ export class HudInstance {
   }
 }
 
-globalThis.__GRAVITYBOX_HUD_INSTANCE__ = { HudInstance };
+globalThis.__GRAVITYBOX_HUD_INSTANCE__ = { HudInstance, parseCssColor, computeContrastRatio };

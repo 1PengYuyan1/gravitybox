@@ -43,9 +43,10 @@ function seededQuota(nowMs, { percentage = 80, gemini = true, claude = false } =
 // ---------- C02：投影函数边界 ----------
 
 test('C02: projectAccountForIpc 去 token 且保留原生所需字段', async () => {
+  const nowMs = Date.now();
   const account = {
     id: 'acc-1', email: 'a@example.test', name: 'A', token: { access_token: 'SECRET_A', refresh_token: 'SECRET_R', id_token: 'SECRET_I' },
-    quota: seededQuota(Date.now()), subscription_tier: 'PRO', quota_refresh_error: null,
+    quota: seededQuota(nowMs), subscription_tier: 'PRO', quota_refresh_error: null,
     quota_last_updated: 123, disabled: false, protected_models: [], validation_blocked: false,
     created_at: 1, last_used: 2, custom_label: null,
   };
@@ -59,7 +60,7 @@ test('C02: projectAccountForIpc 去 token 且保留原生所需字段', async ()
     assert.ok(key in projected, `投影必须保留 ${key}`);
   }
   assert.equal(projected.subscription_tier, 'PRO');
-  assert.equal(projected.quota.last_updated, Math.floor(Date.now() / 1000));
+  assert.equal(projected.quota.last_updated, Math.floor(nowMs / 1000));
   assert.equal(projectAccountForIpc(null), null);
   void root;
 });
@@ -81,7 +82,11 @@ async function accountFile(dir, id) {
 
 // ---------- D02 删除复活 ----------
 
-test('D02: 账号删除受阻保留原文件与恢复日志，权限恢复后完整对账', async () => {
+test('D02: 账号删除受阻保留原文件与恢复日志，权限恢复后完整对账', async t => {
+  if (process.platform === 'win32') {
+    t.skip('Windows NTFS ignores POSIX chmod(0o500) directory unlink blocking');
+    return;
+  }
   const dir = await sandbox('gb-p2-delete-fail-');
   const accountsDir = join(dir, 'accounts');
   try {
@@ -155,12 +160,25 @@ test('D04: 刷新途中取消 → 不落盘 token/配额/错误，也不继续�
     const mgr = new AccountsManager(dir);
     const first = await mgr.upsertAccount({ email: 'first@example.test', refreshToken: 'tok-first', accessToken: 'access-first', expiresIn: 3600 });
     const second = await mgr.upsertAccount({ email: 'second@example.test', refreshToken: 'tok-second', accessToken: 'access-second', expiresIn: 3600 });
+    await mgr.setCurrentAccount(first.id);
     const beforeFirst = await accountFile(dir, first.id);
     const beforeSecond = await accountFile(dir, second.id);
     const controller = new AbortController();
+    let probeCalls = 0;
+    mgr.probeLiveLanguageServer = async () => {
+      probeCalls++;
+      if (probeCalls >= 2) {
+        controller.abort();
+        throw new DOMException('aborted', 'AbortError');
+      }
+      return {
+        email: first.email,
+        tier: 'PRO',
+        quota: mgr.fuseQuota({ models: { 'gemini-test': { quotaInfo: { remainingFraction: 0.8 } } } }, { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.8 }] }] }),
+      };
+    };
     const mockFetch = async () => {
-      controller.abort();
-      throw new DOMException('aborted', 'AbortError');
+      throw new Error('unexpected network');
     };
     await assert.rejects(mgr.refreshAllQuotas(mockFetch, { signal: controller.signal }));
     assert.equal(await accountFile(dir, first.id), beforeFirst, '取消后不得写第一个账号文件');
@@ -276,20 +294,16 @@ test('删除事务中断后按原日志前进恢复；外部修改阻断且保�
   assert.equal(await readFile(b,'utf8'),'external-change'); await access(journal);
 });
 
-test('账号移除保留可恢复材料，文件、索引与墓碑一致，不能重新同步复活', async t => {
+test('账号移除不新建留档且清理历史 accounts-removed，文件、索引与墓碑一致且不能重新同步复活', async t => {
   const dir=await fixture(t), manager=new AccountsManager(dir);
   const account=await manager.upsertAccount({email:'remove@example.invalid',refreshToken:'synthetic-refresh',accessToken:'synthetic-access'});
+  await mkdir(join(dir, 'accounts-removed'), { recursive: true });
+  await writeFile(join(dir, 'accounts-removed', `${account.id}-12345.json`), JSON.stringify({ schema: 1, account: { id: account.id, email: account.email } }));
   await manager.deleteAccount(account.id);
   assert.equal(await manager.getAccount(account.id),null);
   assert.equal((await manager.loadIndex()).accounts.length,0);
   assert.equal(JSON.parse(await readFile(join(dir,'accounts-deleted.json'),'utf8'))[0].id,account.id);
-  const {readdir}=await import('node:fs/promises');const copies=await readdir(join(dir,'accounts-removed'));
-  assert.equal(copies.length,1);
-  const saved=JSON.parse(await readFile(join(dir,'accounts-removed',copies[0]),'utf8'));
-  assert.equal(saved.account.email,account.email);
-  assert.equal(saved.account.token.redacted,true);
-  assert.equal('refresh_token' in saved.account.token,false);
-  assert.equal('access_token' in saved.account.token,false);
+  await assert.rejects(access(join(dir,'accounts-removed')));
 });
 
 test('读取损坏账号明确失败，原件及索引不被当作不存在清掉', async t => {
@@ -299,6 +313,41 @@ test('读取损坏账号明确失败，原件及索引不被当作不存在清�
   await assert.rejects(manager.getAccount(account.id),/格式损坏/);
   assert.equal(await readFile(file,'utf8'),'{broken');
   assert.equal((await manager.loadIndex()).accounts[0].id,account.id);
+});
+
+test('P1-39 & P1-41: 损坏账号文件可正常删除且不写留档；decodeTopicRow 遇到前置非 field 1 字段仍能前向兼容解码', async t => {
+  const dir = await fixture(t);
+  const manager = new AccountsManager(dir);
+  const account = await manager.upsertAccount({ email: 'corrupt-del@example.invalid', refreshToken: 'synthetic-refresh' });
+  const file = join(dir, 'accounts', `${account.id}.json`);
+  await writeFile(file, '{broken-json');
+
+  // 损坏的账号文件删除时不得因 JSON.parse 抛 SyntaxError 而卡死
+  const deleted = await manager.deleteAccount(account.id);
+  assert.equal(deleted, true);
+  assert.equal((await manager.loadIndex()).accounts.length, 0);
+  await assert.rejects(access(join(dir, 'accounts-removed')));
+
+  // P1-41: decodeTopicRow 面对前置 wire type 0 / 1 / 5 / 2 (非 field 1) 字段仍能跳过并提取目标 sentinel
+  const { decodeTopicRow } = await import('../dist/account-state.js');
+  const { ProtobufWriter } = await import('../dist/protobuf.js');
+  const targetPayload = Buffer.from('forward-compat-payload', 'utf8');
+  const rowMsg = ProtobufWriter.encodeString(1, targetPayload.toString('base64'));
+  const targetEntry = ProtobufWriter.encodeLengthDelimited(
+    1,
+    Buffer.concat([ProtobufWriter.encodeString(1, 'oauthTokenInfoSentinelKey'), ProtobufWriter.encodeLengthDelimited(2, rowMsg)])
+  );
+  // 构造前置未知字段：field 2 varint (tag 16), field 3 fixed64 (tag 25), field 4 fixed32 (tag 37), field 5 length-delimited (tag 42)
+  const leadingUnknown = Buffer.concat([
+    ProtobufWriter.encodeVarintField(2, 42),
+    Buffer.from([25, 1, 2, 3, 4, 5, 6, 7, 8]),
+    Buffer.from([37, 1, 2, 3, 4]),
+    ProtobufWriter.encodeString(5, 'ignored-other-field'),
+  ]);
+  const combinedB64 = Buffer.concat([leadingUnknown, targetEntry]).toString('base64');
+  const decoded = decodeTopicRow(combinedB64, 'oauthTokenInfoSentinelKey');
+  assert.ok(decoded, 'decodeTopicRow 必须跳过前置非 field 1 字段并解出目标载荷');
+  assert.equal(decoded.toString('utf8'), 'forward-compat-payload');
 });
 });
 
@@ -950,15 +999,22 @@ test('v1.1.3 Issue #20: JSON 批量导入、嵌套 token 解析、过期时间�
     current_account_id: 'idx-1',
   }));
 
-  // 3. 构造符号链接（必须被安全护栏跳过）
+  // 3. 构造符号链接（必须被安全护栏跳过；Windows 非提权无法创建文件 symlink 时不中断后续闭环验证）
   const symlinkPath = join(srcDir, 'symlink-account.json');
-  await fs.promises.symlink(externalCollisionFile, symlinkPath);
+  let createdSymlink = false;
+  try {
+    await fs.promises.symlink(externalCollisionFile, symlinkPath);
+    createdSymlink = true;
+  } catch (err) {
+    if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+  }
 
-  const importRes = await mgr.importAccountsFromJson([externalCollisionFile, batchFolder, symlinkPath]);
+  const importTargets = createdSymlink ? [externalCollisionFile, batchFolder, symlinkPath] : [externalCollisionFile, batchFolder];
+  const importRes = await mgr.importAccountsFromJson(importTargets);
   assert.equal(importRes.imported, 2, '应成功导入 2 个新账号');
   assert.equal(importRes.updated, 0, '外部 ID 碰撞不得覆盖已有不同邮箱账号');
   assert.equal(importRes.expiredWithoutRefreshConfig, 1, '应准确统计已过期且未配置后台刷新凭据的账号数量');
-  assert.ok(importRes.skipped.length >= 3, '损坏文件、缺 refresh_token 记录与符号链接均应计入 skipped');
+  assert.ok(importRes.skipped.length >= (createdSymlink ? 3 : 2), '损坏文件、缺 refresh_token 记录与符号链接均应计入 skipped');
   const importResText = JSON.stringify(importRes);
   assert.ok(!importResText.includes('1//refresh-'), '导入汇总结果严禁包含任何 refresh_token');
   assert.ok(!importResText.includes('ya29.'), '导入汇总结果严禁包含任何 access_token');
@@ -1001,7 +1057,9 @@ test('v1.1.3 Issue #20: JSON 批量导入、嵌套 token 解析、过期时间�
   assert.ok(!JSON.stringify(exportRes).includes('1//refresh-'), '导出 IPC 返回值不得包含凭据');
 
   const st = await fs.promises.lstat(backupPath);
-  assert.equal(st.mode & 0o777, 0o600, '导出的备份文件权限必须严格为 0600');
+  if (process.platform !== 'win32') {
+    assert.equal(st.mode & 0o777, 0o600, '导出的备份文件权限必须严格为 0600');
+  }
   const rawBackup = JSON.parse(await readFile(backupPath, 'utf8'));
   assert.equal(rawBackup.schema, 'gravitybox.accounts.backup');
   assert.equal(rawBackup.version, '1.0');
@@ -1046,6 +1104,155 @@ test('v1.1.3 Issue #20: JSON 批量导入、嵌套 token 解析、过期时间�
     /有效|路径|path/i,
     '导出绝不允许覆写 stateDir 内部受管文件'
   );
+});
+
+test('删号同步静默清理命中的切号恢复快照，并保护未完成事务与无关账号快照', async t => {
+  const rootDir = await mkdtemp(join(tmpdir(), 'gb-purge-recovery-'));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+  const stateDir = join(rootDir, 'state');
+  const profileDir = join(rootDir, 'profile');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(profileDir, { recursive: true });
+
+  const mgr = new AccountsManager(stateDir);
+  const service = new AccountSwitchService(mgr, {
+    stateDir,
+    profile: profileDir,
+    isRunning: async () => false,
+  });
+  const journalPath = join(stateDir, 'account-switch-journal-stable.json');
+  const rollbackPath = `${journalPath}.rollback.json`;
+  const completedJournal = {
+    version: 1,
+    status: 'complete',
+    at: new Date().toISOString(),
+    before: {
+      'antigravityUnifiedStateSync.userStatus': Buffer.from('{"email":"victim@example.invalid"}', 'utf8').toString('base64'),
+    },
+    after: {},
+    files: [
+      {
+        path: join(stateDir, 'accounts.json'),
+        before: JSON.stringify({
+          current_account_id: 'acc-victim',
+          accounts: [
+            { id: 'acc-victim', email: 'victim@example.invalid' },
+            { id: 'acc-active', email: 'active@example.invalid' },
+            { id: 'acc-other', email: 'other@example.invalid' },
+          ],
+        }),
+        after: JSON.stringify({
+          current_account_id: 'acc-active',
+          accounts: [
+            { id: 'acc-victim', email: 'victim@example.invalid' },
+            { id: 'acc-active', email: 'active@example.invalid' },
+            { id: 'acc-other', email: 'other@example.invalid' },
+          ],
+        }),
+      },
+    ],
+    cliSnapshots: [
+      { path: join(rootDir, 'cli.json'), existedBefore: true, before: '{"refresh_token":"1//victim-cli-secret","email":"victim@example.invalid"}', afterEmail: 'active@example.invalid' },
+    ],
+    keychainBefore: JSON.stringify({ refresh_token: '1//victim-keychain-secret', email: 'victim@example.invalid' }),
+    keychainAfter: '[REDACTED]',
+  };
+  await writeFile(journalPath, JSON.stringify(completedJournal, null, 2));
+
+  // 1) 无关账号 acc-other 即使出现在 accounts.json 列表里也不误清 A<->B 的恢复快照
+  const unrelatedRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-other', email: 'other@example.invalid' });
+  assert.deepEqual(unrelatedRes, { cleared: false, reason: 'unmatched' });
+  assert.equal(JSON.parse(await readFile(journalPath, 'utf8')).status, 'complete');
+
+  // 2) 若存在未完成回滚文件 .rollback.json，绝不擅自清除
+  await writeFile(rollbackPath, JSON.stringify({ version: 1, phase: 'prepared' }));
+  const rollbackPendingRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-victim', email: 'victim@example.invalid' });
+  assert.deepEqual(rollbackPendingRes, { cleared: false, reason: 'rollback_pending' });
+  await rm(rollbackPath);
+
+  // 3) 若 journal 本身处于非稳态（如 prepared），也保持不动
+  await writeFile(journalPath, JSON.stringify({ ...completedJournal, status: 'prepared' }, null, 2));
+  const pendingRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-victim', email: 'victim@example.invalid' });
+  assert.deepEqual(pendingRes, { cleared: false, reason: 'pending' });
+
+  // 4) 恢复为 complete 状态，删除命中账号后应静默清空所有凭据与快照引用
+  await writeFile(journalPath, JSON.stringify(completedJournal, null, 2));
+  const purgedRes = await service.purgeRecoveryForDeletedAccount({ id: 'acc-victim', email: 'victim@example.invalid' });
+  assert.deepEqual(purgedRes, { cleared: true, reason: 'cleared' });
+  const clearedRaw = await readFile(journalPath, 'utf8');
+  const cleared = JSON.parse(clearedRaw);
+  assert.equal(cleared.status, 'cleared');
+  assert.deepEqual(cleared.before, {});
+  assert.deepEqual(cleared.after, {});
+  assert.deepEqual(cleared.files, []);
+  assert.deepEqual(cleared.cliSnapshots, []);
+  assert.equal(cleared.keychainBefore, null);
+  assert.equal(clearedRaw.includes('victim@example.invalid'), false);
+  assert.equal(clearedRaw.includes('victim-keychain-secret'), false);
+  assert.equal(clearedRaw.includes('victim-cli-secret'), false);
+  assert.equal((await service.recoveryInfo()).available, false);
+
+  // 5) 真实 state.vscdb 双层 Base64 + Protobuf userStatus 行（不依赖 accounts.json id 命中）
+  const { replaceTopicRow } = await import('../dist/account-state.js');
+  const { encodeKeychainOauthPayload } = await import('../dist/account-keychain.js');
+  const { ProtobufWriter } = await import('../dist/protobuf.js');
+  const realUserStatus = replaceTopicRow(
+    undefined,
+    'userStatusSentinelKey',
+    Buffer.concat([ProtobufWriter.encodeString(3, 'Victim'), ProtobufWriter.encodeString(7, 'victim@example.invalid')]),
+  );
+  const userStatusOnlyJournal = {
+    version: 1,
+    status: 'complete',
+    at: new Date().toISOString(),
+    before: {
+      'antigravityUnifiedStateSync.userStatus': realUserStatus,
+    },
+    after: {},
+    files: [],
+    cliSnapshots: [],
+    keychainBefore: null,
+    keychainAfter: '[REDACTED]',
+  };
+  await writeFile(journalPath, JSON.stringify(userStatusOnlyJournal, null, 2));
+  assert.deepEqual(
+    await service.purgeRecoveryForDeletedAccount({ id: 'acc-recreated', email: 'other@example.invalid' }),
+    { cleared: false, reason: 'unmatched' },
+  );
+  assert.deepEqual(
+    await service.purgeRecoveryForDeletedAccount({ id: 'acc-recreated', email: 'victim@example.invalid' }),
+    { cleared: true, reason: 'cleared' },
+  );
+  assert.equal(JSON.parse(await readFile(journalPath, 'utf8')).status, 'cleared');
+
+  // 6) 真实 macOS go-keyring-base64:<b64> keychainBefore（不依赖 accounts.json id 命中）
+  const macKeychainPayload = encodeKeychainOauthPayload(
+    {
+      email: 'victim@example.invalid',
+      token: { access_token: 'ya29.victim', refresh_token: '1//victim-rt', expiry_timestamp: 1700000000 },
+    },
+    'go-keyring-base64',
+  );
+  const keychainOnlyJournal = {
+    version: 1,
+    status: 'complete',
+    at: new Date().toISOString(),
+    before: {},
+    after: {},
+    files: [],
+    cliSnapshots: [],
+    keychainBefore: macKeychainPayload,
+    keychainAfter: '[REDACTED]',
+  };
+  await writeFile(journalPath, JSON.stringify(keychainOnlyJournal, null, 2));
+  assert.deepEqual(
+    await service.purgeRecoveryForDeletedAccount({ id: 'acc-recreated', email: 'victim@example.invalid' }),
+    { cleared: true, reason: 'cleared' },
+  );
+  const clearedKeychainRaw = await readFile(journalPath, 'utf8');
+  assert.equal(JSON.parse(clearedKeychainRaw).status, 'cleared');
+  assert.equal(clearedKeychainRaw.includes('victim'), false);
+  assert.equal(clearedKeychainRaw.includes('1//victim-rt'), false);
 });
 });
 

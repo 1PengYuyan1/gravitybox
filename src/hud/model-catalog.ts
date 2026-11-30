@@ -1,4 +1,8 @@
-import { normalizeModelId } from '../model-identity.js';
+import {
+  normalizeModelId,
+  THINKING_EFFORT_DISPLAY_TOKENS,
+  THINKING_EFFORT_SUFFIX_TOKENS,
+} from '../model-identity.js';
 import {
   getEffectiveModelPriceAlias,
   getRemoteModelSpec,
@@ -26,8 +30,10 @@ export interface ModelCapacitySpec {
 /**
  * Antigravity 标准上下文压缩阈值 (对齐 assets/model-catalog.json <=200K 标准上下文基准)
  */
-const HUD_CAPACITY_SUFFIX_RE =
-  /(?:-(?:tiered|extra-high|extra-low|xhigh|extra|high|medium|low|minimal|thinking|max|latest))+$/i;
+const HUD_CAPACITY_SUFFIX_RE = new RegExp(
+  `(?:-(?:tiered|${THINKING_EFFORT_SUFFIX_TOKENS}|latest))+$`,
+  'i',
+);
 
 export const DEFAULT_CONTEXT_CAPACITY_TOKENS = 200_000;
 
@@ -130,7 +136,7 @@ function autoFormatDynamicModelName(normalizedId: string): string | null {
     return `Gemini ${ver} ${code}${suffix}`;
   }
   const claudeMatch = normalizedId.match(
-    /^claude-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|extra|tiered|fast|batch|exp)[a-z]{3,16})-(\d+)-(\d+)$/i
+    /^claude-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|xlow|extrahigh|extralow|extra|tiered|fast|batch|exp)[a-z]{3,16})-(\d+)-(\d+)$/i
   );
   if (claudeMatch) {
     const tier = claudeMatch[1]!.charAt(0).toUpperCase() + claudeMatch[1]!.slice(1).toLowerCase();
@@ -150,8 +156,14 @@ function autoFormatDynamicModelName(normalizedId: string): string | null {
   return null;
 }
 
-const EFFORT_PAREN_RE = /[（(]\s*(?:Extra\s+High|Extra\s+Low|XHigh|Extra|High|Medium|Low|Minimal|Max|Thinking|高|中|低|思考)\s*[）)]/gi;
-const EFFORT_TRAIL_RE = /\s+(?:Extra\s+High|Extra\s+Low|XHigh|Extra|High|Medium|Low|Minimal|Max|Thinking)\b.*$/i;
+const EFFORT_PAREN_RE = new RegExp(
+  `[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS}|高|中|低|思考)\\s*[）)]`,
+  'gi',
+);
+const EFFORT_TRAIL_RE = new RegExp(
+  `\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\b.*$`,
+  'i',
+);
 const UNKNOWN_MODEL_LABELS = new Set(['未知模型', 'Unknown Model']);
 
 function isUnknownResolvedLabel(value: string | null | undefined): boolean {

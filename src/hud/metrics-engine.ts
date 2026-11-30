@@ -35,10 +35,15 @@ import { resolveDatabaseModelFullName } from '../usage-types.js';
 import { runHudDbScanInWorker, runSummariesLookupInWorker } from '../sqlite-read.js';
 import type { HudWorkerRawStepRow } from '../sqlite-worker.js';
 import { decodeVarint64, skipProtobufField } from '../protobuf.js';
+import {
+  CORTEX_STEP_STATUS,
+  ACTIVE_STEP_STATUSES,
+  RUNNING_SUBAGENT_STEP_STATUSES,
+  TERMINAL_ABORTED_STEP_STATUSES,
+  TERMINAL_INACTIVE_STEP_STATUSES,
+} from './cortex-status.js';
 
 const UUID_REGEX_GLOBAL = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-const ACTIVE_STEP_STATUSES = new Set([1, 2, 8, 9]);
-const RUNNING_SUBAGENT_STEP_STATUSES = new Set([1, 2, 8]);
 const TRANSPARENT_HANDOFF_STEP_TYPES = new Set([81, 98, 99, 101, 102, 104]);
 
 function findLastSubstantiveStep<T extends { stepType?: number; step_type?: number }>(
@@ -68,6 +73,7 @@ function isWaitingSubagentToolName(toolCallName: string | undefined): boolean {
   return SUBAGENT_WAITING_TOOL_NAMES.has(toolCallName.trim().toLowerCase());
 }
 const MAX_CACHED_CONVERSATIONS = 128;
+const MAX_TERMINAL_CHILD_CACHE_ENTRIES = 512;
 const ACTIVE_DB_RECENCY_MS = 60 * 60 * 1000;
 const TURN_STEP_HANDOFF_GRACE_SEC = 600;
 const INLINE_BLOB_LIMIT_BYTES = 65_536;
@@ -873,6 +879,63 @@ export function parseExecutorMetadataBlob(
   return out;
 }
 
+const MAX_HISTORICAL_EXECUTOR_ITEMS = 32;
+
+export function mergeExecutorMetadataHistory(
+  latest: ParsedExecutorMetadata,
+  previous: ParsedExecutorMetadata | undefined,
+  rows: ReadonlyArray<ParsedExecutorMetadata>
+): ParsedExecutorMetadata {
+  const planEnumSet = new Set<number>();
+  const plannerNameSet = new Set<string>();
+  const execEnumSet = new Set<number>();
+
+  const pushPlanEnum = (val: unknown) => {
+    if (isPositiveSafeInt(val) && !planEnumSet.has(val) && planEnumSet.size < MAX_HISTORICAL_EXECUTOR_ITEMS) {
+      planEnumSet.add(val);
+    }
+  };
+  const pushPlannerName = (val: unknown) => {
+    const trimmed = typeof val === 'string' ? val.trim() : '';
+    if (trimmed && !plannerNameSet.has(trimmed) && plannerNameSet.size < MAX_HISTORICAL_EXECUTOR_ITEMS) {
+      plannerNameSet.add(trimmed);
+    }
+  };
+  const pushExecEnum = (val: unknown) => {
+    if (isPositiveSafeInt(val) && !execEnumSet.has(val) && execEnumSet.size < MAX_HISTORICAL_EXECUTOR_ITEMS) {
+      execEnumSet.add(val);
+    }
+  };
+
+  if (previous) {
+    for (const v of previous.historicalPlanModelEnums ?? []) pushPlanEnum(v);
+    for (const v of previous.historicalPlannerModelNames ?? []) pushPlannerName(v);
+    for (const v of previous.historicalExecutionModelEnums ?? []) pushExecEnum(v);
+  }
+
+  const ingestRow = (row: ParsedExecutorMetadata) => {
+    const plan = row.planModelEnum;
+    const exec = row.executionModelEnum;
+    if (isPositiveSafeInt(plan) && isPositiveSafeInt(exec) && plan !== exec) {
+      pushPlanEnum(plan);
+      pushPlannerName(row.plannerModelName);
+    }
+    if (isPositiveSafeInt(exec)) {
+      pushExecEnum(exec);
+    }
+  };
+
+  for (const row of rows) ingestRow(row);
+  ingestRow(latest);
+
+  return {
+    ...latest,
+    ...(planEnumSet.size > 0 ? { historicalPlanModelEnums: [...planEnumSet] } : {}),
+    ...(plannerNameSet.size > 0 ? { historicalPlannerModelNames: [...plannerNameSet] } : {}),
+    ...(execEnumSet.size > 0 ? { historicalExecutionModelEnums: [...execEnumSet] } : {}),
+  };
+}
+
 /**
  * 有效输出速度：只对匹配的 Token 与完整正耗时计算，保留未舍入结果。
  */
@@ -958,6 +1021,9 @@ export interface ComputeHudMetricsInput {
   totalStepsOverride?: number;
   allowDbActiveStepInference?: boolean;
   isSubagentTrajectory?: boolean;
+  isBtwTrajectory?: boolean;
+  inheritedContextStep?: ComputeHudMetricsInput['steps'][number];
+  inheritedGenMetadata?: ParsedGenMetadata;
   modelId?: string;
   modelCapacity?: number;
   pricingTable?: Record<string, ApiPricingEntry>;
@@ -1003,8 +1069,6 @@ export interface ComputeHudMetricsInput {
 
 const NON_TOOL_STEP_TYPES = new Set([0, 1, 2, 14, 15, 23, 81, 98, 99, 101, 102, 104]);
 
-const TERMINAL_INACTIVE_STEP_STATUSES = new Set([3, 4, 6, 7]);
-
 function validSeconds(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
@@ -1028,11 +1092,16 @@ function isStepCompleted(step: ComputeHudMetricsInput['steps'][number]): boolean
 function isStepActiveNow(
   step: ComputeHudMetricsInput['steps'][number],
   isStreaming: boolean,
-  allowActiveInference: boolean
+  allowActiveInference: boolean,
+  options?: { allowWaitingStatus?: boolean }
 ): boolean {
   if (isStepCompleted(step)) return false;
-  const rawStatus = step.status ?? 3;
-  if (TERMINAL_INACTIVE_STEP_STATUSES.has(rawStatus) || rawStatus === 5) return false;
+  if (isWaitingSubagentToolName(step.toolCallName)) return false;
+  const rawStatus = step.status ?? CORTEX_STEP_STATUS.DONE;
+  if (TERMINAL_INACTIVE_STEP_STATUSES.has(rawStatus) || rawStatus === CORTEX_STEP_STATUS.UNSPECIFIED) return false;
+  if (rawStatus === CORTEX_STEP_STATUS.WAITING) {
+    return Boolean(options?.allowWaitingStatus && isStreaming);
+  }
   if (ACTIVE_STEP_STATUSES.has(rawStatus)) {
     return allowActiveInference || isStreaming;
   }
@@ -1232,6 +1301,26 @@ function createPendingExecutorSlot(params: {
     isFallbackModel: params.isFallbackModel,
     hasExplicitEvidence: false,
   };
+}
+
+function sanitizeExecMetaPlannerModelName(
+  name: string | undefined,
+  executionModelEnum: number | undefined,
+  planRewritten: boolean,
+): string | undefined {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!trimmed || planRewritten) return undefined;
+  const execSpec = executionModelEnum !== undefined ? resolveObservedModelSpecByEnum(executionModelEnum) : null;
+  if (execSpec) {
+    const trimmedSlotKey = buildOrchestratorSlotKey('planner', trimmed);
+    if (
+      trimmedSlotKey === buildOrchestratorSlotKey('executor', execSpec.modelId) ||
+      trimmedSlotKey === buildOrchestratorSlotKey('planner', execSpec.modelId)
+    ) {
+      return undefined;
+    }
+  }
+  return trimmed;
 }
 
 function classifyContextModelSlot(params: {
@@ -1511,6 +1600,15 @@ function createStageSnapshot(
   };
 }
 
+interface LiveHudContextInfo {
+  latestSessionTurn: number;
+  latestTurnRunning: boolean;
+  trailingActiveModelStep?: {
+    step: ComputeHudMetricsInput['steps'][number];
+    turnIndex: number;
+  };
+}
+
 function resolveContextStagesAndActiveSlot(
   usageContextEntries: ReadonlyArray<{ step: ComputeHudMetricsInput['steps'][number]; prompt: number; turnIndex?: number }>,
   input: ComputeHudMetricsInput,
@@ -1518,9 +1616,11 @@ function resolveContextStagesAndActiveSlot(
     step: ComputeHudMetricsInput['steps'][number];
     precedingUsageIndex: number;
     turnIndex: number;
-  }> = []
+  }> = [],
+  liveContext?: LiveHudContextInfo
 ): {
   latestStep?: ComputeHudMetricsInput['steps'][number];
+  latestUsageStep?: ComputeHudMetricsInput['steps'][number];
   latestGenMeta?: ParsedGenMetadata;
   sessionPeakContextTokens: number;
   activeStage: HudModelContextStage;
@@ -1541,12 +1641,20 @@ function resolveContextStagesAndActiveSlot(
         /\bgemini-pro-orchestrator\b|^gemini-flash-worker(?:-agy)?$/i.test(trimmedInputModel))
   );
   const inputExplicitCapacity = isPositiveSafeInt(input.modelCapacity) ? input.modelCapacity : undefined;
-  const execMetaPlanEnum = isPositiveSafeInt(input.executorMetadata?.planModelEnum)
+  const rawExecMetaPlanEnum = isPositiveSafeInt(input.executorMetadata?.planModelEnum)
     ? input.executorMetadata!.planModelEnum
     : undefined;
   const execMetaExecEnum = isPositiveSafeInt(input.executorMetadata?.executionModelEnum)
     ? input.executorMetadata!.executionModelEnum
     : undefined;
+  const execMetaPlanRewritten =
+    rawExecMetaPlanEnum !== undefined && execMetaExecEnum !== undefined && rawExecMetaPlanEnum === execMetaExecEnum;
+  const execMetaPlanEnum = execMetaPlanRewritten ? undefined : rawExecMetaPlanEnum;
+  const execMetaPlannerModelName = sanitizeExecMetaPlannerModelName(
+    input.executorMetadata?.plannerModelName,
+    execMetaExecEnum,
+    execMetaPlanRewritten,
+  );
   const executorExplicitCap =
     (isPositiveSafeInt(input.executorMetadata?.checkpointMaxTokenLimit)
       ? input.executorMetadata!.checkpointMaxTokenLimit
@@ -1555,13 +1663,47 @@ function resolveContextStagesAndActiveSlot(
       ? input.executorMetadata!.maxContextTokens
       : undefined);
 
+  const buildHistoricalSlotKeys = (
+    enums: ReadonlyArray<number> | undefined,
+    names?: ReadonlyArray<string> | undefined
+  ): Set<string> => {
+    const keys = new Set<string>();
+    if (enums) {
+      for (const e of enums) {
+        if (!isPositiveSafeInt(e)) continue;
+        const spec = resolveObservedModelSpecByEnum(e);
+        if (spec && spec.modelId !== 'unknown-model') {
+          keys.add(buildOrchestratorSlotKey('planner', spec.modelId));
+        }
+      }
+    }
+    if (names) {
+      for (const name of names) {
+        const trimmed = typeof name === 'string' ? name.trim() : '';
+        if (!trimmed) continue;
+        const spec = resolveModelCapacity(trimmed);
+        if (spec.modelId !== 'unknown-model' && spec.modelId !== 'orchestrator') {
+          keys.add(buildOrchestratorSlotKey('planner', spec.modelId));
+        }
+      }
+    }
+    return keys;
+  };
+  const historicalPlannerKeys = buildHistoricalSlotKeys(
+    input.executorMetadata?.historicalPlanModelEnums,
+    input.executorMetadata?.historicalPlannerModelNames
+  );
+  const historicalExecutorKeys = buildHistoricalSlotKeys(
+    input.executorMetadata?.historicalExecutionModelEnums
+  );
+
   if (usageContextEntries.length === 0) {
     const emptyPlanEnum = input.genMetadata?.planModelEnum ?? execMetaPlanEnum;
     const emptyExecEnum = input.genMetadata?.executionModelEnum ?? execMetaExecEnum;
     const emptySlot = classifyContextModelSlot({
       responseModel: input.genMetadata?.responseModel,
       modelDisplayName: input.genMetadata?.modelDisplayName,
-      plannerModelName: input.genMetadata?.plannerModelName ?? input.executorMetadata?.plannerModelName,
+      plannerModelName: input.genMetadata?.plannerModelName ?? execMetaPlannerModelName,
       modelEnum: input.genMetadata?.modelEnum ?? emptyPlanEnum,
       planModelEnum: emptyPlanEnum,
       executionModelEnum: emptyExecEnum,
@@ -1590,7 +1732,7 @@ function resolveContextStagesAndActiveSlot(
       if (emptySlot.role === 'executor') {
         const plannerSlot = createPendingPlannerSlot({
           planModelEnum: emptyPlanEnum,
-          plannerModelName: input.genMetadata?.plannerModelName ?? input.executorMetadata?.plannerModelName,
+          plannerModelName: input.genMetadata?.plannerModelName ?? execMetaPlannerModelName,
           inputPlannerSlot: inputAsStandaloneSlot?.role === 'planner' ? inputAsStandaloneSlot : null,
           capacityTokens: emptySlot.capacityTokens,
           isFallbackModel: emptySlot.isFallbackModel,
@@ -1618,7 +1760,7 @@ function resolveContextStagesAndActiveSlot(
       } else {
         const plannerSlot = createPendingPlannerSlot({
           planModelEnum: emptyPlanEnum,
-          plannerModelName: input.genMetadata?.plannerModelName ?? input.executorMetadata?.plannerModelName,
+          plannerModelName: input.genMetadata?.plannerModelName ?? execMetaPlannerModelName,
           inputPlannerSlot: inputAsStandaloneSlot?.role === 'planner' ? inputAsStandaloneSlot : null,
           capacityTokens: emptySlot.capacityTokens,
           isFallbackModel: emptySlot.isFallbackModel,
@@ -1696,6 +1838,7 @@ function resolveContextStagesAndActiveSlot(
       const activeStage = stages.find((s) => s.isActive) ?? stages[0]!;
       return {
         latestStep: undefined,
+        latestUsageStep: undefined,
         latestGenMeta: input.genMetadata,
         sessionPeakContextTokens: 0,
         activeStage,
@@ -1712,6 +1855,7 @@ function resolveContextStagesAndActiveSlot(
     const activeStage = createStageSnapshot(emptyAcc, true);
     return {
       latestStep: undefined,
+      latestUsageStep: undefined,
       latestGenMeta: input.genMetadata,
       sessionPeakContextTokens: 0,
       activeStage,
@@ -1735,10 +1879,18 @@ function resolveContextStagesAndActiveSlot(
   let latestPlanModelEnum: number | undefined;
   let latestExecutionModelEnum: number | undefined;
   const lastTurnNum = usageContextEntries[usageContextEntries.length - 1]?.turnIndex ?? 0;
-  const execMetaAppliesToLatestTurn = Boolean(
+  const execMetaInLatestSessionTurn = lastTurnNum === (liveContext?.latestSessionTurn ?? lastTurnNum);
+  const execMetaAppliesToCurrentSession = Boolean(
     execMetaExecEnum &&
       execMetaExecEnum > 0 &&
       (inputIsOrchestrator || !trimmedInputModel)
+  );
+  const execMetaAppliesToLatestUsageTurn = Boolean(
+    execMetaAppliesToCurrentSession && execMetaInLatestSessionTurn
+  );
+  const execMetaCapAppliesToLatestUsageTurn = Boolean(
+    execMetaInLatestSessionTurn &&
+      (!execMetaExecEnum || inputIsOrchestrator || !trimmedInputModel)
   );
   const hasAnyExplicitUsageModel = usageContextEntries.some((entry, idx) => {
     const isGlobalLatest = idx === usageContextEntries.length - 1;
@@ -1758,7 +1910,7 @@ function resolveContextStagesAndActiveSlot(
     const stepExecEnum =
       stepGenMeta?.executionModelEnum ??
       prevTurnConfig?.executionModelEnum ??
-      (turnIndex === lastTurnNum && execMetaAppliesToLatestTurn ? execMetaExecEnum : undefined);
+      (turnIndex === lastTurnNum && execMetaAppliesToLatestUsageTurn ? execMetaExecEnum : undefined);
     const rawStepPlanEnum = stepGenMeta?.planModelEnum;
     const distinctPrevPlanEnum =
       prevTurnConfig?.planModelEnum !== undefined && prevTurnConfig.planModelEnum !== stepExecEnum
@@ -1788,7 +1940,7 @@ function resolveContextStagesAndActiveSlot(
       stepPlanEnum =
         rawStepPlanEnum ??
         prevTurnConfig?.planModelEnum ??
-        (turnIndex === lastTurnNum && execMetaAppliesToLatestTurn ? execMetaPlanEnum : undefined);
+        (turnIndex === lastTurnNum && execMetaAppliesToLatestUsageTurn ? execMetaPlanEnum : undefined);
     }
     if (stepExecEnum && stepExecEnum > 0) {
       const preservedPlanEnum =
@@ -1835,7 +1987,8 @@ function resolveContextStagesAndActiveSlot(
     // 容量优先级：stepGenMeta.maxContextTokens > executorMetadata.checkpointMaxTokenLimit > step.modelMaxTokens > inputExplicitCapacity > 动态目录 > ~200K
     const stepExplicitCap = [
       stepGenMeta?.maxContextTokens,
-      isGlobalLatest || (turnIndex === lastTurnNum && (slot.role === 'planner' || slot.role === 'executor'))
+      execMetaCapAppliesToLatestUsageTurn &&
+      (isGlobalLatest || (turnIndex === lastTurnNum && (slot.role === 'planner' || slot.role === 'executor')))
         ? executorExplicitCap
         : undefined,
       entry.step.modelMaxTokens,
@@ -1902,9 +2055,9 @@ function resolveContextStagesAndActiveSlot(
   let effectiveActiveSlotKey = latestEntry.slot.slotKey;
   const activeAcc = stageMap.get(effectiveActiveSlotKey)!;
   const allAccs = [...stageMap.values()];
-  const effectivePlanModelEnum = latestPlanModelEnum ?? (execMetaAppliesToLatestTurn ? execMetaPlanEnum : undefined);
+  const effectivePlanModelEnum = latestPlanModelEnum ?? (execMetaAppliesToCurrentSession ? execMetaPlanEnum : undefined);
   const effectiveExecutionModelEnum =
-    latestExecutionModelEnum ?? (execMetaAppliesToLatestTurn ? execMetaExecEnum : undefined);
+    latestExecutionModelEnum ?? (execMetaAppliesToCurrentSession ? execMetaExecEnum : undefined);
   const isOrchestrator =
     latestEntry.slot.role === 'planner' ||
     latestEntry.slot.role === 'executor' ||
@@ -1923,6 +2076,80 @@ function resolveContextStagesAndActiveSlot(
         (a) => a.slot.slotKey === inputAsStandaloneSlot.slotKey || a.slot.modelId === inputAsStandaloneSlot.modelId
       )
     );
+  const findMatchingSlot = (
+    accs: ReadonlyArray<StageAccumulator>,
+    target: ClassifiedContextSlot
+  ): StageAccumulator | undefined =>
+    accs.find(
+      (a) =>
+        a.slot.slotKey === target.slotKey ||
+        (target.modelId !== 'unknown' && target.modelId !== 'pending' && a.slot.modelId === target.modelId)
+    );
+  const resolveTrailingLiveModelSlot = (): { slot: ClassifiedContextSlot; explicitCap?: number } | null => {
+    const trailing = liveContext?.trailingActiveModelStep;
+    if (!trailing) return null;
+    const liveStep = trailing.step;
+    const liveGen = liveStep.generation;
+    const hasLiveModelEvidence = Boolean(
+      liveGen?.responseModel ||
+        liveGen?.modelDisplayName ||
+        liveGen?.plannerModelName ||
+        liveGen?.modelEnum ||
+        liveStep.modelName
+    );
+    if (!hasLiveModelEvidence) return null;
+    const liveTurnIdx = trailing.turnIndex;
+    const liveTurnCfg = turnPlanExecConfig.get(liveTurnIdx);
+    const isCurrentLatestSessionTurn = liveTurnIdx === liveContext!.latestSessionTurn;
+    const liveExecEnum =
+      liveGen?.executionModelEnum ??
+      liveTurnCfg?.executionModelEnum ??
+      (execMetaAppliesToCurrentSession && isCurrentLatestSessionTurn ? execMetaExecEnum : undefined);
+    const rawLivePlanEnum = liveGen?.planModelEnum;
+    const liveDistinctPrevPlan =
+      liveTurnCfg?.planModelEnum !== undefined && liveTurnCfg.planModelEnum !== liveExecEnum
+        ? liveTurnCfg.planModelEnum
+        : undefined;
+    const liveDistinctExecMetaPlan =
+      execMetaAppliesToCurrentSession &&
+      isCurrentLatestSessionTurn &&
+      execMetaPlanEnum !== undefined &&
+      execMetaPlanEnum !== liveExecEnum
+        ? execMetaPlanEnum
+        : undefined;
+    let livePlanEnum: number | undefined;
+    if (rawLivePlanEnum !== undefined && liveExecEnum !== undefined && rawLivePlanEnum === liveExecEnum) {
+      const execSpec = resolveObservedModelSpecByEnum(liveExecEnum);
+      const domSuggestsDifferentPlanner = Boolean(
+        inputAsStandaloneSlot &&
+          inputAsStandaloneSlot.role === 'planner' &&
+          inputAsStandaloneSlot.hasExplicitEvidence &&
+          execSpec &&
+          inputAsStandaloneSlot.modelId !== execSpec.modelId
+      );
+      livePlanEnum =
+        liveDistinctPrevPlan ??
+        liveDistinctExecMetaPlan ??
+        (domSuggestsDifferentPlanner ? undefined : rawLivePlanEnum);
+    } else {
+      livePlanEnum =
+        rawLivePlanEnum ??
+        liveTurnCfg?.planModelEnum ??
+        (execMetaAppliesToCurrentSession && isCurrentLatestSessionTurn ? execMetaPlanEnum : undefined);
+    }
+    const slot = classifyContextModelSlot({
+      responseModel: liveGen?.responseModel,
+      modelDisplayName: liveGen?.modelDisplayName,
+      plannerModelName: liveGen?.plannerModelName,
+      stepModelName: liveStep.modelName,
+      modelEnum: liveGen?.modelEnum,
+      planModelEnum: livePlanEnum,
+      executionModelEnum: liveExecEnum,
+      hasPriorOrchestrator: orchestratorTurns.has(liveTurnIdx),
+    });
+    const explicitCap = [liveGen?.maxContextTokens, liveStep.modelMaxTokens].find(isPositiveSafeInt);
+    return { slot, explicitCap };
+  };
 
   if (isOrchestrator) {
     const planners = allAccs.filter((a) => a.slot.role === 'planner');
@@ -1935,7 +2162,7 @@ function resolveContextStagesAndActiveSlot(
     if (planners.length === 0) {
       const fallbackPlannerSlot = createPendingPlannerSlot({
         planModelEnum: effectivePlanModelEnum,
-        plannerModelName: latestEntry.genMeta?.plannerModelName ?? input.executorMetadata?.plannerModelName,
+        plannerModelName: latestEntry.genMeta?.plannerModelName ?? execMetaPlannerModelName,
         inputPlannerSlot: inputAsStandaloneSlot?.role === 'planner' ? inputAsStandaloneSlot : null,
         capacityTokens: activeAcc.slot.capacityTokens,
         isFallbackModel: activeAcc.slot.isFallbackModel,
@@ -1983,27 +2210,64 @@ function resolveContextStagesAndActiveSlot(
         }
       }
     }
+    const absorbInto = (
+      absorbedTarget: StageAccumulator & { lastSeenSeq: number },
+      other: StageAccumulator & { lastSeenSeq: number }
+    ) => {
+      absorbedTarget.peakContextTokens = Math.max(absorbedTarget.peakContextTokens, other.peakContextTokens);
+      if (other.compactionCount && other.compactionCount > 0) {
+        absorbedTarget.compactionCount = (absorbedTarget.compactionCount ?? 0) + other.compactionCount;
+      }
+      if (other.lastSeenSeq > absorbedTarget.lastSeenSeq) {
+        absorbedTarget.latestStep = other.latestStep;
+        absorbedTarget.latestPrompt = other.latestPrompt;
+        if (other.explicitCapacity !== undefined) {
+          absorbedTarget.explicitCapacity = other.explicitCapacity;
+        }
+        absorbedTarget.lastSeenSeq = other.lastSeenSeq;
+      } else if (absorbedTarget.explicitCapacity === undefined && other.explicitCapacity !== undefined) {
+        absorbedTarget.explicitCapacity = other.explicitCapacity;
+      }
+      if (other.slot.slotKey === effectiveActiveSlotKey) {
+        effectiveActiveSlotKey = absorbedTarget.slot.slotKey;
+      }
+    };
     const filteredOthersRaw: Array<StageAccumulator & { lastSeenSeq: number }> = [];
     for (const other of others) {
       if (!Boolean(other.latestStep)) continue;
       const absorbedTarget = peByModelId.get(other.slot.modelId);
       if (absorbedTarget) {
-        absorbedTarget.peakContextTokens = Math.max(absorbedTarget.peakContextTokens, other.peakContextTokens);
-        if (other.compactionCount && other.compactionCount > 0) {
-          absorbedTarget.compactionCount = (absorbedTarget.compactionCount ?? 0) + other.compactionCount;
+        absorbInto(absorbedTarget, other);
+        continue;
+      }
+      const histKey = buildOrchestratorSlotKey('planner', other.slot.modelId);
+      const inP = historicalPlannerKeys.has(histKey);
+      const inE = historicalExecutorKeys.has(histKey);
+      const promotedRole: 'planner' | 'executor' | null =
+        inP && !inE ? 'planner' : inE && !inP ? 'executor' : null;
+      if (promotedRole) {
+        const promotedKey = buildOrchestratorSlotKey(promotedRole, other.slot.modelId);
+        const existingPe = [...planners, ...executors].find((pe) => pe.slot.slotKey === promotedKey);
+        if (existingPe) {
+          absorbInto(existingPe, other);
+          continue;
         }
-        if (other.lastSeenSeq > absorbedTarget.lastSeenSeq) {
-          absorbedTarget.latestStep = other.latestStep;
-          absorbedTarget.latestPrompt = other.latestPrompt;
-          if (other.explicitCapacity !== undefined) {
-            absorbedTarget.explicitCapacity = other.explicitCapacity;
-          }
-          absorbedTarget.lastSeenSeq = other.lastSeenSeq;
-        } else if (absorbedTarget.explicitCapacity === undefined && other.explicitCapacity !== undefined) {
-          absorbedTarget.explicitCapacity = other.explicitCapacity;
+        const promoted: StageAccumulator & { lastSeenSeq: number } = {
+          ...other,
+          slot: {
+            ...other.slot,
+            role: promotedRole,
+            slotKey: promotedKey,
+          },
+        };
+        if (promotedRole === 'planner') {
+          planners.push(promoted);
+        } else {
+          executors.push(promoted);
         }
+        peByModelId.set(other.slot.modelId, promoted);
         if (other.slot.slotKey === effectiveActiveSlotKey) {
-          effectiveActiveSlotKey = absorbedTarget.slot.slotKey;
+          effectiveActiveSlotKey = promotedKey;
         }
         continue;
       }
@@ -2013,7 +2277,7 @@ function resolveContextStagesAndActiveSlot(
     inheritedOrchCap =
       [...planners, ...executors].find((a) => a.explicitCapacity !== undefined)?.explicitCapacity ??
       inheritedOrchCap;
-    const filteredOthersSorted = [...filteredOthersRaw].sort((a, b) => a.lastSeenSeq - b.lastSeenSeq);
+    const filteredOthersSorted: StageAccumulator[] = [...filteredOthersRaw].sort((a, b) => a.lastSeenSeq - b.lastSeenSeq);
 
     const primaryAccs: StageAccumulator[] = [...planners, ...executors];
     if (hasPendingInputSlot([...primaryAccs, ...filteredOthersSorted]) && inputAsStandaloneSlot) {
@@ -2023,6 +2287,34 @@ function resolveContextStagesAndActiveSlot(
         peakContextTokens: 0,
         explicitCapacity: inputExplicitCapacity,
       });
+    }
+    const trailingLiveOrch = resolveTrailingLiveModelSlot();
+    if (trailingLiveOrch) {
+      const matched = findMatchingSlot([...primaryAccs, ...filteredOthersSorted], trailingLiveOrch.slot);
+      if (matched) {
+        effectiveActiveSlotKey = matched.slot.slotKey;
+      } else if (trailingLiveOrch.slot.hasExplicitEvidence && trailingLiveOrch.slot.modelId !== 'unknown') {
+        const pendingLiveAcc: StageAccumulator = {
+          slot: trailingLiveOrch.slot,
+          latestStep: undefined,
+          latestPrompt: 0,
+          peakContextTokens: 0,
+          ...(trailingLiveOrch.explicitCap !== undefined ? { explicitCapacity: trailingLiveOrch.explicitCap } : {}),
+        };
+        if (trailingLiveOrch.slot.role === 'planner' || trailingLiveOrch.slot.role === 'executor') {
+          primaryAccs.push(pendingLiveAcc);
+        } else {
+          filteredOthersSorted.push(pendingLiveAcc);
+        }
+        effectiveActiveSlotKey = trailingLiveOrch.slot.slotKey;
+      }
+    } else if (liveContext?.latestTurnRunning === true && liveContext.latestSessionTurn > lastTurnNum) {
+      const validPlanner = planners.find(
+        (p) => p.slot.modelId !== 'unknown' && p.slot.modelId !== 'pending'
+      );
+      if (validPlanner) {
+        effectiveActiveSlotKey = validPlanner.slot.slotKey;
+      }
     }
     const allOrchAccs: StageAccumulator[] = [...primaryAccs, ...filteredOthersSorted];
     let cappedAccs: StageAccumulator[];
@@ -2121,6 +2413,34 @@ function resolveContextStagesAndActiveSlot(
         explicitCapacity: inputExplicitCapacity,
       });
     }
+    const trailingLiveStandalone = resolveTrailingLiveModelSlot();
+    if (trailingLiveStandalone) {
+      const matched = findMatchingSlot(orderedAccs, trailingLiveStandalone.slot);
+      if (matched) {
+        effectiveActiveSlotKey = matched.slot.slotKey;
+      } else if (trailingLiveStandalone.slot.hasExplicitEvidence && trailingLiveStandalone.slot.modelId !== 'unknown') {
+        orderedAccs.push({
+          slot: trailingLiveStandalone.slot,
+          latestStep: undefined,
+          latestPrompt: 0,
+          peakContextTokens: 0,
+          ...(trailingLiveStandalone.explicitCap !== undefined ? { explicitCapacity: trailingLiveStandalone.explicitCap } : {}),
+        });
+        effectiveActiveSlotKey = trailingLiveStandalone.slot.slotKey;
+      }
+    } else if (liveContext?.latestTurnRunning === true && liveContext.latestSessionTurn > lastTurnNum) {
+      if (
+        inputAsStandaloneSlot &&
+        inputAsStandaloneSlot.hasExplicitEvidence &&
+        inputAsStandaloneSlot.modelId !== 'unknown' &&
+        inputAsStandaloneSlot.modelId !== 'pending'
+      ) {
+        const matched = findMatchingSlot(orderedAccs, inputAsStandaloneSlot);
+        if (matched) {
+          effectiveActiveSlotKey = matched.slot.slotKey;
+        }
+      }
+    }
     let finalAccs: StageAccumulator[];
     if (orderedAccs.length > 5) {
       const tail = orderedAccs.slice(-5);
@@ -2134,6 +2454,14 @@ function resolveContextStagesAndActiveSlot(
                 a.slot.modelId === inputAsStandaloneSlot.modelId
             )
           : undefined;
+      const activeInOrdered = orderedAccs.find((a) => a.slot.slotKey === effectiveActiveSlotKey);
+      if (activeInOrdered && !tail.includes(activeInOrdered)) {
+        const dropIdx = tail.findIndex((a) => a !== pinnedInput && a.slot.slotKey !== effectiveActiveSlotKey);
+        if (dropIdx >= 0) {
+          tail.splice(dropIdx, 1);
+          tail.unshift(activeInOrdered);
+        }
+      }
       if (pinnedInput && !tail.includes(pinnedInput)) {
         const dropIdx = tail.findIndex((a) => a.slot.slotKey !== effectiveActiveSlotKey);
         if (dropIdx >= 0) {
@@ -2171,16 +2499,23 @@ function resolveContextStagesAndActiveSlot(
         });
       })()
     : undefined;
+  const activeStageAcc =
+    orderedEntries.find(({ acc }) => acc.slot.slotKey === effectiveActiveSlotKey)?.acc ??
+    orderedEntries[0]?.acc ??
+    activeAcc;
   const activeStage =
     modelStages?.find((s) => s.isActive) ??
-    createStageSnapshot(orderedEntries[0]?.acc ?? activeAcc, true);
+    createStageSnapshot(activeStageAcc, true);
 
   return {
-    latestStep: latestEntry.step,
+    latestStep: activeStageAcc?.latestStep,
+    latestUsageStep: latestEntry.step,
     latestGenMeta: latestEntry.genMeta,
     sessionPeakContextTokens,
     activeStage,
-    hasExplicitModelEvidence: latestEntry.slot.hasExplicitEvidence,
+    hasExplicitModelEvidence: activeStageAcc
+      ? activeStageAcc.slot.hasExplicitEvidence
+      : latestEntry.slot.hasExplicitEvidence,
     isMultiModel,
     isOrchestrator,
     modelStages,
@@ -2314,7 +2649,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       }
     } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
       toolSteps++;
-      if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus)) {
+      if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus) && !isWaitingSubagentToolName(step.toolCallName)) {
         completedToolIntervals.push([start!, end!]);
       }
     }
@@ -2381,10 +2716,19 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   }> = [];
   let turns = 0;
   let compactionCount = 0;
-  for (const step of contextSteps) {
+  let lastUserStepIdx = -1;
+  let lastUsageContextStepIdx = -1;
+  let trailingActiveModelStep:
+    | { step: ComputeHudMetricsInput['steps'][number]; turnIndex: number }
+    | undefined;
+  for (let i = 0; i < contextSteps.length; i++) {
+    const step = contextSteps[i]!;
     const stepType = step.step_type ?? step.stepType ?? 0;
     const rawStatus = step.status ?? 3;
-    if (stepType === 14) turns++;
+    if (stepType === 14) {
+      turns++;
+      lastUserStepIdx = i;
+    }
     if (stepType === 23 && (rawStatus === 3 || rawStatus === 5)) {
       compactionCount++;
       compactionContextEntries.push({
@@ -2393,18 +2737,89 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
         turnIndex: turns,
       });
     }
-    if (stepType !== 15 || step.hasUsage === false) continue;
-    const prompt = safeTokens(step.rawInput ?? step.rawInputTokens) +
-      safeTokens(step.cachedTokens ?? step.cachedReadTokens) + safeTokens(step.cacheWriteTokens);
+    if (stepType !== 15) continue;
+    const hasUsage = step.hasUsage !== false;
+    const prompt = hasUsage
+      ? safeTokens(step.rawInput ?? step.rawInputTokens) +
+        safeTokens(step.cachedTokens ?? step.cachedReadTokens) +
+        safeTokens(step.cacheWriteTokens)
+      : 0;
     const estCtx = safeTokens(step.generation?.estimatedTokensUsed);
     const effectivePrompt = prompt > 0 ? prompt : estCtx;
-    const outputTok = safeTokens(step.outputTokens);
+    const outputTok = hasUsage ? safeTokens(step.outputTokens) : 0;
     if (effectivePrompt > 0 || (step.hasUsage === true && outputTok > 0)) {
       usageContextEntries.push({ step, prompt: effectivePrompt, turnIndex: turns });
+      lastUsageContextStepIdx = i;
+      trailingActiveModelStep = undefined;
+    } else if (
+      i > lastUsageContextStepIdx &&
+      !isStepCompleted(step) &&
+      !TERMINAL_INACTIVE_STEP_STATUSES.has(rawStatus) &&
+      rawStatus !== 5
+    ) {
+      trailingActiveModelStep = { step, turnIndex: turns };
+    }
+  }
+  const latestTurnSteps = lastUserStepIdx >= 0 ? contextSteps.slice(lastUserStepIdx + 1) : contextSteps;
+  const latestTurnLastSub = findLastSubstantiveStep(latestTurnSteps);
+  const latestTurnLastSubType = latestTurnLastSub
+    ? (latestTurnLastSub.step_type ?? latestTurnLastSub.stepType ?? 0)
+    : 0;
+  const latestTurnLastSubStatus = latestTurnLastSub?.status ?? 3;
+  const isLatestTurnAborted =
+    Boolean(latestTurnLastSub) &&
+    TERMINAL_ABORTED_STEP_STATUSES.has(latestTurnLastSubStatus);
+  const isLatestTurnClosed =
+    Boolean(latestTurnLastSub) &&
+    latestTurnLastSubType === 2 &&
+    (latestTurnLastSubStatus === 3 || latestTurnLastSubStatus === 5);
+  const hasActiveNonTerminalStepInLatestTurn = latestTurnSteps.some((step) => {
+    const st = step.step_type ?? step.stepType ?? 0;
+    if (TRANSPARENT_HANDOFF_STEP_TYPES.has(st)) return false;
+    if (isWaitingSubagentToolName(step.toolCallName)) return false;
+    const rawStatus = step.status ?? 3;
+    return (
+      RUNNING_SUBAGENT_STEP_STATUSES.has(rawStatus) &&
+      !isStepCompleted(step) &&
+      !TERMINAL_INACTIVE_STEP_STATUSES.has(rawStatus) &&
+      rawStatus !== 5
+    );
+  });
+  const liveContext: LiveHudContextInfo = {
+    latestSessionTurn: turns,
+    trailingActiveModelStep,
+    latestTurnRunning:
+      isLatestTurnAborted || isLatestTurnClosed
+        ? false
+        : Boolean(input.isStreaming || trailingActiveModelStep || hasActiveNonTerminalStepInLatestTurn),
+  };
+  let effectiveUsageContextEntries = usageContextEntries;
+  let effectiveContextInput = input;
+  if (usageContextEntries.length === 0 && input.inheritedContextStep) {
+    const inh = input.inheritedContextStep;
+    const inhWithGen =
+      inh.generation || !input.inheritedGenMetadata
+        ? inh
+        : { ...inh, generation: input.inheritedGenMetadata };
+    const inhPrompt =
+      safeTokens(inhWithGen.rawInput ?? inhWithGen.rawInputTokens) +
+      safeTokens(inhWithGen.cachedTokens ?? inhWithGen.cachedReadTokens) +
+      safeTokens(inhWithGen.cacheWriteTokens);
+    const inhEstCtx = safeTokens(
+      inhWithGen.generation?.estimatedTokensUsed ?? input.inheritedGenMetadata?.estimatedTokensUsed
+    );
+    const inhEffectivePrompt = inhPrompt > 0 ? inhPrompt : inhEstCtx;
+    const inhOutputTok = safeTokens(inhWithGen.outputTokens);
+    if (inhEffectivePrompt > 0 || (inhWithGen.hasUsage === true && inhOutputTok > 0)) {
+      effectiveUsageContextEntries = [{ step: inhWithGen, prompt: inhEffectivePrompt, turnIndex: 0 }];
+    }
+    if (!input.genMetadata && input.inheritedGenMetadata) {
+      effectiveContextInput = { ...input, genMetadata: input.inheritedGenMetadata };
     }
   }
   const {
     latestStep,
+    latestUsageStep,
     sessionPeakContextTokens,
     activeStage,
     hasExplicitModelEvidence,
@@ -2412,16 +2827,23 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     isOrchestrator,
     modelStages,
     defaultFallbackModel: stageFallbackModel,
-  } = resolveContextStagesAndActiveSlot(usageContextEntries, input, compactionContextEntries);
+  } = resolveContextStagesAndActiveSlot(
+    effectiveUsageContextEntries,
+    effectiveContextInput,
+    compactionContextEntries,
+    liveContext
+  );
   const activeModelCompactionCount = activeStage.compactionCount ?? 0;
   const peakContextTokens = activeStage.peakContextTokens;
   const capacityTokens = activeStage.capacityTokens;
   const capacityTokensCompact = activeStage.capacityTokensCompact;
   const capacitySource = activeStage.capacitySource;
   const hasExplicitDbCapacity = !activeStage.isFallbackCapacity;
-  const stepCached = safeTokens(latestStep?.cachedTokens ?? latestStep?.cachedReadTokens);
-  const stepUncached = safeTokens(latestStep?.rawInput ?? latestStep?.rawInputTokens) +
-    safeTokens(latestStep?.cacheWriteTokens);
+  const latestHasUsage = latestStep?.hasUsage !== false;
+  const stepCached = latestHasUsage ? safeTokens(latestStep?.cachedTokens ?? latestStep?.cachedReadTokens) : 0;
+  const stepUncached = latestHasUsage
+    ? safeTokens(latestStep?.rawInput ?? latestStep?.rawInputTokens) + safeTokens(latestStep?.cacheWriteTokens)
+    : 0;
   const rawPromptTokens = stepCached + stepUncached;
   const fallbackEstimatedTokens =
     rawPromptTokens === 0 ? safeTokens(latestStep?.generation?.estimatedTokensUsed) : 0;
@@ -2432,12 +2854,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   const denominator = Math.max(capacityTokens, usedTokens, 1);
   const cachedBarRatio = stepCached / denominator * 100;
   const uncachedBarRatio = effectiveStepUncached / denominator * 100;
-  const latestOutput = safeTokens(latestStep?.outputTokens);
+  const latestOutput = latestHasUsage ? safeTokens(latestStep?.outputTokens) : 0;
   let latestActiveForegroundKind: 'model' | 'tool' | null = null;
   const lastCtx = findLastSubstantiveStep(contextSteps);
   const lastCtxType = lastCtx ? (lastCtx.step_type ?? lastCtx.stepType ?? 0) : 0;
-  const lastCtxStatus = lastCtx?.status ?? 3;
-  const lastTurnAborted = Boolean(!input.isStreaming && lastCtx && lastCtxType !== 14 && (lastCtxStatus === 4 || lastCtxStatus === 6 || lastCtxStatus === 7));
+  const lastCtxStatus = lastCtx?.status ?? CORTEX_STEP_STATUS.DONE;
+  const lastTurnAborted = Boolean(!input.isStreaming && lastCtx && lastCtxType !== 14 && TERMINAL_ABORTED_STEP_STATUSES.has(lastCtxStatus));
   if (input.allowDbActiveStepInference !== false && !lastTurnAborted) {
     let turnFinished = false;
     for (let index = contextSteps.length - 1; index >= 0; index--) {
@@ -2462,7 +2884,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       ) {
         detectedRunningSubagents++;
       }
-      if (input.allowDbActiveStepInference && latestActiveForegroundKind === null) {
+      if (
+        input.allowDbActiveStepInference &&
+        latestActiveForegroundKind === null &&
+        candidateStatus !== 9 &&
+        !isWaitingSubagentToolName(candidate.toolCallName)
+      ) {
         if (candidateType === 15) {
           latestActiveForegroundKind = 'model';
         } else if (!NON_TOOL_STEP_TYPES.has(candidateType)) {
@@ -2497,7 +2924,14 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   const inputTokens = uncachedInputTokens + cachedReadTokens + cacheWriteTokens;
   const cacheHitRate = inputTokens > 0 ? cachedReadTokens / inputTokens : 0;
   const availability: HudDataAvailability = input.availability ?? 'ready';
+  const isFrozenSnapshot = availability === 'cached' || availability === 'remote_stale';
   const nowMs = Date.now();
+  const observedAt = input.observedAt !== undefined ? input.observedAt : (availability === 'unavailable' ? null : nowMs);
+  const lastSuccessAt = input.lastSuccessAt !== undefined ? input.lastSuccessAt : observedAt;
+  const referenceNowMs =
+    isFrozenSnapshot && typeof lastSuccessAt === 'number' && Number.isFinite(lastSuccessAt)
+      ? lastSuccessAt
+      : nowMs;
   const pricingTable = input.pricingTable ?? DEFAULT_API_PRICES;
   let estimatedCostUsd = 0;
   let cacheSavedUsd = 0;
@@ -2507,7 +2941,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     (typeof stageFallbackModel === 'string' && stageFallbackModel.trim()) ||
     (typeof input.modelId === 'string' && input.modelId.trim()) ||
     '';
-  const defaultPriceTsSeconds = Math.floor(nowMs / 1000);
+  const defaultPriceTsSeconds = Math.floor(referenceNowMs / 1000);
   const resolveExplicitStepModel = (step: ComputeHudMetricsInput['steps'][number]): string => {
     const resolvedStepGenModel =
       step.generation && (step.generation.responseModel || step.generation.modelDisplayName || step.generation.modelEnum)
@@ -2546,7 +2980,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       lastExplicitMainStepModel = explicitStepModel;
     }
     const isLiveLatestStep = Boolean(
-      input.isStreaming && latestStep && step === latestStep && !isStepCompleted(step)
+      input.isStreaming && latestUsageStep && step === latestUsageStep && !isStepCompleted(step)
     );
     const contextualMainFallback = isLiveLatestStep
       ? defaultFallbackModel
@@ -2592,8 +3026,6 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   }
   estimatedCostUsd = Math.round(estimatedCostUsd * 1e8) / 1e8;
   cacheSavedUsd = Math.round(cacheSavedUsd * 1e8) / 1e8;
-  const observedAt = input.observedAt !== undefined ? input.observedAt : (availability === 'unavailable' ? null : nowMs);
-  const lastSuccessAt = input.lastSuccessAt !== undefined ? input.lastSuccessAt : observedAt;
   const resolvedModelId = !hasExplicitModelEvidence ? 'unknown' : activeStage.modelId;
   const resolvedModelDisplayName =
     !hasExplicitModelEvidence
@@ -2623,12 +3055,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   let turnCompletedEnd: number | null = null;
   let hasActiveStepInTurn = false;
   let hasSubagentStepInTurn = false;
-  const nowSeconds = nowMs / 1000;
-  const allowActiveInference = availability !== 'cached' && input.allowDbActiveStepInference !== false;
+  const nowSeconds = referenceNowMs / 1000;
+  const allowActiveInference = !isFrozenSnapshot && input.allowDbActiveStepInference !== false;
   const lastTurnStep = findLastSubstantiveStep(turnSteps);
   const lastTurnStepAborted =
     lastTurnStep !== undefined &&
-    (lastTurnStep.status === 4 || lastTurnStep.status === 6 || lastTurnStep.status === 7);
+    TERMINAL_ABORTED_STEP_STATUSES.has(lastTurnStep.status ?? CORTEX_STEP_STATUS.DONE);
   const lastTurnStepAbortedMissingEnd =
     lastTurnStepAborted &&
     !validSeconds(
@@ -2667,13 +3099,17 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       hasSubagentStepInTurn = true;
     }
     const complete = isStepCompleted(step);
-    const activeNow = availability !== 'cached' && isStepActiveNow(step, isStreaming, allowForegroundActiveInTurn);
+    const activeNow =
+      !isFrozenSnapshot &&
+      isStepActiveNow(step, isStreaming, allowForegroundActiveInTurn, {
+        allowWaitingStatus: Boolean(input.isStreaming),
+      });
     const hasInterval = validSeconds(start) && validSeconds(end) && end > start;
     if (complete) {
       trackWallEnd(end ?? step.finishedGeneratingSeconds ?? step.completedAtSeconds ?? start);
     } else if (activeNow) {
       hasActiveStepInTurn = true;
-    } else if (rawStatus === 4 || rawStatus === 6 || rawStatus === 7) {
+    } else if (TERMINAL_ABORTED_STEP_STATUSES.has(rawStatus)) {
       const terminalEndedTs = end ?? step.completedAtSeconds ?? step.finishedGeneratingSeconds;
       if (validSeconds(terminalEndedTs) && (!validSeconds(start) || terminalEndedTs >= start)) {
         trackWallEnd(terminalEndedTs);
@@ -2702,10 +3138,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
         turnModelIntervals.push([start, Math.max(start, nowSeconds)]);
       }
     } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
-      if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus)) {
-        turnToolIntervals.push([start!, end!]);
-      } else if (validSeconds(start) && activeNow) {
-        turnToolIntervals.push([start, Math.max(start, nowSeconds)]);
+      if (!isWaitingSubagentToolName(step.toolCallName)) {
+        if (hasInterval && !ACTIVE_STEP_STATUSES.has(rawStatus)) {
+          turnToolIntervals.push([start!, end!]);
+        } else if (validSeconds(start) && activeNow) {
+          turnToolIntervals.push([start, Math.max(start, nowSeconds)]);
+        }
       }
     }
   }
@@ -2728,28 +3166,31 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       }
     }
   }
-  const childStepsAll = steps.length > contextSteps.length ? steps.slice(contextSteps.length) : [];
+  // HR-14: 与 contextStepSet 契约一致，避免强假设 contextSteps 必为 steps 连续前缀
+  const childStepsAll = contextStepSet ? steps.filter((s) => !contextStepSet.has(s)) : [];
+  // HR-05: 跨轮仍在运行或跨界完工的子步骤必须纳入本轮重叠区间，并按本轮起点夹紧防历史时间倒灌
+  const mainTurnWallStart = turnWallStart;
   const childStepsInTurn = childStepsAll.filter((step) => {
     const start = step.t_start ?? step.startTimeSeconds ?? step.createdAtSeconds;
     const end = step.t_end ?? step.endTimeSeconds ?? step.finishedGeneratingSeconds ?? step.completedAtSeconds;
-    if (turnWallStart !== null) {
-      if (validSeconds(start)) return start >= turnWallStart - 1;
-      if (validSeconds(end)) return end >= turnWallStart - 1;
-      const activeChildNow =
-        availability !== 'cached' && isStepActiveNow(step, isStreaming, allowActiveInference);
-      return Boolean(hasSubagentStepInTurn && activeChildNow);
+    const activeChildNow =
+      !isFrozenSnapshot && isStepActiveNow(step, isStreaming, allowActiveInference);
+    if (mainTurnWallStart !== null) {
+      if (activeChildNow) return true;
+      if (validSeconds(end) && end >= mainTurnWallStart - 1) return true;
+      if (validSeconds(start) && start >= mainTurnWallStart - 1) return true;
+      return false;
     }
     if (prevTurnBoundarySeconds !== null) {
-      const activeChildNow =
-        availability !== 'cached' && isStepActiveNow(step, isStreaming, allowActiveInference);
       if (!hasSubagentStepInTurn && !activeChildNow) {
         return false;
       }
-      if (validSeconds(start)) return start >= prevTurnBoundarySeconds;
-      if (validSeconds(end)) return end >= prevTurnBoundarySeconds;
-      return activeChildNow;
+      if (activeChildNow) return true;
+      if (validSeconds(end) && end >= prevTurnBoundarySeconds) return true;
+      if (validSeconds(start) && start >= prevTurnBoundarySeconds) return true;
+      return false;
     }
-    return isSubagentRunning;
+    return isSubagentRunning || activeChildNow;
   });
   for (const childStep of childStepsInTurn) {
     const stepType = childStep.step_type ?? childStep.stepType ?? 0;
@@ -2759,25 +3200,36 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     const rawStart = childStep.t_start ?? childStep.startTimeSeconds;
     const rawEnd = childStep.t_end ?? childStep.endTimeSeconds;
     const hasInterval = validSeconds(rawStart) && validSeconds(rawEnd) && rawEnd > rawStart;
-    trackWallStart(start);
-    if (availability !== 'cached' && stepType !== 14 && isStepActiveNow(childStep, isStreaming, allowActiveInference)) {
+    const isWaitingTool = isWaitingSubagentToolName(childStep.toolCallName);
+    if (mainTurnWallStart === null || (validSeconds(start) && start >= mainTurnWallStart)) {
+      trackWallStart(start);
+    }
+    if (!isFrozenSnapshot && stepType !== 14 && isStepActiveNow(childStep, isStreaming, allowActiveInference)) {
       hasActiveStepInTurn = true;
       if (validSeconds(rawStart)) {
-        const activeInterval: readonly [number, number] = [rawStart, Math.max(rawStart, nowSeconds)];
-        turnChildIntervals.push(activeInterval);
+        const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart, mainTurnWallStart) : rawStart;
+        const activeInterval: readonly [number, number] = [clampedStart, Math.max(clampedStart, nowSeconds)];
         if (stepType === 15) {
+          turnChildIntervals.push(activeInterval);
           turnModelIntervals.push(activeInterval);
         } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
-          turnToolIntervals.push(activeInterval);
+          if (!isWaitingTool) {
+            turnChildIntervals.push(activeInterval);
+            turnToolIntervals.push(activeInterval);
+          }
+        } else {
+          turnChildIntervals.push(activeInterval);
         }
       }
     } else if (stepType !== 14) {
       const childCompleted =
         stepType === 15
           ? isStepCompleted(childStep)
-          : (rawStatus === 3 || rawStatus === 5 || !ACTIVE_STEP_STATUSES.has(rawStatus)) && rawStatus !== 4 && rawStatus !== 6 && rawStatus !== 7;
+          : !TERMINAL_ABORTED_STEP_STATUSES.has(rawStatus) && (rawStatus === 3 || rawStatus === 5 || !ACTIVE_STEP_STATUSES.has(rawStatus));
       if (childCompleted) {
-        trackWallEnd(end ?? start);
+        if (!isWaitingTool) {
+          trackWallEnd(end ?? start);
+        }
         if (stepType === 15) {
           const gen = childStep.generation;
           const rawTtft = gen?.timeToFirstTokenSeconds;
@@ -2787,23 +3239,33 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
             : hasInterval ? rawEnd! - rawStart! : null;
           if (duration !== null) {
             if (validSeconds(rawStart)) {
-              const modelInterval: readonly [number, number] = [rawStart, rawStart + duration];
-              turnModelIntervals.push(modelInterval);
-              turnChildIntervals.push(modelInterval);
+              const modelEnd = rawStart + duration;
+              const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart, mainTurnWallStart) : rawStart;
+              if (modelEnd > clampedStart) {
+                const modelInterval: readonly [number, number] = [clampedStart, modelEnd];
+                turnModelIntervals.push(modelInterval);
+                turnChildIntervals.push(modelInterval);
+              }
             } else {
               unanchoredTurnModelDuration += duration;
             }
           } else if (hasInterval) {
-            turnChildIntervals.push([rawStart!, rawEnd!]);
+            const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart!, mainTurnWallStart) : rawStart!;
+            if (rawEnd! > clampedStart) {
+              turnChildIntervals.push([clampedStart, rawEnd!]);
+            }
           }
-        } else if (hasInterval) {
-          const toolInterval: readonly [number, number] = [rawStart!, rawEnd!];
-          turnChildIntervals.push(toolInterval);
-          if (!NON_TOOL_STEP_TYPES.has(stepType)) {
-            turnToolIntervals.push(toolInterval);
+        } else if (hasInterval && !isWaitingTool) {
+          const clampedStart = mainTurnWallStart !== null ? Math.max(rawStart!, mainTurnWallStart) : rawStart!;
+          if (rawEnd! > clampedStart) {
+            const toolInterval: readonly [number, number] = [clampedStart, rawEnd!];
+            turnChildIntervals.push(toolInterval);
+            if (!NON_TOOL_STEP_TYPES.has(stepType)) {
+              turnToolIntervals.push(toolInterval);
+            }
           }
         }
-      } else if (rawStatus === 4 || rawStatus === 6 || rawStatus === 7) {
+      } else if (TERMINAL_ABORTED_STEP_STATUSES.has(rawStatus)) {
         const terminalEndedTs =
           rawEnd ?? childStep.completedAtSeconds ?? childStep.finishedGeneratingSeconds;
         if (validSeconds(terminalEndedTs) && (!validSeconds(start) || terminalEndedTs >= start)) {
@@ -2813,12 +3275,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     }
   }
 
-  // 仅统计当前轮次（主对话本轮 + 归属于本轮的子智能体）真实活跃步，隔离历史残留未闭合/中止步并合并并行重叠区间
+  // 统计当前会话真实活跃步（主对话本轮 + 全量子步骤，确保跨轮运行中的子智能体实时耗时不冻结，并保持原始起点做精确并集去重）
   const activeModelIntervals: Array<readonly [number, number]> = [];
   const activeToolIntervals: Array<readonly [number, number]> = [];
   let activeModelStepCount = 0;
   let activeToolStepCount = 0;
-  if (availability !== 'cached') {
+  if (!isFrozenSnapshot) {
     for (const step of turnSteps) {
       const stepType = step.step_type ?? step.stepType ?? 0;
       if (stepType === 14) continue;
@@ -2829,12 +3291,12 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       if (stepType === 15) {
         activeModelIntervals.push(interval);
         activeModelStepCount++;
-      } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
+      } else if (!NON_TOOL_STEP_TYPES.has(stepType) && !isWaitingSubagentToolName(step.toolCallName)) {
         activeToolIntervals.push(interval);
         activeToolStepCount++;
       }
     }
-    for (const step of childStepsInTurn) {
+    for (const step of childStepsAll) {
       const stepType = step.step_type ?? step.stepType ?? 0;
       if (stepType === 14) continue;
       const start = step.t_start ?? step.startTimeSeconds;
@@ -2844,7 +3306,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       if (stepType === 15) {
         activeModelIntervals.push(interval);
         activeModelStepCount++;
-      } else if (!NON_TOOL_STEP_TYPES.has(stepType)) {
+      } else if (!NON_TOOL_STEP_TYPES.has(stepType) && !isWaitingSubagentToolName(step.toolCallName)) {
         activeToolIntervals.push(interval);
         activeToolStepCount++;
       }
@@ -2889,9 +3351,9 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       nowSeconds - turnCompletedEnd > TURN_STEP_HANDOFF_GRACE_SEC;
     // 前台流式中但末步已被中止/取消、轮次已明确收尾 (stepType=2)，或上轮末步已完结且超出步间交接宽限期 (600s) 时，
     // 视为上轮已终止，不再因前端瞬时 isStreaming 信号或新轮未落盘而把跨轮空闲时间外推累加到上轮用时；
-    // 主库处于错误回退缓存态 (availability === 'cached') 时快照已冻结，不再把旧轮起始时间外推到当前时刻。
+    // 主库处于错误回退缓存态 (cached) 或远端离线缓存态 (remote_stale) 时快照已冻结，不再把旧轮起始时间外推到当前时刻。
     const wallClockRunning =
-      availability !== 'cached' &&
+      !isFrozenSnapshot &&
       (isSubagentRunning ||
         hasActiveStepInTurn ||
         (isStreaming &&
@@ -2931,9 +3393,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
     (lastContextStepStatus === 3 ||
       lastContextStepStatus === 5 ||
       (!ACTIVE_STEP_STATUSES.has(lastContextStepStatus) &&
-        lastContextStepStatus !== 4 &&
-        lastContextStepStatus !== 6 &&
-        lastContextStepStatus !== 7 &&
+        !TERMINAL_ABORTED_STEP_STATUSES.has(lastContextStepStatus) &&
         validSeconds(lastContextStep!.t_end ?? lastContextStep!.endTimeSeconds)));
   const awaitingFirstTurnStep = Boolean(
     input.isStreaming &&
@@ -2992,6 +3452,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       ...(lastTurnStepAborted ? { turnAborted: true } : {}),
       ...(lastTurnStepAbortedMissingEnd ? { turnAbortedMissingEnd: true } : {}),
       ...(input.isSubagentTrajectory ? { isSubagentTrajectory: true } : {}),
+      ...(input.isBtwTrajectory ? { isBtwTrajectory: true } : {}),
       ...(awaitingFirstTurnStep ? { awaitingFirstTurnStep: true } : {}),
       modelDurationSeconds,
       modelDurationFormatted: formatDurationSeconds(modelDurationSeconds, 'zh'),
@@ -3124,6 +3585,7 @@ interface CachedConversationState {
   parentMetaDigest: string;
   executorMetaDigest: string;
   executorMetadata?: ParsedExecutorMetadata;
+  executorHistoryMaxIdx?: number;
   stepPrefixCutoffIdx: number;
   stepPrefixDigest: string;
   genDigest: string;
@@ -3139,6 +3601,9 @@ interface CachedConversationState {
   hasTrajectoryMeta?: boolean;
   hasParentMetadataBlob?: boolean;
   trajectoryId?: string;
+  trajectoryType?: number;
+  forkStepIndex?: number;
+  forkParentCascadeId?: string;
   referencedUuidsInMetaBlob: Set<string>;
   rawSteps: ParsedConversationStep[];
   steps: ParsedConversationStep[];
@@ -3150,6 +3615,7 @@ interface CachedConversationState {
     generation: ParsedGenMetadata;
     timestampSeconds: number | null;
   }>;
+  isCompactTerminalChild?: boolean;
 }
 
 /**
@@ -3164,7 +3630,11 @@ export class ConversationMetricsEngine {
   private cachedPricingTable: { key: string; table: Record<string, ApiPricingEntry> } | null = null;
   private pricingResolveInFlight: Promise<Record<string, ApiPricingEntry>> | null = null;
   private hasLoadedRemotePricing = false;
+  private cacheGeneration = 0;
+  private pricingGeneration = 0;
   private readonly cache = new Map<string, CachedConversationState>();
+  private readonly terminalChildCache = new Map<string, CachedConversationState>();
+  private readonly protectedMainDbPaths = new Map<string, number>();
   private readonly pendingReads = new Map<string, Promise<CachedConversationState | null>>();
   private readonly verifiedSniffedChildrenByDb = new Map<string, { fileId: string; stepCount: number; children: Set<string> }>();
   private readonly recentActiveChildUntilByDb = new Map<string, number>();
@@ -3189,13 +3659,20 @@ export class ConversationMetricsEngine {
   }
 
   public invalidatePricingCache(): void {
+    this.pricingGeneration++;
     this.cachedPricingTable = null;
+    this.pricingResolveInFlight = null;
+  }
+
+  public getEffectivePricingTable(): Promise<Record<string, ApiPricingEntry>> {
+    return this.resolveEffectivePricingTable();
   }
 
   private async resolveEffectivePricingTable(): Promise<Record<string, ApiPricingEntry>> {
     if (!this.remotePricingCachePath || !this.pricingCachePath) {
       return DEFAULT_API_PRICES;
     }
+    const gen = this.pricingGeneration;
     return (this.pricingResolveInFlight ??= (async () => {
       try {
         const [remoteStat, customStat] = await Promise.all([
@@ -3204,24 +3681,28 @@ export class ConversationMetricsEngine {
         ]);
         const key = `${remoteStat ? `${remoteStat.mtimeMs}:${remoteStat.size}` : 'none'}|${customStat ? `${customStat.mtimeMs}:${customStat.size}` : 'none'}`;
         if (key === 'none|none') {
-          if (this.cachedPricingTable !== null || this.hasLoadedRemotePricing) {
+          if (this.pricingGeneration === gen && (this.cachedPricingTable !== null || this.hasLoadedRemotePricing)) {
             this.cachedPricingTable = null;
             this.hasLoadedRemotePricing = false;
             resetAndRegisterRemoteModelMetadata({});
           }
           return DEFAULT_API_PRICES;
         }
-        if (this.cachedPricingTable?.key === key) {
+        if (this.pricingGeneration === gen && this.cachedPricingTable?.key === key) {
           return this.cachedPricingTable.table;
         }
         const { billingPrices } = await loadRawPricingTable(this.remotePricingCachePath!, this.pricingCachePath!);
-        this.hasLoadedRemotePricing = true;
-        this.cachedPricingTable = { key, table: billingPrices };
+        if (this.pricingGeneration === gen) {
+          this.hasLoadedRemotePricing = true;
+          this.cachedPricingTable = { key, table: billingPrices };
+        }
         return billingPrices;
       } catch {
         return DEFAULT_API_PRICES;
       } finally {
-        this.pricingResolveInFlight = null;
+        if (this.pricingGeneration === gen) {
+          this.pricingResolveInFlight = null;
+        }
       }
     })());
   }
@@ -3242,6 +3723,7 @@ export class ConversationMetricsEngine {
     const cleanSelf = [...new Set(selfIds.map(s => s.trim().toLowerCase()).filter(Boolean))].sort();
     const emptyRes = () => ({ available: false, childIds: new Set<string>(), terminalChildIds: new Set<string>(), runningChildIds: new Set<string>(), selfRunning: false });
     if (cleanParents.length === 0 && cleanSelf.length === 0) return emptyRes();
+    const cacheGen = this.cacheGeneration;
     const now = Date.now();
     if (now < this.summariesMissingUntilMs) {
       return emptyRes();
@@ -3252,7 +3734,9 @@ export class ConversationMetricsEngine {
       const altPath = join(this.conversationsDir, 'conversation_summaries.db');
       st = await lstat(altPath).catch(() => null);
       if (!st || !st.isFile() || st.isSymbolicLink()) {
-        this.summariesMissingUntilMs = now + 2000;
+        if (this.cacheGeneration === cacheGen) {
+          this.summariesMissingUntilMs = now + 2000;
+        }
         return emptyRes();
       }
       targetPath = altPath;
@@ -3274,14 +3758,16 @@ export class ConversationMetricsEngine {
     if (!res || !res.foundTable) {
       return emptyRes();
     }
-    if (this.summariesChildCache.size >= MAX_CACHED_CONVERSATIONS && !this.summariesChildCache.has(cacheKey)) {
-      const oldest = this.summariesChildCache.keys().next().value;
-      if (oldest !== undefined) this.summariesChildCache.delete(oldest);
-    }
     const terminalList = Array.isArray(res.terminalChildIds) ? res.terminalChildIds : [];
     const runningList = Array.isArray(res.runningChildIds) ? res.runningChildIds : [];
     const selfRunning = Boolean(res.selfRunning);
-    this.summariesChildCache.set(cacheKey, { sig, childIds: res.childIds, terminalChildIds: terminalList, runningChildIds: runningList, selfRunning });
+    if (this.cacheGeneration === cacheGen) {
+      if (this.summariesChildCache.size >= MAX_CACHED_CONVERSATIONS && !this.summariesChildCache.has(cacheKey)) {
+        const oldest = this.summariesChildCache.keys().next().value;
+        if (oldest !== undefined) this.summariesChildCache.delete(oldest);
+      }
+      this.summariesChildCache.set(cacheKey, { sig, childIds: res.childIds, terminalChildIds: terminalList, runningChildIds: runningList, selfRunning });
+    }
     return {
       available: true,
       childIds: new Set(res.childIds),
@@ -3292,15 +3778,52 @@ export class ConversationMetricsEngine {
   }
 
   private setCachedState(dbPath: string, state: CachedConversationState): void {
+    this.terminalChildCache.delete(dbPath);
     if (this.cache.has(dbPath)) {
       this.cache.delete(dbPath);
     }
     this.cache.set(dbPath, state);
     while (this.cache.size > MAX_CACHED_CONVERSATIONS) {
-      const oldestKey = this.cache.keys().next().value;
+      let oldestKey: string | undefined;
+      for (const candidateKey of this.cache.keys()) {
+        if (candidateKey !== dbPath && !this.protectedMainDbPaths.has(candidateKey)) {
+          oldestKey = candidateKey;
+          break;
+        }
+      }
       if (oldestKey === undefined) break;
       this.cache.delete(oldestKey);
     }
+  }
+
+  private setTerminalChildCache(dbPath: string, state: CachedConversationState): void {
+    if (this.terminalChildCache.has(dbPath)) {
+      this.terminalChildCache.delete(dbPath);
+    }
+    this.terminalChildCache.set(dbPath, state);
+    while (this.terminalChildCache.size > MAX_TERMINAL_CHILD_CACHE_ENTRIES) {
+      const oldestKey = this.terminalChildCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.terminalChildCache.delete(oldestKey);
+    }
+  }
+
+  private demoteTerminalChildToCompactCache(dbPath: string, state: CachedConversationState): void {
+    if (state.fromErrorFallback || this.protectedMainDbPaths.has(dbPath)) return;
+    const compact: CachedConversationState = state.isCompactTerminalChild
+      ? state
+      : {
+          ...state,
+          rawSteps: [],
+          generations: new Map(),
+          stepPrefixCutoffIdx: -1,
+          stepPrefixDigest: '',
+          genPrefixCutoffIdx: -1,
+          genPrefixDigest: '',
+          isCompactTerminalChild: true,
+        };
+    this.cache.delete(dbPath);
+    this.setTerminalChildCache(dbPath, compact);
   }
 
   private async readSingleDbState(
@@ -3322,6 +3845,7 @@ export class ConversationMetricsEngine {
     dbPath: string,
     selfConversationId: string
   ): Promise<CachedConversationState | null> {
+    const cacheGen = this.cacheGeneration;
     let dbStat: { mtimeMs: number; size: number; fileId: string } | null = null;
     let walStat: { mtimeMs: number; size: number } | null = null;
     try {
@@ -3338,7 +3862,7 @@ export class ConversationMetricsEngine {
       return null;
     }
 
-    const cached = this.cache.get(dbPath);
+    const cached = this.cache.get(dbPath) ?? this.terminalChildCache.get(dbPath);
     const existing = cached?.fileId === dbStat.fileId ? cached : undefined;
     const walMtimeMs = walStat?.mtimeMs ?? 0;
     const walSize = walStat?.size ?? 0;
@@ -3352,11 +3876,19 @@ export class ConversationMetricsEngine {
       existing.walMtimeMs === walMtimeMs &&
       existing.walSize === walSize
     ) {
-      this.setCachedState(dbPath, existing);
+      if (this.cacheGeneration === cacheGen) {
+        if (existing.isCompactTerminalChild) {
+          this.setTerminalChildCache(dbPath, existing);
+        } else {
+          this.setCachedState(dbPath, existing);
+        }
+      }
       return existing;
     }
 
-    const canReuseIncremental = Boolean(existing && !existing.fromErrorFallback);
+    const canReuseIncremental = Boolean(
+      existing && !existing.fromErrorFallback && !existing.isCompactTerminalChild
+    );
     const prevStepPrefixCutoffIdx =
       canReuseIncremental && existing!.stepPrefixCutoffIdx >= 0
         ? existing!.stepPrefixCutoffIdx
@@ -3368,6 +3900,9 @@ export class ConversationMetricsEngine {
     const scanParams = {
       dbPath,
       inlineBlobLimitBytes: INLINE_BLOB_LIMIT_BYTES,
+      selfCascadeIdHint: EXACT_UUID_RE.test(selfConversationId)
+        ? selfConversationId.toLowerCase()
+        : undefined,
       knownColumns:
         existing &&
         existing.hasDataColumn !== undefined &&
@@ -3387,6 +3922,12 @@ export class ConversationMetricsEngine {
       prevExecutorMetaDigest:
         canReuseIncremental && existing!.executorMetaDigest
           ? existing!.executorMetaDigest
+          : undefined,
+      prevExecutorHistoryMaxIdx:
+        canReuseIncremental &&
+        existing!.executorMetadata &&
+        (existing!.executorHistoryMaxIdx ?? -1) >= 0
+          ? existing!.executorHistoryMaxIdx
           : undefined,
       prevStepPrefixCutoffIdx,
       prevStepPrefixDigest:
@@ -3422,7 +3963,13 @@ export class ConversationMetricsEngine {
         executorMetaUnchanged,
         executorMetaDigest,
         executorMetaBlob,
+        executorMetaHistoryBlobs,
+        executorMetaHistoryMaxIdx,
+        executorMetaHistoryMode,
         trajectoryId,
+        trajectoryType,
+        forkStepIndex,
+        forkParentCascadeId,
         metaBlobProjectedSlices,
         maxIdx,
         stepsMode,
@@ -3437,12 +3984,31 @@ export class ConversationMetricsEngine {
         genBlobs,
       } = workerRes;
 
-      const executorMetadata: ParsedExecutorMetadata | undefined =
+      const baseExecutorMetadata: ParsedExecutorMetadata | undefined =
         executorMetaUnchanged && existing
           ? existing.executorMetadata
           : executorMetaBlob && executorMetaBlob.byteLength > 0
           ? parseExecutorMetadataBlob(executorMetaBlob)
           : undefined;
+      let executorMetadata: ParsedExecutorMetadata | undefined = baseExecutorMetadata;
+      let nextExecutorHistoryMaxIdx: number | undefined = existing?.executorHistoryMaxIdx;
+      if (executorMetaUnchanged) {
+        nextExecutorHistoryMaxIdx = existing?.executorHistoryMaxIdx ?? -1;
+      } else if (baseExecutorMetadata && executorMetaHistoryBlobs) {
+        executorMetadata = mergeExecutorMetadataHistory(
+          baseExecutorMetadata,
+          executorMetaHistoryMode === 'append' ? existing?.executorMetadata : undefined,
+          executorMetaHistoryBlobs.map((blob) => parseExecutorMetadataBlob(blob))
+        );
+        nextExecutorHistoryMaxIdx = executorMetaHistoryMaxIdx ?? -1;
+      } else if (baseExecutorMetadata) {
+        executorMetadata = mergeExecutorMetadataHistory(
+          baseExecutorMetadata,
+          existing?.executorMetadata,
+          []
+        );
+        nextExecutorHistoryMaxIdx = existing?.executorHistoryMaxIdx ?? -1;
+      }
 
       const selfLower = selfConversationId.toLowerCase();
       const selfTrajLower = trajectoryId?.toLowerCase() ?? '';
@@ -3610,7 +4176,20 @@ export class ConversationMetricsEngine {
             }
           }
         }
-        if (generation.responseModel || generation.modelDisplayName || generation.plannerModelName || generation.modelEnum || generation.planModelEnum || generation.executionModelEnum || generation.maxContextTokens) {
+        const hasEstimatedTokensUsed =
+          typeof generation.estimatedTokensUsed === 'number' &&
+          Number.isFinite(generation.estimatedTokensUsed) &&
+          generation.estimatedTokensUsed > 0;
+        if (
+          generation.responseModel ||
+          generation.modelDisplayName ||
+          generation.plannerModelName ||
+          generation.modelEnum ||
+          generation.planModelEnum ||
+          generation.executionModelEnum ||
+          generation.maxContextTokens ||
+          hasEstimatedTokensUsed
+        ) {
           const modelOnlyGen: ParsedGenMetadata = {
             ...(generation.responseModel ? { responseModel: generation.responseModel } : {}),
             ...(generation.modelDisplayName ? { modelDisplayName: generation.modelDisplayName } : {}),
@@ -3619,10 +4198,24 @@ export class ConversationMetricsEngine {
             ...(generation.planModelEnum ? { planModelEnum: generation.planModelEnum } : {}),
             ...(generation.executionModelEnum ? { executionModelEnum: generation.executionModelEnum } : {}),
             ...(generation.maxContextTokens ? { maxContextTokens: generation.maxContextTokens } : {}),
+            ...(hasEstimatedTokensUsed ? { estimatedTokensUsed: generation.estimatedTokensUsed } : {}),
           };
           for (const step of linked) {
-            if (!step.generation && (!generation.executionId || !step.executionId || step.executionId === generation.executionId)) {
-              step.generation = modelOnlyGen;
+            if (!generation.executionId || !step.executionId || step.executionId === generation.executionId) {
+              if (!step.generation) {
+                step.generation = modelOnlyGen;
+              } else if (
+                hasEstimatedTokensUsed &&
+                !(
+                  typeof step.generation.estimatedTokensUsed === 'number' &&
+                  step.generation.estimatedTokensUsed > 0
+                )
+              ) {
+                step.generation = {
+                  ...step.generation,
+                  estimatedTokensUsed: generation.estimatedTokensUsed,
+                };
+              }
             }
           }
           attachCompactionStepModel(generation);
@@ -3632,12 +4225,58 @@ export class ConversationMetricsEngine {
       // 第 2 遍：回填缺失内联 field 9 / cacheWriteTokens 的 stepType=15，并收集压缩步 (step_type=23)、重试/中断等独立计费 gen_metadata
       const unmatchedUsageGenerations: Array<{ generation: ParsedGenMetadata; timestampSeconds: number | null }> = [];
       const genCountByStepIdx = new Map<number, number>();
-      for (const [, generation] of sortedGenerations) {
+      const singleStepCompetitors = new Map<number, number[]>();
+      for (const [genIdx, generation] of sortedGenerations) {
         const u = generation.usage;
         if (!u || u.rawInputTokens + u.cachedReadTokens + u.cacheWriteTokens + u.outputTokens <= 0) continue;
-        for (const step of resolveCandidate15Steps(generation)) {
+        const allLinked = resolveCandidate15Steps(generation);
+        for (const step of allLinked) {
           genCountByStepIdx.set(step.idx, (genCountByStepIdx.get(step.idx) ?? 0) + 1);
         }
+        if (matchedGenIdxs.has(genIdx)) continue;
+        const missingCandidates = allLinked.filter(
+          step =>
+            !claimedUsageStepIdxs.has(step.idx) &&
+            !step.hasUsage &&
+            (!generation.executionId || !step.executionId || step.executionId === generation.executionId)
+        );
+        if (missingCandidates.length === 1) {
+          const targetIdx = missingCandidates[0]!.idx;
+          const list = singleStepCompetitors.get(targetIdx) ?? [];
+          list.push(genIdx);
+          singleStepCompetitors.set(targetIdx, list);
+        }
+      }
+      // 竞争仲裁（对齐 ssh-remote-rpc.ts）：多条 gen_metadata 竞争同一缺失内联 usage 的 stepType=15 时，
+      // 优先选择 outputTokens > 0 且时间靠后（最大 genIdx）的最终响应回填步骤，早先失败/中断重试留给 unmatchedUsageGenerations。
+      for (const [stepIdx, genIdxList] of singleStepCompetitors.entries()) {
+        const targetStep = stepByIndex.get(stepIdx);
+        if (!targetStep || claimedUsageStepIdxs.has(stepIdx) || targetStep.hasUsage) continue;
+        let winnerGenIdx = genIdxList[genIdxList.length - 1]!;
+        for (let k = genIdxList.length - 1; k >= 0; k--) {
+          const candidateIdx = genIdxList[k]!;
+          const candidateGen = generations.get(candidateIdx);
+          if ((candidateGen?.usage?.outputTokens ?? 0) > 0) {
+            winnerGenIdx = candidateIdx;
+            break;
+          }
+        }
+        const winnerGen = generations.get(winnerGenIdx);
+        const u = winnerGen?.usage;
+        if (!winnerGen || !u) continue;
+        const linked = resolveCandidate15Steps(winnerGen);
+        targetStep.hasUsage = true;
+        targetStep.rawInputTokens = u.rawInputTokens;
+        targetStep.outputTokens = u.outputTokens;
+        targetStep.cacheWriteTokens = u.cacheWriteTokens;
+        targetStep.cachedReadTokens = u.cachedReadTokens;
+        targetStep.reasoningTokens = u.reasoningTokens;
+        targetStep.candidateTokens = u.candidateTokens;
+        targetStep.generation = canAttachAuthoritativeTiming(winnerGen, linked.length, targetStep)
+          ? winnerGen
+          : stripTimingFromGeneration(winnerGen);
+        claimedUsageStepIdxs.add(targetStep.idx);
+        matchedGenIdxs.add(winnerGenIdx);
       }
       for (const [genIdx, generation] of sortedGenerations) {
         if (matchedGenIdxs.has(genIdx) || !generation.usage) continue;
@@ -3738,10 +4377,12 @@ export class ConversationMetricsEngine {
       const verifiedSniffedChildren = new Set<string>(
         timelineShrunk ? [] : (persistedSniff?.children ?? existing?.verifiedSniffedChildren ?? [])
       );
-      if (timelineShrunk) {
-        this.verifiedSniffedChildrenByDb.delete(dbPath);
-      } else if (persistedSniff) {
-        persistedSniff.stepCount = Math.max(persistedSniff.stepCount, baseSteps.length);
+      if (this.cacheGeneration === cacheGen) {
+        if (timelineShrunk) {
+          this.verifiedSniffedChildrenByDb.delete(dbPath);
+        } else if (persistedSniff) {
+          persistedSniff.stepCount = Math.max(persistedSniff.stepCount, baseSteps.length);
+        }
       }
 
       const nowMs = Date.now();
@@ -3757,6 +4398,7 @@ export class ConversationMetricsEngine {
         parentMetaDigest: parentMetaReadError ? existing?.parentMetaDigest ?? '' : parentMetaDigest,
         executorMetaDigest: executorMetaDigest ?? '',
         executorMetadata,
+        executorHistoryMaxIdx: nextExecutorHistoryMaxIdx,
         stepPrefixCutoffIdx,
         stepPrefixDigest,
         genDigest,
@@ -3772,6 +4414,9 @@ export class ConversationMetricsEngine {
         hasTrajectoryMeta,
         hasParentMetadataBlob,
         trajectoryId,
+        trajectoryType,
+        forkStepIndex,
+        forkParentCascadeId,
         referencedUuidsInMetaBlob,
         rawSteps,
         steps: baseSteps,
@@ -3781,7 +4426,9 @@ export class ConversationMetricsEngine {
         generations,
         unmatchedUsageGenerations,
       };
-      this.setCachedState(dbPath, nextState);
+      if (this.cacheGeneration === cacheGen) {
+        this.setCachedState(dbPath, nextState);
+      }
       return nextState;
     } catch {
       if (existing) {
@@ -3820,6 +4467,7 @@ export class ConversationMetricsEngine {
       dbPathOverride,
     } = options;
 
+    const callCacheGen = this.cacheGeneration;
     const dbPath = dbPathOverride || this.resolveDbPath(conversationId);
     const mainState = await this.readSingleDbState(dbPath, conversationId);
     if (!mainState) {
@@ -3845,6 +4493,22 @@ export class ConversationMetricsEngine {
     const mainIsRecent = nowMs - Math.max(mainState.mtimeMs, mainState.walMtimeMs) <= ACTIVE_DB_RECENCY_MS;
     const mainIdLower = conversationId.toLowerCase();
     const mainTrajLower = mainState.trajectoryId?.toLowerCase() ?? '';
+    const forkParentLower = mainState.forkParentCascadeId?.toLowerCase();
+    const forkStepCutoff = mainState.forkStepIndex;
+    const isBtwTrajectory = mainState.trajectoryType === 22;
+    const hasForkSlice = Boolean(
+      forkParentLower &&
+        EXACT_UUID_RE.test(forkParentLower) &&
+        forkParentLower !== mainIdLower &&
+        (!mainTrajLower || forkParentLower !== mainTrajLower) &&
+        typeof forkStepCutoff === 'number' &&
+        Number.isSafeInteger(forkStepCutoff) &&
+        forkStepCutoff >= 0 &&
+        forkStepCutoff < 10_000_000
+    );
+    const ownSteps = hasForkSlice
+      ? mainState.steps.filter(s => s.idx > forkStepCutoff!)
+      : mainState.steps;
 
     let descendants: ParsedConversationStep[] = [];
     const childUnmatchedGenerations: Array<{ generation: ParsedGenMetadata; isChildStep: true; timestampSeconds: number | null }> = [];
@@ -3855,7 +4519,20 @@ export class ConversationMetricsEngine {
     const activeVerifiedChildIds = new Set<string>();
 
     const persistedSniffEntry = this.verifiedSniffedChildrenByDb.get(dbPath);
-    const candidateChildIds = new Set<string>(mainState.childConversationIds);
+    const candidateChildIds = new Set<string>();
+    if (hasForkSlice) {
+      for (const s of ownSteps) {
+        for (const cid of s.childConversationIds ?? []) {
+          if (cid !== mainIdLower && cid !== mainTrajLower) {
+            candidateChildIds.add(cid);
+          }
+        }
+      }
+    } else {
+      for (const cid of mainState.childConversationIds) {
+        candidateChildIds.add(cid);
+      }
+    }
     for (const persistedChild of mainState.verifiedSniffedChildren) {
       candidateChildIds.add(persistedChild);
     }
@@ -3874,13 +4551,13 @@ export class ConversationMetricsEngine {
       }
     }
 
-    const hasActiveSubagentStep = mainIsRecent && mainState.steps.some(
+    const hasActiveSubagentStep = mainIsRecent && ownSteps.some(
       (s) =>
         !isWaitingSubagentToolName(s.toolCallName) &&
         (s.isSubagentStep || (s.toolCallName && SUBAGENT_TOOL_NAMES.has(s.toolCallName))) &&
         RUNNING_SUBAGENT_STEP_STATUSES.has(s.status)
     );
-    const hasSubagentEvidenceInMain = mainState.steps.some(
+    const hasSubagentEvidenceInMain = ownSteps.some(
       (s) =>
         s.isSubagentStep ||
         s.stepType === 132 ||
@@ -3894,9 +4571,10 @@ export class ConversationMetricsEngine {
         break;
       }
     }
-    const isSubagentTrajectory = Boolean(
-      dbPathOverride || (mainState.hasParentMetadataBlob && hasExternalParentRef)
-    );
+    const isSubagentTrajectory =
+      !isBtwTrajectory &&
+      !hasForkSlice &&
+      Boolean(dbPathOverride || (mainState.hasParentMetadataBlob && hasExternalParentRef));
     // 优先通过官方 conversation_summaries.db 索引表 O(log N) 精确检索全量子会话与分屏子智能体自身运行态
     const indexedSummaryChildren = new Set<string>();
     const terminalSummaryChildren = new Set<string>();
@@ -3905,7 +4583,7 @@ export class ConversationMetricsEngine {
     let summariesIndexAvailable = false;
     const shouldQueryChildrenInSummaries =
       !dbPathOverride && (isSubagentRunning || hasActiveSubagentStep || hasSubagentEvidenceInMain || candidateChildIds.size > 0);
-    const shouldQuerySelfInSummaries = isSubagentTrajectory && mainIsRecent && !isStreaming;
+    const shouldQuerySelfInSummaries = isSubagentTrajectory && !isStreaming;
     if (shouldQueryChildrenInSummaries || shouldQuerySelfInSummaries) {
       const selfIdentityIds = mainTrajLower ? [mainIdLower, mainTrajLower] : [mainIdLower];
       const summaryLookup = await this.lookupIndexedChildrenFromSummariesDb(
@@ -3942,6 +4620,7 @@ export class ConversationMetricsEngine {
       (!summariesIndexAvailable || candidateChildIds.size === 0);
     if (needsActiveFallbackSniff || needsColdHistoricalSniff) {
       try {
+        const sniffGen = this.cacheGeneration;
         const allEntries = await (this.sniffInFlight ??= (async () => {
           try {
             const dirStat = await lstat(this.conversationsDir).catch(() => null);
@@ -3968,7 +4647,7 @@ export class ConversationMetricsEngine {
                   dbEntries.push({ file, id: potentialChildId });
                 }
               }
-              if (dirStat) {
+              if (dirStat && this.cacheGeneration === sniffGen) {
                 this.sniffDirListCache = { dirMtimeMs: dirStat.mtimeMs, dbEntries };
               }
             }
@@ -3986,21 +4665,27 @@ export class ConversationMetricsEngine {
                 found.push({ id: potentialChildId, mtimeMs: latestMtime });
               }));
             }
-            this.sniffDirCache = { at: checkNow, dirMtimeMs, allEntries: found };
+            if (this.cacheGeneration === sniffGen) {
+              this.sniffDirCache = { at: checkNow, dirMtimeMs, allEntries: found };
+            }
             return found;
           } finally {
-            this.sniffInFlight = null;
+            if (this.cacheGeneration === sniffGen) {
+              this.sniffInFlight = null;
+            }
           }
         })());
         let candidateEntries: Array<{ id: string; mtimeMs: number }>;
         if (isSubagentRunning || hasActiveSubagentStep) {
           candidateEntries = allEntries.filter((e) => nowMs - e.mtimeMs <= ACTIVE_DB_RECENCY_MS);
         } else {
-          if (this.coldSniffedByDb.size >= MAX_CACHED_CONVERSATIONS && !this.coldSniffedByDb.has(dbPath)) {
-            const oldestCold = this.coldSniffedByDb.keys().next().value;
-            if (oldestCold !== undefined) this.coldSniffedByDb.delete(oldestCold);
+          if (this.cacheGeneration === callCacheGen) {
+            if (this.coldSniffedByDb.size >= MAX_CACHED_CONVERSATIONS && !this.coldSniffedByDb.has(dbPath)) {
+              const oldestCold = this.coldSniffedByDb.keys().next().value;
+              if (oldestCold !== undefined) this.coldSniffedByDb.delete(oldestCold);
+            }
+            this.coldSniffedByDb.set(dbPath, { fileId: mainState.fileId, stepCount: mainState.steps.length });
           }
-          this.coldSniffedByDb.set(dbPath, { fileId: mainState.fileId, stepCount: mainState.steps.length });
           const mainLatestMs = Math.max(mainState.mtimeMs, mainState.walMtimeMs);
           let minEpochSec = Number.POSITIVE_INFINITY;
           let maxEpochSec = 0;
@@ -4037,6 +4722,11 @@ export class ConversationMetricsEngine {
     }
 
     if (!dbPathOverride) {
+      const protectedOnEntry = this.cacheGeneration === callCacheGen;
+      if (protectedOnEntry) {
+        this.protectedMainDbPaths.set(dbPath, (this.protectedMainDbPaths.get(dbPath) ?? 0) + 1);
+      }
+      try {
       const pendingChildren = [...candidateChildIds].map(childId => ({
         childId,
         parentId: mainIdLower,
@@ -4107,6 +4797,26 @@ export class ConversationMetricsEngine {
           }
           const { edge, childId } = item;
           if (verifiedChildIds.has(childId)) continue;
+          const childForkParent = childState.forkParentCascadeId?.toLowerCase();
+          const childTrajLower = childState.trajectoryId?.toLowerCase() ?? '';
+          const childHasExternalForkParent = Boolean(
+            childForkParent &&
+              EXACT_UUID_RE.test(childForkParent) &&
+              childForkParent !== childId &&
+              (!childTrajLower || childForkParent !== childTrajLower)
+          );
+          if (childState.trajectoryType === 22 || childHasExternalForkParent) {
+            if (edge.sniffed && this.cacheGeneration === callCacheGen) {
+              const rejectKey = `${mainIdLower}::${mainTrajLower}::${childId}`;
+              const latestChildMtime = Math.max(childState.mtimeMs, childState.walMtimeMs);
+              if (this.rejectedSniffMtimeByKey.size >= 1024 && !this.rejectedSniffMtimeByKey.has(rejectKey)) {
+                const oldestReject = this.rejectedSniffMtimeByKey.keys().next().value;
+                if (oldestReject !== undefined) this.rejectedSniffMtimeByKey.delete(oldestReject);
+              }
+              this.rejectedSniffMtimeByKey.set(rejectKey, latestChildMtime);
+            }
+            continue;
+          }
           if (childState.fromErrorFallback) {
             failedChildCount++;
           }
@@ -4126,7 +4836,7 @@ export class ConversationMetricsEngine {
             const indexedWithoutConflict =
               edge.indexed && childState.referencedUuidsInMetaBlob.size === 0;
             if (!belongsToParent && !indexedWithoutConflict) {
-              if (edge.sniffed) {
+              if (edge.sniffed && this.cacheGeneration === callCacheGen) {
                 const rejectKey = `${mainIdLower}::${mainTrajLower}::${childId}`;
                 const latestChildMtime = Math.max(childState.mtimeMs, childState.walMtimeMs);
                 if (this.rejectedSniffMtimeByKey.size >= 1024 && !this.rejectedSniffMtimeByKey.has(rejectKey)) {
@@ -4143,18 +4853,20 @@ export class ConversationMetricsEngine {
           verifiedChildIds.add(childId);
           if (edge.sniffed) {
             mainState.verifiedSniffedChildren.add(childId);
-            let sniffRecord = this.verifiedSniffedChildrenByDb.get(dbPath);
-            if (!sniffRecord || sniffRecord.fileId !== mainState.fileId) {
-              sniffRecord = { fileId: mainState.fileId, stepCount: mainState.steps.length, children: new Set() };
-              if (this.verifiedSniffedChildrenByDb.size >= MAX_CACHED_CONVERSATIONS) {
-                const oldestSniffKey = this.verifiedSniffedChildrenByDb.keys().next().value;
-                if (oldestSniffKey !== undefined) this.verifiedSniffedChildrenByDb.delete(oldestSniffKey);
+            if (this.cacheGeneration === callCacheGen) {
+              let sniffRecord = this.verifiedSniffedChildrenByDb.get(dbPath);
+              if (!sniffRecord || sniffRecord.fileId !== mainState.fileId) {
+                sniffRecord = { fileId: mainState.fileId, stepCount: mainState.steps.length, children: new Set() };
+                if (this.verifiedSniffedChildrenByDb.size >= MAX_CACHED_CONVERSATIONS) {
+                  const oldestSniffKey = this.verifiedSniffedChildrenByDb.keys().next().value;
+                  if (oldestSniffKey !== undefined) this.verifiedSniffedChildrenByDb.delete(oldestSniffKey);
+                }
+              } else {
+                this.verifiedSniffedChildrenByDb.delete(dbPath);
               }
-            } else {
-              this.verifiedSniffedChildrenByDb.delete(dbPath);
+              sniffRecord.children.add(childId);
+              this.verifiedSniffedChildrenByDb.set(dbPath, sniffRecord);
             }
-            sniffRecord.children.add(childId);
-            this.verifiedSniffedChildrenByDb.set(dbPath, sniffRecord);
           }
           totalSubagentSteps += childState.steps.length;
           const latestChildMtime = Math.max(childState.mtimeMs, childState.walMtimeMs);
@@ -4225,7 +4937,7 @@ export class ConversationMetricsEngine {
         childTurnTerminated: boolean;
       }> = [];
       for (const record of verifiedChildRecords) {
-        if (!record.recent) continue;
+        if (!record.recent && !runningSummaryChildren.has(record.childId)) continue;
         const { childId, childState } = record;
         let explicitActive = false;
         let childTurnTerminated = terminalSummaryChildren.has(childId);
@@ -4240,7 +4952,7 @@ export class ConversationMetricsEngine {
           }
           if (!tailInspectionDone && !TRANSPARENT_HANDOFF_STEP_TYPES.has(step.stepType)) {
             tailInspectionDone = true;
-            if (step.status === 4 || step.status === 6 || step.status === 7) {
+            if (TERMINAL_ABORTED_STEP_STATUSES.has(step.status)) {
               childTurnTerminated = true;
               break;
             }
@@ -4276,17 +4988,20 @@ export class ConversationMetricsEngine {
         evaluatedRecentChildren.push({ record, explicitActive, childTurnTerminated });
       }
       // 第二阶段：基于全局实锤活跃兄弟数统一结算过渡防抖保活（绝不混入前台 isStreaming）
+      const terminatedRecentChildIds = new Set<string>();
       for (const { record, explicitActive, childTurnTerminated } of evaluatedRecentChildren) {
         const { childId, childDbPath, childState, latestChildMtime } = record;
         let childActive = explicitActive;
         if (childActive) {
-          if (this.recentActiveChildUntilByDb.has(childDbPath)) {
-            this.recentActiveChildUntilByDb.delete(childDbPath);
-          } else if (this.recentActiveChildUntilByDb.size >= MAX_CACHED_CONVERSATIONS * 2) {
-            const oldestActiveKey = this.recentActiveChildUntilByDb.keys().next().value;
-            if (oldestActiveKey !== undefined) this.recentActiveChildUntilByDb.delete(oldestActiveKey);
+          if (this.cacheGeneration === callCacheGen) {
+            if (this.recentActiveChildUntilByDb.has(childDbPath)) {
+              this.recentActiveChildUntilByDb.delete(childDbPath);
+            } else if (this.recentActiveChildUntilByDb.size >= MAX_CACHED_CONVERSATIONS * 2) {
+              const oldestActiveKey = this.recentActiveChildUntilByDb.keys().next().value;
+              if (oldestActiveKey !== undefined) this.recentActiveChildUntilByDb.delete(oldestActiveKey);
+            }
+            this.recentActiveChildUntilByDb.set(childDbPath, nowMs + 12_000);
           }
-          this.recentActiveChildUntilByDb.set(childDbPath, nowMs + 12_000);
         } else if (!childTurnTerminated && childState.steps.length > 0) {
           const holdUntil = this.recentActiveChildUntilByDb.get(childDbPath) ?? 0;
           const parentCorroboratesActive = Boolean(
@@ -4299,32 +5014,51 @@ export class ConversationMetricsEngine {
             nowMs - latestChildMtime <= 15_000 && parentCorroboratesActive;
           if ((holdUntil > nowMs && parentCorroboratesActive) || childMidStepTransition) {
             childActive = true;
-          } else if (holdUntil > 0 && !parentCorroboratesActive) {
+          } else if (holdUntil > 0 && !parentCorroboratesActive && this.cacheGeneration === callCacheGen) {
             this.recentActiveChildUntilByDb.delete(childDbPath);
           }
         } else if (childTurnTerminated) {
-          this.recentActiveChildUntilByDb.delete(childDbPath);
+          if (this.cacheGeneration === callCacheGen) {
+            this.recentActiveChildUntilByDb.delete(childDbPath);
+          }
+          terminatedRecentChildIds.add(childId);
         }
         if (childActive) {
           activeChildSubagents++;
           activeVerifiedChildIds.add(childId);
         }
       }
-      if (!mainState.fromErrorFallback && this.cache.has(dbPath)) {
-        this.setCachedState(dbPath, mainState);
+      // 将已确认终态且非活跃的历史子库降级为轻量不可变聚合缓存（释放 rawSteps/generations 并提容至 512），消除超长 Swarm 会话 LRU 抖动风暴
+      if (this.cacheGeneration === callCacheGen) {
+        for (const record of verifiedChildRecords) {
+          if (activeVerifiedChildIds.has(record.childId)) continue;
+          if (!record.recent || terminatedRecentChildIds.has(record.childId)) {
+            this.demoteTerminalChildToCompactCache(record.childDbPath, record.childState);
+          }
+        }
+        if (!mainState.fromErrorFallback && !mainState.isCompactTerminalChild) {
+          this.setCachedState(dbPath, mainState);
+        }
+      }
+      } finally {
+        if (protectedOnEntry && this.cacheGeneration === callCacheGen) {
+          const nextRefs = (this.protectedMainDbPaths.get(dbPath) ?? 1) - 1;
+          if (nextRefs <= 0) this.protectedMainDbPaths.delete(dbPath);
+          else this.protectedMainDbPaths.set(dbPath, nextRefs);
+        }
       }
     }
 
     let latestMainModelStepPos = -1;
-    for (let i = mainState.steps.length - 1; i >= 0; i--) {
-      if (mainState.steps[i]!.stepType === 15) {
+    for (let i = ownSteps.length - 1; i >= 0; i--) {
+      if (ownSteps[i]!.stepType === 15) {
         latestMainModelStepPos = i;
         break;
       }
     }
     const normalizedContextSteps =
       verifiedChildIds.size > 0
-        ? mainState.steps.map((step, idx) => {
+        ? ownSteps.map((step, idx) => {
             if (!RUNNING_SUBAGENT_STEP_STATUSES.has(step.status)) return step;
             const isSubStep =
               !isWaitingSubagentToolName(step.toolCallName) &&
@@ -4333,12 +5067,18 @@ export class ConversationMetricsEngine {
                 Boolean(step.toolCallName && SUBAGENT_TOOL_NAMES.has(step.toolCallName)));
             if (!isSubStep) return step;
             if (step.childConversationIds && step.childConversationIds.length > 0) {
-              const allVerified = step.childConversationIds.every((cid) => verifiedChildIds.has(cid.toLowerCase()));
-              const noneActive = step.childConversationIds.every((cid) => !activeVerifiedChildIds.has(cid.toLowerCase()));
-              if (allVerified && noneActive) {
-                return { ...step, status: 3 };
+              const linkedVerified = step.childConversationIds
+                .map((cid) => cid.toLowerCase())
+                .filter((cid) => verifiedChildIds.has(cid));
+              if (linkedVerified.length > 0) {
+                if (
+                  failedChildCount === 0 &&
+                  linkedVerified.every((cid) => !activeVerifiedChildIds.has(cid))
+                ) {
+                  return { ...step, status: 3 };
+                }
+                return step;
               }
-              return step;
             }
             // 无显式内联 UUID 的历史批次派发步（如通过 summaries/嗅探识别的 Swarm 步），若其后已有新的模型生成步或全部验证子库均已完结，不再重复占活跃位
             if (failedChildCount === 0 && (activeChildSubagents === 0 || idx < latestMainModelStepPos)) {
@@ -4346,8 +5086,64 @@ export class ConversationMetricsEngine {
             }
             return step;
           })
-        : mainState.steps;
+        : ownSteps;
     const combinedSteps = dbPathOverride ? normalizedContextSteps : [...normalizedContextSteps, ...descendants];
+
+    let ownUnmatchedGens = mainState.unmatchedUsageGenerations;
+    if (hasForkSlice) {
+      let hasPreForkSteps = false;
+      let maxPreForkTs: number | null = null;
+      for (const s of mainState.steps) {
+        if (s.idx > forkStepCutoff!) continue;
+        hasPreForkSteps = true;
+        for (const ts of [
+          s.startTimeSeconds,
+          s.createdAtSeconds,
+          s.endTimeSeconds,
+          s.completedAtSeconds,
+          s.finishedGeneratingSeconds,
+          s.generation?.startedAtSeconds,
+        ]) {
+          if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+            maxPreForkTs = maxPreForkTs === null ? ts : Math.max(maxPreForkTs, ts);
+          }
+        }
+      }
+      ownUnmatchedGens = mainState.unmatchedUsageGenerations.filter((item) => {
+        const indices = item.generation.stepIndices;
+        if (indices && indices.length > 0) {
+          return indices.every((idx) => idx > forkStepCutoff!);
+        }
+        if (!hasPreForkSteps) {
+          return item.timestampSeconds !== null && item.timestampSeconds > 0;
+        }
+        if (maxPreForkTs === null) return false;
+        return item.timestampSeconds !== null && item.timestampSeconds > maxPreForkTs;
+      });
+    }
+
+    const latestOwnModelStep = [...normalizedContextSteps]
+      .reverse()
+      .find(step => step.stepType === 15 && step.hasUsage);
+    let effectiveGenMetadata = latestOwnModelStep?.generation;
+    let inheritedContextStep: ParsedConversationStep | undefined;
+    let inheritedGenMetadata: ParsedGenMetadata | undefined;
+    if (hasForkSlice) {
+      if (!effectiveGenMetadata) {
+        const ownGens = [...mainState.generations.entries()]
+          .filter(([, g]) => g.stepIndices && g.stepIndices.length > 0 && g.stepIndices.every(idx => idx > forkStepCutoff!))
+          .sort((a, b) => a[0] - b[0]);
+        effectiveGenMetadata = ownGens[ownGens.length - 1]?.[1];
+      }
+      if (!latestOwnModelStep) {
+        inheritedContextStep = [...mainState.steps]
+          .reverse()
+          .find(s => s.idx <= forkStepCutoff! && s.stepType === 15 && s.hasUsage);
+        inheritedGenMetadata = inheritedContextStep?.generation ?? mainState.genMetadata;
+      }
+    } else if (!effectiveGenMetadata) {
+      effectiveGenMetadata = mainState.genMetadata;
+    }
 
     const effectiveRunningSubagents = Math.max(runningSubagentCount, activeChildSubagents);
     const effectiveSubagentRunning = Boolean(isSubagentRunning || effectiveRunningSubagents > 0);
@@ -4371,12 +5167,11 @@ export class ConversationMetricsEngine {
       isStreaming: Boolean(
         isStreaming ||
           (selfSummaryRunning &&
-            mainIsRecent &&
             !(() => {
               const tail = findLastSubstantiveStep(normalizedContextSteps);
               if (!tail) return false;
               if (tail.stepType === 2 && (tail.status === 3 || tail.status === 5)) return true;
-              return tail.status === 4 || tail.status === 6 || tail.status === 7;
+              return TERMINAL_ABORTED_STEP_STATUSES.has(tail.status);
             })())
       ),
       activityPhase,
@@ -4384,16 +5179,19 @@ export class ConversationMetricsEngine {
       runningSubagentCount: effectiveRunningSubagents,
       subagentCount: dbPathOverride ? undefined : verifiedChildIds.size,
       subagentSteps: totalSubagentSteps,
-      totalStepsOverride: mainState.steps.length + totalSubagentSteps,
+      totalStepsOverride: ownSteps.length + totalSubagentSteps,
       allowDbActiveStepInference: mainIsRecent || isStreaming || effectiveSubagentRunning || selfSummaryRunning,
       isSubagentTrajectory,
+      isBtwTrajectory,
+      inheritedContextStep,
+      inheritedGenMetadata,
       modelId,
       modelCapacity,
       pricingTable,
-      genMetadata: mainState.genMetadata,
+      genMetadata: effectiveGenMetadata,
       executorMetadata: mainState.executorMetadata,
       extraUsageGenerations: [
-        ...mainState.unmatchedUsageGenerations.map(item => ({
+        ...ownUnmatchedGens.map(item => ({
           generation: item.generation,
           isChildStep: false,
           timestampSeconds: item.timestampSeconds,
@@ -4408,7 +5206,12 @@ export class ConversationMetricsEngine {
   }
 
   public clearCache(): void {
+    this.cacheGeneration++;
+    this.pricingGeneration++;
     this.cache.clear();
+    this.terminalChildCache.clear();
+    this.protectedMainDbPaths.clear();
+    this.pendingReads.clear();
     this.verifiedSniffedChildrenByDb.clear();
     this.recentActiveChildUntilByDb.clear();
     this.coldSniffedByDb.clear();

@@ -138,7 +138,7 @@ def read_app_version(resource_root: Path) -> str:
                 return ver
         except Exception:
             continue
-    return "1.1.3"
+    return "1.3.0"
 
 
 def read_build_info(resource_root: Path) -> dict:

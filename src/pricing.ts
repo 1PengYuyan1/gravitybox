@@ -1,6 +1,8 @@
 import {
   normalizeModelId,
   stripModelProviderPrefix,
+  THINKING_EFFORT_DISPLAY_TOKENS,
+  THINKING_EFFORT_SUFFIX_TOKENS,
   TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
 } from './model-identity.js';
 import {
@@ -194,7 +196,7 @@ export function resolvePricingForTimestamp(
       : undefined;
 
   return {
-    model: match.model ?? fallbackModelName ?? (!Array.isArray(entry) ? entry.model : ''),
+    model: match.model?.trim() || fallbackModelName?.trim() || (!Array.isArray(entry) ? entry.model : ''),
     input: match.input,
     output: match.output,
     cached: match.cached,
@@ -214,7 +216,9 @@ export function priceStatus(price: ApiPricing | ApiPricingInterval[], now = Date
 
 const SORTED_DEFAULT_PRICE_KEYS = Object.keys(DEFAULT_API_PRICES).sort((a, b) => b.length - a.length);
 const PRICING_TABLE_SORTED_KEYS_CACHE = new WeakMap<object, readonly string[]>();
-const SUFFIX_VARIANT_RE = /^(?:tiered(?:-(?:extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking|latest|preview|trial))?|(?:extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking|latest|preview|trial|\d{8}|\d{4}-\d{2}-\d{2}|\d{3}))(?:-thinking)?(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2}))?$/;
+const SUFFIX_VARIANT_RE = new RegExp(
+  `^(?:tiered(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest|preview|trial))?|(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest|preview|trial|\\d{8}|\\d{4}-\\d{2}-\\d{2}|\\d{3}))(?:-thinking)?(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}|\\d{2}-\\d{2}))?$`
+);
 
 function getSortedPricingTableKeys(pricingTable: Record<string, ApiPricingEntry>): readonly string[] {
   if (pricingTable === DEFAULT_API_PRICES) return SORTED_DEFAULT_PRICE_KEYS;
@@ -344,7 +348,7 @@ export function validatePricingIntervals(value: ApiPricingInterval[], key: strin
 
 export function validateRawPrices(table: unknown): Record<string, ApiPricingEntry> {
   if (!table || typeof table !== 'object' || Array.isArray(table)) throw Error(bt('pricing.err.table_invalid'));
-  const result: Record<string, ApiPricingEntry> = {};
+  const result: Record<string, ApiPricingEntry> = Object.create(null);
   for (const [key, value] of Object.entries(table)) {
     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error(bt('pricing.err.illegal_entry_name', { key }));
     if (Array.isArray(value)) {
@@ -383,27 +387,42 @@ export function mergePricingEntries(
     try {
       const validated = validateRawPrices({ [key]: value });
       const incoming = validated[key];
-      const base = merged[key];
+      const base = Object.hasOwn(merged, key) ? merged[key] : undefined;
       const baseProv = base && !Array.isArray(base) ? base.provenance : undefined;
+      let nextEntry: ApiPricingEntry | undefined = incoming;
       if (incoming && baseProv) {
         if (Array.isArray(incoming)) {
-          for (const iv of incoming) {
-            iv.provenance = mergeIntervalProvenance(iv, baseProv);
-          }
+          nextEntry = incoming.map((iv) => ({
+            ...iv,
+            provenance: mergeIntervalProvenance(iv, baseProv),
+          }));
         } else {
-          if (incoming.provenance) {
-            incoming.provenance = { ...baseProv, ...incoming.provenance };
-          } else {
-            incoming.provenance = { ...baseProv };
-          }
-          if (Array.isArray(incoming.intervals)) {
-            for (const iv of incoming.intervals) {
-              iv.provenance = mergeIntervalProvenance(iv, baseProv);
-            }
-          }
+          nextEntry = {
+            ...incoming,
+            provenance: incoming.provenance ? { ...baseProv, ...incoming.provenance } : { ...baseProv },
+            ...(Array.isArray(incoming.intervals)
+              ? {
+                  intervals: incoming.intervals.map((iv) => ({
+                    ...iv,
+                    provenance: mergeIntervalProvenance(iv, baseProv),
+                  })),
+                }
+              : {}),
+          };
         }
+      } else if (incoming) {
+        nextEntry = Array.isArray(incoming)
+          ? incoming.map((iv) => ({ ...iv }))
+          : {
+              ...incoming,
+              ...(Array.isArray(incoming.intervals)
+                ? { intervals: incoming.intervals.map((iv) => ({ ...iv })) }
+                : {}),
+            };
       }
-      Object.assign(merged, validated);
+      if (nextEntry) {
+        merged[key] = nextEntry;
+      }
       if (acceptedKeys) acceptedKeys.add(key);
     } catch {
       warnings.push(warningPrefix + key);
@@ -599,19 +618,42 @@ const CATALOG_TIER_ORDER: Record<string, number> = {
   FREE: 5,
 };
 
+const NON_COMMERCIAL_TIER_SENTINELS_RE =
+  /^(?:unknown|none|null|undefined|unspecified|default|n\/a|na|empty|other)$/i;
+const INTERNAL_NON_TIER_WORD_RE = /\b(?:prototype|internal|debug|test)\b/i;
+
+export function sanitizeFallbackTierLabel(rawTier: unknown): string {
+  const raw = typeof rawTier === 'string' ? rawTier.trim() : '';
+  if (!raw || raw.length > 48) return '';
+  if (INTERNAL_NON_TIER_WORD_RE.test(raw)) return '';
+  const cleaned = raw
+    .replace(/^(?:g1|agy|google[\s_-]*ai|google[\s_-]*one|antigravity)[\s_-]+/i, '')
+    .replace(/[\s_-]+(?:tier|plan)$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length > 32 || !/[a-z]/i.test(cleaned)) return '';
+  if (cleaned.split(' ').length > 3) return '';
+  if (NON_COMMERCIAL_TIER_SENTINELS_RE.test(cleaned) || INTERNAL_NON_TIER_WORD_RE.test(cleaned)) {
+    return '';
+  }
+  return cleaned.toUpperCase();
+}
+
 export function normalizeCatalogTierLabel(rawTier: unknown): string {
   const text = typeof rawTier === 'string' ? rawTier.trim() : '';
   if (!text) return '';
+  const tokenized = text.replace(/[_-]+/g, ' ');
   if (/ultra/i.test(text)) return 'ULTRA';
   if (/enterprise/i.test(text)) return 'ENTERPRISE';
-  if (/\b(?:team|teams|business|workspace)\b/i.test(text)) return 'TEAM';
-  if (/\bplus\b/i.test(text)) return 'PLUS';
-  if (/\bpro\b/i.test(text)) return 'PRO';
-  if (/\b(?:free|starter|trial)\b/i.test(text)) return 'FREE';
-  return '';
+  if (/\b(?:team|teams|business|workspace)\b/i.test(tokenized)) return 'TEAM';
+  if (/\bplus\b/i.test(tokenized)) return 'PLUS';
+  if (/\b(?:pro|ai\s+premium)\b/i.test(tokenized)) return 'PRO';
+  if (/\b(?:free|starter|trial)\b/i.test(tokenized)) return 'FREE';
+  return sanitizeFallbackTierLabel(text);
 }
 
-function compareCatalogTiers(a: string, b: string): number {
+export function compareCatalogTiers(a: string, b: string): number {
   const ra = CATALOG_TIER_ORDER[a] ?? 99;
   const rb = CATALOG_TIER_ORDER[b] ?? 99;
   return ra !== rb ? ra - rb : a.localeCompare(b);
@@ -645,10 +687,15 @@ interface ExtractedCatalogCandidate {
 const UNPRICED_THINKING_SUFFIX_LABELS: Record<string, string> = {
   minimal: 'Minimal',
   'extra-low': 'Extra Low',
+  extralow: 'Extra Low',
+  'x-low': 'Extra Low',
+  xlow: 'Extra Low',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
   xhigh: 'XHigh',
+  'x-high': 'XHigh',
+  extrahigh: 'XHigh',
   extra: 'Extra',
   'extra-high': 'Extra High',
   max: 'Max',
@@ -669,10 +716,23 @@ const UNPRICED_VARIANT_ORDER: Record<string, number> = {
   Orchestrator: 9,
 };
 
+const DISPLAY_TIER_PAREN_RE = new RegExp(
+  `\\s*[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*[）)]\\s*$`,
+  'i',
+);
+const DISPLAY_TIER_SPACE_RE = new RegExp(
+  `\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*$`,
+  'i',
+);
+const UNPRICED_THINKING_SUFFIX_RE = new RegExp(
+  `^(.+?)(?:-tiered)?-(${THINKING_EFFORT_SUFFIX_TOKENS})$`,
+  'i',
+);
+
 function stripDisplayTierSuffix(displayName: string): string {
   const cleaned = displayName
-    .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\s*[）)]\s*$/i, '')
-    .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\s*$/i, '')
+    .replace(DISPLAY_TIER_PAREN_RE, '')
+    .replace(DISPLAY_TIER_SPACE_RE, '')
     .trim();
   return cleaned || displayName;
 }
@@ -695,21 +755,21 @@ function foldUnpricedLiveCandidate(
       isOrchestratorVariant: true,
     };
   }
-  if (/^(?:gemini|claude|gpt|o[1-9])/.test(canonicalKey)) {
-    const suffixMatch = canonicalKey.match(
-      /^(.+?)(?:-tiered)?-(extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking)$/i
-    );
+  if (canonicalKey && !/^(?:chat_|tab_|model_placeholder_)/i.test(canonicalKey)) {
+    const suffixMatch = canonicalKey.match(UNPRICED_THINKING_SUFFIX_RE);
     if (suffixMatch) {
       const baseKey = suffixMatch[1]!;
-      const rawSuffix = suffixMatch[2]!.toLowerCase();
-      return {
-        canonicalKey: baseKey,
-        displayName: stripDisplayTierSuffix(rawDisplayName),
-        variantLabel: UNPRICED_THINKING_SUFFIX_LABELS[rawSuffix] ?? rawSuffix,
-      };
+      if (baseKey.length >= 2 && /[a-z0-9]/i.test(baseKey)) {
+        const rawSuffix = suffixMatch[2]!.toLowerCase();
+        return {
+          canonicalKey: baseKey,
+          displayName: stripDisplayTierSuffix(rawDisplayName),
+          variantLabel: UNPRICED_THINKING_SUFFIX_LABELS[rawSuffix] ?? rawSuffix,
+        };
+      }
     }
     const bareTieredMatch = canonicalKey.match(/^(.+)-tiered$/i);
-    if (bareTieredMatch) {
+    if (bareTieredMatch && bareTieredMatch[1]!.length >= 2 && /[a-z0-9]/i.test(bareTieredMatch[1]!)) {
       return {
         canonicalKey: bareTieredMatch[1]!,
         displayName: stripDisplayTierSuffix(rawDisplayName),
@@ -801,10 +861,18 @@ function extractCatalogModels(
       continue;
     }
     const isPricedFlashLite = isPricedCatalogFlashLiteModel(baseId, initialKey, knownPricedKeys);
+    const nonTieredBaseId = stripModelProviderPrefix(baseId)
+      .trim()
+      .replace(/[-_]tiered(?=$|[-_])/gi, '');
+    const isFallbackTieredChatModel =
+      (rawInSelector === undefined || rawInSelector === null) &&
+      Boolean(nonTieredBaseId) &&
+      !isInternalNonChatModelId(nonTieredBaseId);
     const isActiveTieredVariant = isTieredVariantModelId(baseId) && (
       effectiveActiveSet.has(initialKey) ||
       Boolean(resolvedPricing) ||
-      explicitlyInSelector
+      explicitlyInSelector ||
+      isFallbackTieredChatModel
     );
     if (
       !effectiveActiveSet.has(normBase) &&
@@ -836,7 +904,7 @@ function extractCatalogModels(
   }
 
   const isOpenAiFamily = (key: string): boolean =>
-    key.startsWith('gpt-') || /^o[1-9](?:$|[-_])/.test(key);
+    key.startsWith('gpt-') || /^o(?:[1-9]|[1-9]\d+)(?:$|[-_])/.test(key);
   const hasEnabledActiveClaude = parsed.some(
     (c) => !c.disabled && c.canonicalKey.startsWith('claude-') && effectiveActiveSet.has(c.canonicalKey)
   );
@@ -1158,15 +1226,18 @@ export function lookupPricingEntry(
   if (!modelName || modelName.includes('未知模型') || modelName.toLowerCase().includes('unknown')) {
     return null;
   }
-  const direct = pricingTable[modelName];
-  if (direct) return { key: modelName, entry: direct };
+  if (Object.hasOwn(pricingTable, modelName)) {
+    const direct = pricingTable[modelName];
+    if (direct) return { key: modelName, entry: direct };
+  }
   const normalizedDirect = normalizeModelId(modelName);
-  if (normalizedDirect && pricingTable[normalizedDirect]) {
+  if (normalizedDirect && Object.hasOwn(pricingTable, normalizedDirect) && pricingTable[normalizedDirect]) {
     return { key: normalizedDirect, entry: pricingTable[normalizedDirect]! };
   }
   const canonicalKey = matchPricingKeysWithCandidates(modelName, getSortedPricingTableKeys(pricingTable));
-  const matched = pricingTable[canonicalKey];
-  if (matched) return { key: canonicalKey, entry: matched };
+  if (canonicalKey && Object.hasOwn(pricingTable, canonicalKey) && pricingTable[canonicalKey]) {
+    return { key: canonicalKey, entry: pricingTable[canonicalKey]! };
+  }
   return null;
 }
 

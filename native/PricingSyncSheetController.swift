@@ -3,6 +3,7 @@ import Cocoa
 private final class SourceLinkButton: NSButton {
     let sourceURL: URL
     private var hoverTracking: NSTrackingArea?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private var hovered = false {
         didSet {
             if oldValue != hovered { updateAppearance() }
@@ -29,7 +30,7 @@ private final class SourceLinkButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
 
     private func updateAppearance() {
-        let color = hovered ? Design.blue.withAlphaComponent(0.75) : Design.blue
+        let color = hovered ? Design.dynamicAlpha(Design.blue, 0.75, 0.75) : Design.blue
         var attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: color,
@@ -39,6 +40,12 @@ private final class SourceLinkButton: NSButton {
         }
         attributedTitle = NSAttributedString(string: title, attributes: attrs)
         invalidateIntrinsicContentSize()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+        needsDisplay = true
     }
 
     override func resetCursorRects() {
@@ -60,6 +67,7 @@ private final class SourceLinkButton: NSButton {
 
 private final class RetiredToggleButton: NSButton {
     override var allowsVibrancy: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private let labelFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
     private var hoverTracking: NSTrackingArea?
     private var hovered = false {
@@ -480,6 +488,8 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         return [modelTitle]
     }
 
+    private static let cardBoxFillColor = Design.dynamicAlpha(Design.color(0x000000, 0xFFFFFF), 0.022, 0.035)
+
     private func makeCardBox(body: NSView, alpha: CGFloat = 1.0) -> DesignCardBox {
         let card = DesignCardBox()
         card.boxType = .custom
@@ -487,11 +497,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         card.borderWidth = 0.5
         card.borderColor = Design.border
         card.enablesHoverHighlight = false
-        card.fillColor = NSColor(name: nil) { app in
-            app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                ? NSColor.white.withAlphaComponent(0.035)
-                : NSColor.black.withAlphaComponent(0.022)
-        }
+        card.fillColor = Self.cardBoxFillColor
         card.contentViewMargins = .zero
         card.alphaValue = alpha
         card.addSubview(body)
@@ -579,9 +585,15 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             rateParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(cacheWriteRate)]))
         }
         rateParts.append(L10n.t("pricing_sheet.rate.output", ["rate": Self.fmtRate(outputRate)]))
-        let rateLabel = text(rateParts.joined(separator: " \u{00B7} "), size: 11.5, weight: .medium, color: .labelColor)
+        let fullRateText = rateParts.joined(separator: " \u{00B7} ")
+        let rateLabel = text(fullRateText, size: 11.5, weight: .medium, color: .labelColor)
         rateLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
-        rateLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        rateLabel.maximumNumberOfLines = 1
+        rateLabel.lineBreakMode = .byTruncatingTail
+        rateLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
+        if rateParts.count >= 4 || fullRateText.count > 48 {
+            rateLabel.toolTip = fullRateText
+        }
 
         var trailingMetaViews: [NSView] = []
         if !rowMetaText.isEmpty {
@@ -602,9 +614,18 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         if !trailingMetaViews.isEmpty {
             let metaGroup = horizontal(trailingMetaViews, spacing: 8)
             metaGroup.alignment = .centerY
-            let row = horizontal([rateLabel, flexibleSpace(), metaGroup], spacing: 8)
-            row.alignment = .centerY
-            bottomRow = row
+            if rateParts.count >= 4 && !rowMetaText.isEmpty {
+                let metaRow = horizontal([flexibleSpace(), metaGroup], spacing: 8)
+                metaRow.alignment = .centerY
+                let stacked = vertical([rateLabel, metaRow], spacing: 4)
+                fillWidth(rateLabel, in: stacked)
+                fillWidth(metaRow, in: stacked)
+                bottomRow = stacked
+            } else {
+                let row = horizontal([rateLabel, flexibleSpace(), metaGroup], spacing: 8)
+                row.alignment = .centerY
+                bottomRow = row
+            }
         } else {
             bottomRow = rateLabel
         }
@@ -949,14 +970,22 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         let badgeTint: NSColor = synced ? .systemGreen : accessibleWarningColor()
         statusIconBox.fillColor = NSColor(name: nil) { app in
             let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return badgeTint.withAlphaComponent(isDark ? 0.18 : 0.11)
+            var resolved = badgeTint
+            app.performAsCurrentDrawingAppearance {
+                resolved = badgeTint.withAlphaComponent(isDark ? 0.18 : 0.11)
+            }
+            return resolved
         }
         statusIconBox.borderColor = NSColor(name: nil) { app in
             let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return badgeTint.withAlphaComponent(isDark ? 0.34 : 0.20)
+            var resolved = badgeTint
+            app.performAsCurrentDrawingAppearance {
+                resolved = badgeTint.withAlphaComponent(isDark ? 0.34 : 0.20)
+            }
+            return resolved
         }
         if synced {
-            statusIconView.image = NSImage(systemSymbolName: "checkmark.seal.fill", accessibilityDescription: nil)
+            statusIconView.image = NSImage(systemSymbolName: "dollarsign.arrow.circlepath", accessibilityDescription: nil)
             statusIconView.contentTintColor = .systemGreen
             titleLabel.stringValue = healedCount > 0 ? L10n.t("pricing_sheet.synced_healed") : L10n.t("pricing_sheet.synced")
             if healedCount > 0 {
@@ -971,7 +1000,10 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             statusIconView.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
             statusIconView.contentTintColor = accessibleWarningColor()
             titleLabel.stringValue = L10n.t("pricing_sheet.sync_incomplete")
-            subtitleLabel.stringValue = (err?.isEmpty == false) ? L10n.t("pricing_sheet.check_hint", ["error": err!]) : L10n.t("pricing_sheet.remote_unreachable")
+            let safeErr = (err?.isEmpty == false)
+                ? AccountIdentity.maskEmailsInText(err!, masked: AccountIdentity.isPrivacyMaskEnabled)
+                : ""
+            subtitleLabel.stringValue = !safeErr.isEmpty ? L10n.t("pricing_sheet.check_hint", ["error": safeErr]) : L10n.t("pricing_sheet.remote_unreachable")
             subtitleLabel.isHidden = false
             summaryPill.tint = accessibleWarningColor()
         }
@@ -1011,7 +1043,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             bannerBox.enablesHoverHighlight = false
             bannerBox.contentViewMargins = .zero
 
-            let bannerIcon = symbol("sparkles", size: 12.5, color: accessibleWarningColor())
+            let bannerIcon = symbol("tag.slash", size: 12.5, color: accessibleWarningColor())
             bannerIcon.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
                 bannerIcon.widthAnchor.constraint(equalToConstant: 14),
@@ -1195,17 +1227,18 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         guard !checking else { return }
         checking = true
         recheckBtn.setBusy(true, available: true)
-        app.bridge.send(["command": "pricing_sync_check"]) { [weak self] result in
+        let appRef = app
+        app.bridge.send(["command": "pricing_sync_check"]) { [weak self, weak appRef] result in
+            if case .success(let payload) = result, payload["synced"] as? Bool == true {
+                appRef?.invalidateUsageReportCache()
+                appRef?.overview?.fetch()
+                appRef?.usagePage?.fetch(force: true)
+            }
             guard let self else { return }
             self.checking = false
             self.recheckBtn.setBusy(false, available: self.app.reachable)
             if case .success(let payload) = result {
                 self.apply(payload: payload)
-                if payload["synced"] as? Bool == true {
-                    self.app.invalidateUsageReportCache()
-                    self.app.overview?.fetch()
-                    self.app.usagePage?.fetch(force: true)
-                }
             } else if case .failure(let err) = result {
                 self.app.showMessage(L10n.t("pricing_sheet.check_failed", ["error": err.localizedDescription]), error: true)
             }

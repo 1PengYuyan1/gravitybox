@@ -1,0 +1,38 @@
+cask "gravitybox" do
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+
+  url "https://github.com/Enzoo404/gravitybox/releases/download/v#{version}/GravityBox-#{version}-arm64.dmg"
+  name "GravityBox"
+  desc "Lightweight, non-invasive companion toolbox for Google Antigravity"
+  homepage "https://github.com/Enzoo404/gravitybox"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on arch: :arm64
+  depends_on macos: ">= :sonoma"
+
+  app "GravityBox.app"
+
+  uninstall quit:      "local.gravitybox.app",
+            launchctl: "local.gravitybox.lifecycle"
+
+  zap trash: [
+    "~/Library/Application Support/GravityBox",
+    "~/Library/Caches/GravityBox",
+    "~/Library/LaunchAgents/local.gravitybox.lifecycle.plist",
+    "~/Library/Preferences/local.gravitybox.app.plist",
+    "~/Library/Saved Application State/local.gravitybox.app.savedState",
+  ]
+
+  caveats <<~EOS
+    GravityBox is open-source and currently ad-hoc signed (not Apple-notarized).
+    If macOS blocks the first launch, clear quarantine once:
+      xattr -cr /Applications/GravityBox.app
+
+    Intel (x86_64) Macs are not covered by prebuilt releases; build from source instead.
+  EOS
+end

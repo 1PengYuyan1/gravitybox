@@ -1,0 +1,1561 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import {
+  displayAccountIdentity,
+  formatDetachedDaemonKinds,
+  maskEmailsInText,
+} from '../lib/format';
+import {
+  getSystemLocales,
+  normalizeLanguageSetting,
+  resolveLocale,
+  translate,
+  type ResolvedLocale,
+} from '../lib/i18n';
+import {
+  backendRequest,
+  getAppInfo,
+  getAntigravityRunning,
+  launchAntigravity,
+  listenEvent,
+  loadUiConfig,
+  quitAntigravityAndWait,
+  restartBackend,
+  safeRelaunchAntigravity,
+  saveUiConfig,
+  setTrayAutohideSuppressed,
+  setWindowDarkMode,
+  syncTrayLanguage,
+} from '../lib/tauri';
+import type {
+  AccountRecord,
+  AccountsListReply,
+  AppInfo,
+  AutoSwitchConfig,
+  AutoSwitchPreview,
+  DashboardSummaryReply,
+  EnvironmentNode,
+  FixedUsagePeriodKey,
+  LanguageSetting,
+  LiveStatus,
+  MaintenanceScanReply,
+  PageKey,
+  ProxyInfo,
+  ProxyMode,
+  ReleaseUpdateCheckReply,
+  SwitchPreflightReply,
+  ThemeMode,
+  UiConfig,
+  UsagePeriodKey,
+  UsageSummaryReply,
+} from '../lib/types';
+import type { ToastMessage } from '../components/Toast';
+
+export interface UpdateCheckState {
+  status: 'idle' | 'checking' | 'upToDate' | 'available' | 'failed';
+  currentVersion?: string;
+  latestVersion?: string | null;
+  releaseUrl?: string | null;
+  publishedAt?: string | null;
+  error?: string;
+  checkedAt?: number;
+}
+
+export interface ConfirmDialogState {
+  title: string;
+  body: string;
+  confirmLabel: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  resolve: (confirmed: boolean) => void;
+}
+
+const DEFAULT_CONFIG: UiConfig = {
+  schema: 2,
+  lastPage: 0,
+  quotaRefreshMinutes: 0,
+  hudEnabled: true,
+  autoPricingSyncEnabled: false,
+  autoDictionarySyncEnabled: false,
+  launchAntigravityOnStart: false,
+  syncAntigravityLifecycle: false,
+  autoUpdateEnabled: false,
+  accountsCollapsed: false,
+  menuSelectedTab: 0,
+  menuUsagePeriod: 0,
+  menuUsageEnvironmentId: 'all',
+  menuTrendMetric: 'tokens',
+  applicationChannel: 'stable',
+  appLanguage: 'system',
+  themeMode: 'system',
+  antigravityProxyMode: 'off',
+  antigravityProxyManualUrl: '',
+  privacyMaskAccounts: false,
+};
+
+const PAGE_INDEX_MAP: PageKey[] = ['overview', 'accounts', 'usage', 'settings', 'about'];
+
+interface AppContextValue {
+  windowRole: 'main' | 'tray';
+  config: UiConfig;
+  updateConfig: (patch: Partial<UiConfig>) => Promise<void>;
+  locale: ResolvedLocale;
+  languageSetting: LanguageSetting;
+  setLanguage: (lang: LanguageSetting) => Promise<void>;
+  themeMode: ThemeMode;
+  isDark: boolean;
+  setThemeMode: (mode: ThemeMode) => Promise<void>;
+  t: (key: string, params?: Record<string, string | number>, fallback?: string) => string;
+
+  activePage: PageKey;
+  setActivePage: (page: PageKey) => void;
+
+  appInfo: AppInfo | null;
+  reachable: boolean;
+  status: LiveStatus;
+  dashboard: DashboardSummaryReply | null;
+  accountsPayload: AccountsListReply | null;
+  accounts: AccountRecord[];
+  activeAccountId: string;
+  hasPendingSwitch: boolean;
+  autoSwitchConfig: AutoSwitchConfig;
+  autoSwitchPreview: AutoSwitchPreview | null;
+  usageByPeriod: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
+  usageLoading: Partial<Record<UsagePeriodKey, boolean>>;
+  usageErrors: Partial<Record<UsagePeriodKey, string>>;
+  maintenanceScan: MaintenanceScanReply | null;
+  proxyInfo: ProxyInfo | null;
+  environments: EnvironmentNode[];
+  sshEnvironments: EnvironmentNode[];
+  sshWindowsCount: number;
+  activeSshHosts: string[];
+  remoteSyncing: boolean;
+  updateCheck: UpdateCheckState;
+
+  quotaRefreshing: boolean;
+  refreshingAccountIds: Set<string>;
+  relaunching: boolean;
+  switchingAccount: boolean;
+
+  maskText: (raw: string | undefined | null) => string;
+  checkForUpdates: (opts?: { silent?: boolean }) => Promise<ReleaseUpdateCheckReply | null>;
+  refreshAll: (force?: boolean) => Promise<void>;
+  fetchDashboard: (force?: boolean, environmentId?: string) => Promise<DashboardSummaryReply | null>;
+  fetchAccounts: () => Promise<void>;
+  fetchAutoSwitch: () => Promise<void>;
+  fetchUsage: (
+    period: UsagePeriodKey,
+    force?: boolean,
+    environmentId?: string,
+    accountId?: string,
+    startDate?: string,
+    endDate?: string,
+  ) => Promise<UsageSummaryReply | null>;
+  fetchMaintenanceScan: (retentionDays?: number, force?: boolean) => Promise<MaintenanceScanReply | null>;
+  fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
+  applyProxy: (mode: ProxyMode, manualUrl?: string) => Promise<ProxyInfo>;
+  refreshRemoteEnvironments: (environmentId?: string) => Promise<void>;
+  refreshAllQuotas: (opts?: { silent?: boolean }) => Promise<void>;
+  refreshSingleAccountQuota: (id: string) => Promise<void>;
+  toggleLocalization: (enable: boolean) => Promise<void>;
+  toggleHud: (enable: boolean) => Promise<void>;
+  openAntigravity: () => Promise<void>;
+  triggerSafeRelaunch: () => Promise<void>;
+  closeAntigravitySafely: (
+    timeoutMs?: number,
+    purpose?: 'switch' | 'maintenance',
+    preConfirmedBackgroundExit?: boolean,
+  ) => Promise<{ closed: boolean; reason?: string }>;
+  interactiveSwitchAccount: (acc: { id: string; email: string; name?: string }) => Promise<void>;
+  reconnectBackend: () => Promise<void>;
+
+  toast: ToastMessage | null;
+  showToast: (message: string, error?: boolean) => void;
+  clearToast: () => void;
+  confirmDialog: ConfirmDialogState | null;
+  askConfirm: (opts: Omit<ConfirmDialogState, 'resolve'>) => Promise<boolean>;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+function readInitialThemeMode(): ThemeMode {
+  try {
+    const saved = localStorage.getItem('gb.theme');
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // Ignore storage unavailable
+  }
+  return 'system';
+}
+
+export function AppProvider({
+  windowRole,
+  children,
+}: {
+  windowRole: 'main' | 'tray';
+  children: ReactNode;
+}) {
+  const [config, setConfig] = useState<UiConfig>(() => ({
+    ...DEFAULT_CONFIG,
+    themeMode: readInitialThemeMode(),
+  }));
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false,
+  );
+  const [activePage, setActivePageState] = useState<PageKey>('overview');
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [reachable, setReachable] = useState<boolean>(false);
+  const [status, setStatus] = useState<LiveStatus>({ mode: 'starting' });
+  const [dashboard, setDashboard] = useState<DashboardSummaryReply | null>(null);
+  const [accountsPayload, setAccountsPayload] = useState<AccountsListReply | null>(null);
+  const [autoSwitchConfig, setAutoSwitchConfig] = useState<AutoSwitchConfig>({
+    enabled: false,
+    strategy: 'priority',
+    monitored_model: 'all',
+    reserve_percentage: 10,
+    candidate_min_percentage: 30,
+  });
+  const [autoSwitchPreview, setAutoSwitchPreview] = useState<AutoSwitchPreview | null>(null);
+  const [usageByPeriod, setUsageByPeriod] = useState<Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>>({});
+  const [usageLoading, setUsageLoading] = useState<Partial<Record<UsagePeriodKey, boolean>>>({});
+  const [usageErrors, setUsageErrors] = useState<Partial<Record<UsagePeriodKey, string>>>({});
+  const [maintenanceScan, setMaintenanceScan] = useState<MaintenanceScanReply | null>(null);
+  const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
+  const [remoteSyncing, setRemoteSyncing] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({ status: 'idle' });
+  const [configLoaded, setConfigLoaded] = useState(false);
+
+  const [quotaRefreshing, setQuotaRefreshing] = useState(false);
+  const [refreshingAccountIds, setRefreshingAccountIds] = useState<Set<string>>(new Set());
+  const [relaunching, setRelaunching] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const timersRef = useRef<Set<number>>(new Set());
+  const configRef = useRef<UiConfig>(config);
+  const configRevisionRef = useRef(0);
+  const statusFingerprintRef = useRef('');
+  const mountedRef = useRef(true);
+  const updateCheckInFlightRef = useRef(false);
+  const quotaRefreshLockRef = useRef(false);
+
+  const environments = useMemo<EnvironmentNode[]>(() => {
+    const raw =
+      dashboard?.environments ??
+      status.environments ??
+      dashboard?.remoteSessions ??
+      status.remoteSessions ??
+      [];
+    return Array.isArray(raw) ? raw : [];
+  }, [dashboard?.environments, dashboard?.remoteSessions, status.environments, status.remoteSessions]);
+
+  const sshEnvironments = useMemo<EnvironmentNode[]>(() => {
+    return environments.filter((env) => {
+      const id = String(env.environmentId ?? env.id ?? '').trim();
+      const kind = String(env.kind ?? '').trim().toLowerCase();
+      return kind === 'ssh' || id.startsWith('ssh:') || id.startsWith('host:');
+    });
+  }, [environments]);
+
+  const accounts = useMemo(() => accountsPayload?.accounts ?? [], [accountsPayload]);
+
+  const knownEmails = useMemo(() => {
+    const set = new Set<string>();
+    const push = (raw: unknown) => {
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      if (s) set.add(s);
+    };
+    push(status.activeAccountEmail);
+    push(status.liveAccountEmail);
+    push(dashboard?.accounts?.activeEmail);
+    for (const acc of accounts) {
+      push(acc.email);
+    }
+    for (const env of sshEnvironments) {
+      const rec = env as Record<string, unknown>;
+      const quotaObj = rec.quota && typeof rec.quota === 'object' ? (rec.quota as Record<string, unknown>) : null;
+      push(rec.accountEmail);
+      push(rec.account_email);
+      push(env.email);
+      push(quotaObj?.email);
+    }
+    return Array.from(set);
+  }, [accounts, dashboard?.accounts?.activeEmail, sshEnvironments, status.activeAccountEmail, status.liveAccountEmail]);
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      fn();
+    }, ms);
+    timersRef.current.add(id);
+    return id;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      for (const id of timersRef.current) {
+        window.clearTimeout(id);
+      }
+      timersRef.current.clear();
+    };
+  }, []);
+
+  const languageSetting = normalizeLanguageSetting(config.appLanguage);
+  const locale: ResolvedLocale = useMemo(() => resolveLocale(languageSetting), [languageSetting]);
+  const themeMode: ThemeMode = config.themeMode ?? 'system';
+  const isDark = themeMode === 'dark' || (themeMode === 'system' && systemDark);
+
+  const t = useCallback(
+    (key: string, params?: Record<string, string | number>, fallback?: string) =>
+      translate(locale, key, params, fallback),
+    [locale],
+  );
+
+  const maskText = useCallback(
+    (raw: string | undefined | null): string =>
+      maskEmailsInText(String(raw ?? ''), knownEmails, Boolean(config.privacyMaskAccounts)),
+    [knownEmails, config.privacyMaskAccounts],
+  );
+
+  // Store raw toast message so ToastBanner renders live-masked text via maskText when Ctrl+Shift+M toggles
+  const showToast = useCallback((message: string, error = false) => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), message, error });
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, error ? 5500 : 3400);
+  }, []);
+
+  const clearToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
+  const askConfirm = useCallback(
+    async (opts: Omit<ConfirmDialogState, 'resolve'>) => {
+      if (windowRole === 'tray') {
+        await setTrayAutohideSuppressed(true, true).catch(() => {});
+      }
+      return new Promise<boolean>((resolve) => {
+        setConfirmDialog({
+          ...opts,
+          resolve: (confirmed: boolean) => {
+            setConfirmDialog(null);
+            resolve(confirmed);
+          },
+        });
+      });
+    },
+    [windowRole],
+  );
+
+  // VC-P1-30 & VC-P3-13 / PE-04: Persist config.themeMode and only touch native DWM after configLoaded on main window
+  useEffect(() => {
+    document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+    if (configLoaded) {
+      try {
+        localStorage.setItem('gb.theme', config.themeMode ?? 'system');
+      } catch {
+        // Ignore storage unavailable
+      }
+      if (windowRole === 'main') {
+        void setWindowDarkMode(isDark);
+      }
+    }
+  }, [isDark, configLoaded, config.themeMode, windowRole]);
+
+  // Listen to OS color scheme changes
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handler = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, []);
+
+  // Keep native tray menu language synced once config is loaded on main window
+  useEffect(() => {
+    if (configLoaded && windowRole === 'main') {
+      void syncTrayLanguage(locale === 'en');
+    }
+  }, [locale, configLoaded, windowRole]);
+
+  // VC-P1-30: Send only the changed Partial<UiConfig> patch for Rust field-level merge
+  const updateConfig = useCallback(async (patch: Partial<UiConfig>) => {
+    const rev = ++configRevisionRef.current;
+    const next: UiConfig = { ...configRef.current, ...patch };
+    configRef.current = next;
+    setConfig(next);
+    try {
+      const merged = await saveUiConfig(patch);
+      if (
+        merged &&
+        typeof merged.schema === 'number' &&
+        configRevisionRef.current === rev &&
+        mountedRef.current
+      ) {
+        configRef.current = merged;
+        setConfig(merged);
+      }
+    } catch {
+      // Ignore transient disk write failure
+    }
+  }, []);
+
+  const setActivePage = useCallback(
+    (page: PageKey) => {
+      setActivePageState(page);
+      const idx = PAGE_INDEX_MAP.indexOf(page);
+      if (idx >= 0 && windowRole === 'main') {
+        void updateConfig({ lastPage: idx });
+      }
+    },
+    [updateConfig, windowRole],
+  );
+
+  // VC-P1-31: Status fingerprint comparison avoids unnecessary full-tree re-renders
+  const fetchStatus = useCallback(async (): Promise<boolean> => {
+    try {
+      const res = await backendRequest<{ ok?: boolean; status?: LiveStatus }>({
+        command: 'status',
+        includeTasks: false,
+      });
+      if (!mountedRef.current) return true;
+      setReachable(true);
+      if (res?.status) {
+        const fp = JSON.stringify(res.status);
+        if (fp !== statusFingerprintRef.current) {
+          statusFingerprintRef.current = fp;
+          setStatus(res.status);
+        }
+      }
+      return true;
+    } catch {
+      if (mountedRef.current) setReachable(false);
+      return false;
+    }
+  }, []);
+
+  const fetchDashboard = useCallback(
+    async (_force = false, environmentId?: string): Promise<DashboardSummaryReply | null> => {
+      try {
+        const scoped = Boolean(environmentId && environmentId !== 'all');
+        const payload: Record<string, unknown> = { command: 'dashboard_summary' };
+        if (scoped) {
+          payload.environmentId = environmentId;
+        }
+        const res = await backendRequest<DashboardSummaryReply>(payload);
+        if (!mountedRef.current) return res;
+        setReachable(true);
+        if (!scoped) {
+          setDashboard(res);
+          if (res?.usage?.periods) {
+            setUsageByPeriod((prev) => ({ ...prev, ...res.usage!.periods }));
+          }
+        }
+        return res;
+      } catch {
+        // Retain previous dashboard snapshot on transient failure
+        return null;
+      }
+    },
+    [],
+  );
+
+  const fetchAccounts = useCallback(async () => {
+    try {
+      const res = await backendRequest<AccountsListReply>({ command: 'account_list' });
+      setReachable(true);
+      setAccountsPayload(res);
+    } catch {
+      // Keep last known list
+    }
+  }, []);
+
+  const fetchAutoSwitch = useCallback(async () => {
+    try {
+      const res = await backendRequest<{ config?: AutoSwitchConfig }>({ command: 'auto_switch_get' });
+      if (res?.config) {
+        setAutoSwitchConfig(res.config);
+        if (res.config.enabled) {
+          const preview = await backendRequest<AutoSwitchPreview>({
+            command: 'auto_switch_best',
+            preview: true,
+          }).catch(() => null);
+          setAutoSwitchPreview(preview);
+        } else {
+          setAutoSwitchPreview(null);
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const fetchUsage = useCallback(
+    async (
+      period: UsagePeriodKey,
+      force = false,
+      environmentId?: string,
+      accountId?: string,
+      startDate?: string,
+      endDate?: string,
+    ): Promise<UsageSummaryReply | null> => {
+      setUsageLoading((prev) => ({ ...prev, [period]: true }));
+      try {
+        const isAllEnv = !environmentId || environmentId === 'all';
+        const isAllAcc = !accountId || accountId === 'all';
+        const cleanStart = (startDate ?? '').trim();
+        const cleanEnd = (endDate ?? '').trim();
+        const res = await backendRequest<UsageSummaryReply>({
+          command: 'usage_summary',
+          period,
+          ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
+          ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
+          ...(force ? { force: true } : {}),
+          ...(!isAllEnv ? { environmentId } : {}),
+          ...(!isAllAcc ? { accountId } : {}),
+        });
+        setReachable(true);
+        setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
+        if (period !== 'custom' && isAllEnv && isAllAcc) {
+          if (res?.periods) {
+            setUsageByPeriod((prev) => ({ ...prev, ...res.periods, [period]: res }));
+          } else if (res) {
+            setUsageByPeriod((prev) => ({ ...prev, [period]: res }));
+          }
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setUsageErrors((prev) => ({ ...prev, [period]: msg }));
+        return null;
+      } finally {
+        setUsageLoading((prev) => ({ ...prev, [period]: false }));
+      }
+    },
+    [],
+  );
+
+  // VC-P1-29: Controlled read-only release update check via backend proxy-aware IPC
+  const checkForUpdates = useCallback(
+    async (opts?: { silent?: boolean }): Promise<ReleaseUpdateCheckReply | null> => {
+      if (updateCheckInFlightRef.current) return null;
+      updateCheckInFlightRef.current = true;
+      if (!opts?.silent) {
+        setUpdateCheck((prev) => ({ ...prev, status: 'checking', error: undefined }));
+      }
+      try {
+        const res = await backendRequest<ReleaseUpdateCheckReply>({
+          command: 'release_update_check',
+        });
+        if (!mountedRef.current) return res;
+        if (res && res.ok) {
+          const checkedAt = Date.now();
+          try {
+            localStorage.setItem('gb.lastUpdateCheckAt', String(checkedAt));
+          } catch {
+            // Ignore storage unavailable
+          }
+          setUpdateCheck({
+            status: res.hasUpdate ? 'available' : 'upToDate',
+            currentVersion: res.currentVersion,
+            latestVersion: res.latestVersion ?? null,
+            releaseUrl: res.releaseUrl ?? null,
+            publishedAt: res.publishedAt ?? null,
+            checkedAt,
+          });
+        } else {
+          const errMsg = res?.error || t('about.status.failed', { message: t('common.unknown') });
+          if (!opts?.silent) {
+            setUpdateCheck({
+              status: 'failed',
+              error: errMsg,
+              checkedAt: Date.now(),
+            });
+          }
+        }
+        return res;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (mountedRef.current && !opts?.silent) {
+          setUpdateCheck({
+            status: 'failed',
+            error: errMsg,
+            checkedAt: Date.now(),
+          });
+        }
+        return null;
+      } finally {
+        updateCheckInFlightRef.current = false;
+      }
+    },
+    [t],
+  );
+
+  const fetchMaintenanceScan = useCallback(
+    async (retentionDays = 7, _force = false): Promise<MaintenanceScanReply | null> => {
+      try {
+        const res = await backendRequest<MaintenanceScanReply>({
+          command: 'maintenance_scan',
+          retentionDays,
+        });
+        setMaintenanceScan(res);
+        return res;
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
+  const fetchProxy = useCallback(async (force = false): Promise<ProxyInfo | null> => {
+    try {
+      const res = await backendRequest<{ proxy?: ProxyInfo }>({
+        command: 'proxy_get',
+        ...(force ? { force: true } : {}),
+      });
+      if (res?.proxy) {
+        setProxyInfo(res.proxy);
+        return res.proxy;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const applyProxy = useCallback(
+    async (mode: ProxyMode, manualUrl?: string): Promise<ProxyInfo> => {
+      const payload: Record<string, unknown> = { command: 'proxy_set', mode };
+      if (manualUrl !== undefined) {
+        payload.manualUrl = manualUrl;
+      }
+      const res = await backendRequest<{ proxy?: ProxyInfo }>(payload);
+      const nextProxy: ProxyInfo = res?.proxy ?? {
+        mode,
+        manualUrl: manualUrl ?? configRef.current.antigravityProxyManualUrl,
+        effectiveUrl: null,
+        source: mode,
+      };
+      setProxyInfo(nextProxy);
+      await updateConfig({
+        antigravityProxyMode: nextProxy.mode,
+        ...(manualUrl !== undefined ? { antigravityProxyManualUrl: manualUrl.trim() } : {}),
+      });
+      return nextProxy;
+    },
+    [updateConfig],
+  );
+
+  const refreshAll = useCallback(
+    async (force = false) => {
+      const ok = await fetchStatus();
+      if (!ok) return;
+      await Promise.all([
+        fetchDashboard(force),
+        fetchAccounts(),
+        fetchAutoSwitch(),
+        fetchProxy(force),
+      ]);
+      void getAppInfo().then(setAppInfo).catch(() => {});
+    },
+    [fetchAccounts, fetchAutoSwitch, fetchDashboard, fetchProxy, fetchStatus],
+  );
+
+  const refreshRemoteEnvironments = useCallback(
+    async (environmentId?: string) => {
+      if (remoteSyncing || !reachable) return;
+      setRemoteSyncing(true);
+      try {
+        await backendRequest({
+          command: 'remote_quota_refresh',
+          ...(environmentId && environmentId !== 'all' && environmentId !== 'local'
+            ? { environmentId }
+            : {}),
+        });
+        await Promise.all([fetchStatus(), fetchDashboard(true), fetchAccounts()]);
+        showToast(locale === 'en' ? 'Remote SSH environments synced' : '已同步 SSH 远端配额与用量');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        setRemoteSyncing(false);
+      }
+    },
+    [fetchAccounts, fetchDashboard, fetchStatus, locale, reachable, remoteSyncing, showToast],
+  );
+
+  const setLanguage = useCallback(
+    async (lang: LanguageSetting) => {
+      await updateConfig({ appLanguage: lang });
+      try {
+        const res = await backendRequest<{ status?: LiveStatus }>({
+          command: 'language_set',
+          language: lang,
+          systemLocales: getSystemLocales(),
+        });
+        if (res?.status) setStatus(res.status);
+        void fetchDashboard(true);
+        void fetchAccounts();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    },
+    [fetchAccounts, fetchDashboard, showToast, updateConfig],
+  );
+
+  const setThemeMode = useCallback(
+    async (mode: ThemeMode) => {
+      await updateConfig({ themeMode: mode });
+    },
+    [updateConfig],
+  );
+
+  const toggleLocalization = useCallback(
+    async (enable: boolean) => {
+      setStatus((prev) => ({ ...prev, translationEnabled: enable }));
+      try {
+        const res = await backendRequest<{ status?: LiveStatus }>({
+          command: enable ? 'resume' : 'pause',
+        });
+        if (res?.status) setStatus(res.status);
+        void fetchStatus();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        void fetchStatus();
+      }
+    },
+    [fetchStatus, showToast],
+  );
+
+  const toggleHud = useCallback(
+    async (enable: boolean) => {
+      setStatus((prev) => ({ ...prev, hudEnabled: enable }));
+      await updateConfig({ hudEnabled: enable });
+      try {
+        const res = await backendRequest<{ status?: LiveStatus }>({
+          command: 'hud_set',
+          enabled: enable,
+        });
+        if (res?.status) setStatus(res.status);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+        void fetchStatus();
+      }
+    },
+    [fetchStatus, showToast, updateConfig],
+  );
+
+  const sshWindowsCount = dashboard?.sshWindowsCount ?? status.sshWindowsCount ?? 0;
+  const activeSshHosts = useMemo<string[]>(() => {
+    const list = dashboard?.activeSshHosts ?? status.activeSshHosts;
+    if (Array.isArray(list) && list.length > 0) return list;
+    return sshEnvironments
+      .filter((e) => (e.lifecycleState ?? e.state) === 'online' || e.online === true)
+      .map((e) => String(e.hostLabel ?? e.host_label ?? e.label ?? e.environmentId ?? '').trim())
+      .filter(Boolean);
+  }, [dashboard?.activeSshHosts, sshEnvironments, status.activeSshHosts]);
+
+  const askBackgroundExitConfirmation = useCallback(
+    async (message: string, purpose: 'relaunch' | 'switch' | 'maintenance' = 'relaunch'): Promise<boolean> => {
+      const confirmLabel =
+        locale === 'en'
+          ? purpose === 'switch'
+            ? 'End Background & Switch'
+            : purpose === 'maintenance'
+            ? 'End Background & Continue'
+            : 'End Background & Relaunch'
+          : purpose === 'switch'
+          ? '确认结束并切号'
+          : purpose === 'maintenance'
+          ? '确认结束并继续'
+          : '确认结束并重启';
+      return askConfirm({
+        title:
+          locale === 'en'
+            ? 'Close Windowless Background Processes?'
+            : '确认结束无界面后台进程？',
+        body:
+          message ||
+          (locale === 'en'
+            ? 'All visible Antigravity windows are closed, but windowless background/tray processes are still running. End them to continue, or click Cancel to quit manually from the system tray.'
+            : 'Antigravity 的可见窗口已全部关闭，但仍有无界面后台/托盘进程驻留。是否确认结束这些无界面后台进程以继续？（也可点「取消」自行从系统托盘退出）'),
+        confirmLabel,
+        cancelLabel: t('common.cancel'),
+        danger: true,
+      });
+    },
+    [askConfirm, locale, t],
+  );
+
+  const closeAntigravitySafely = useCallback(
+    async (
+      timeoutMs = 15_000,
+      purpose: 'switch' | 'maintenance' = 'maintenance',
+      preConfirmedBackgroundExit = false,
+    ): Promise<{ closed: boolean; reason?: string }> => {
+      let outcome = await quitAntigravityAndWait(timeoutMs, preConfirmedBackgroundExit);
+      if (!outcome.closed && outcome.reason === 'background_resident' && !preConfirmedBackgroundExit) {
+        const confirmed = await askBackgroundExitConfirmation('', purpose);
+        if (!confirmed) {
+          return { closed: false, reason: 'user_cancelled' };
+        }
+        outcome = await quitAntigravityAndWait(timeoutMs, true);
+      }
+      return { closed: outcome.closed, reason: outcome.reason };
+    },
+    [askBackgroundExitConfirmation],
+  );
+
+  const triggerSafeRelaunch = useCallback(async () => {
+    if (relaunching) return;
+    const hasSsh = sshWindowsCount > 0;
+    const confirmed = await askConfirm({
+      title: hasSsh ? t('ssh.relaunch.confirm_title') : t('assistant.safe_relaunch_title'),
+      body: hasSsh
+        ? `${t('assistant.safe_relaunch_body')}\n\n${t('ssh.relaunch.active_windows_warning', {
+            count: sshWindowsCount,
+            hosts: activeSshHosts.join(', ') || 'SSH',
+          })}`
+        : t('assistant.safe_relaunch_body'),
+      confirmLabel: hasSsh ? t('ssh.relaunch.confirm_btn') : t('assistant.safe_relaunch_confirm'),
+    });
+    if (!confirmed) return;
+    setRelaunching(true);
+    try {
+      // Step 1: Pure graceful close ONLY (never silently force-kills background processes).
+      const first = await safeRelaunchAntigravity(false);
+      if (first.needsBackgroundExitConfirmation) {
+        const bgConfirmed = await askBackgroundExitConfirmation(first.message, 'relaunch');
+        if (!bgConfirmed) {
+          showToast(
+            locale === 'en'
+              ? 'Cancelled. You can quit Antigravity manually from the system tray.'
+              : '已取消。您可自行从系统托盘退出 Antigravity 后重试。',
+          );
+          return;
+        }
+        const second = await safeRelaunchAntigravity(true);
+        showToast(second.message, !second.ok);
+      } else {
+        showToast(first.message, !first.ok);
+      }
+      scheduleTimer(() => void refreshAll(true), 1200);
+    } catch (err) {
+      showToast(
+        t('assistant.safe_relaunch_failed', {
+          detail: err instanceof Error ? err.message : String(err),
+        }),
+        true,
+      );
+    } finally {
+      setRelaunching(false);
+    }
+  }, [
+    activeSshHosts,
+    askBackgroundExitConfirmation,
+    askConfirm,
+    locale,
+    refreshAll,
+    relaunching,
+    scheduleTimer,
+    showToast,
+    sshWindowsCount,
+    t,
+  ]);
+
+  const openAntigravity = useCallback(async () => {
+    if (status.mode === 'debug-port-missing') {
+      await triggerSafeRelaunch();
+      return;
+    }
+    try {
+      await launchAntigravity();
+      scheduleTimer(() => void fetchStatus(), 1500);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [fetchStatus, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
+
+  const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean }) => {
+    if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) return;
+    const silent = Boolean(opts?.silent);
+    quotaRefreshLockRef.current = true;
+    setQuotaRefreshing(true);
+    try {
+      const start = await backendRequest<{ taskId?: string }>({ command: 'quota_refresh_start' });
+      const taskId = start?.taskId;
+      if (taskId) {
+        // Poll task completion up to 60s
+        let completed = false;
+        const deadline = Date.now() + 60_000;
+        while (Date.now() < deadline) {
+          if (!mountedRef.current) break;
+          await new Promise((r) => setTimeout(r, 450));
+          if (!mountedRef.current) break;
+          const list = await backendRequest<{ tasks?: Array<{ id: string; state: string; message?: string; error?: string }> }>({
+            command: 'task_list',
+          }).catch(() => null);
+          if (!mountedRef.current) break;
+          if (!list) continue;
+          const task = list.tasks?.find((item) => item.id === taskId);
+          if (!task || task.state !== 'running') {
+            if (!silent) {
+              if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
+                showToast(task.error || task.message || t('assistant.quota_refresh_incomplete'), true);
+              } else if (task?.message) {
+                showToast(task.message);
+              }
+            }
+            completed = true;
+            break;
+          }
+        }
+        if (!completed && mountedRef.current && !silent) {
+          showToast(t('assistant.quota_refresh_timeout'), true);
+        }
+      } else {
+        await backendRequest({ command: 'quota_refresh_all' });
+      }
+      if (mountedRef.current) {
+        await Promise.all([fetchDashboard(true), fetchAccounts(), fetchAutoSwitch()]);
+      }
+    } catch (err) {
+      if (mountedRef.current && !silent) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      quotaRefreshLockRef.current = false;
+      if (mountedRef.current) {
+        setQuotaRefreshing(false);
+      }
+    }
+  }, [fetchAccounts, fetchAutoSwitch, fetchDashboard, quotaRefreshing, reachable, showToast, t]);
+
+  const refreshSingleAccountQuota = useCallback(
+    async (id: string) => {
+      if (!id || !reachable) return;
+      setRefreshingAccountIds((prev) => new Set(prev).add(id));
+      try {
+        const res = await backendRequest<{ message?: string; notice?: string; standbyDeferred?: boolean }>({
+          command: 'quota_refresh',
+          id,
+        });
+        const msg = res?.standbyDeferred ? (res.notice || res.message) : res?.message;
+        if (msg) showToast(msg);
+        await Promise.all([fetchDashboard(true), fetchAccounts()]);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        setRefreshingAccountIds((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }
+    },
+    [fetchAccounts, fetchDashboard, reachable, showToast],
+  );
+
+  const interactiveSwitchAccount = useCallback(
+    async (acc: { id: string; email: string; name?: string }) => {
+      if (!acc.id || switchingAccount || !reachable) return;
+      setSwitchingAccount(true);
+      try {
+        const preflight = await backendRequest<SwitchPreflightReply>({
+          command: 'account_switch_preflight',
+          id: acc.id,
+        });
+
+        if (preflight?.insidersRunning) {
+          showToast(t('assistant_account.insiders_running'), true);
+          return;
+        }
+
+        let hasUiRunning = Boolean(
+          preflight?.uiRunning ?? preflight?.stableRunning ?? preflight?.appRunning,
+        );
+        const detachedCount = Number(preflight?.detachedDaemonCount ?? 0);
+        const detachedKinds = preflight?.detachedDaemonKinds ?? [];
+        const detachedPids = preflight?.detachedDaemonPids ?? [];
+        if (!hasUiRunning && detachedCount === 0 && (await getAntigravityRunning())) {
+          hasUiRunning = true;
+        }
+        const needClose = hasUiRunning || detachedCount > 0;
+        const detachedOnly = !hasUiRunning && detachedCount > 0;
+        const kindsLabel = formatDetachedDaemonKinds(detachedKinds, t, locale);
+        const busy = preflight?.hasRunningTask === true || preflight?.safe === false;
+        const masked = Boolean(configRef.current.privacyMaskAccounts);
+        const identity = displayAccountIdentity(acc.name, acc.email, locale, masked);
+        const trimmedName = (acc.name ?? '').trim();
+        const display =
+          trimmedName && identity.email && trimmedName.toLowerCase() !== acc.email.trim().toLowerCase()
+            ? locale === 'en'
+              ? `${identity.name} (${identity.email})`
+              : `${identity.name}（${identity.email}）`
+            : identity.email || identity.name || t('assistant_account.target_fallback');
+
+        const baseBody = detachedOnly
+          ? busy
+            ? t('assistant_account.switch_detached_busy_body', {
+                count: detachedCount,
+                kinds: kindsLabel,
+              })
+            : t('assistant_account.switch_detached_body', {
+                count: detachedCount,
+                kinds: kindsLabel,
+              })
+          : busy
+          ? t('assistant_account.switch_busy_body')
+          : hasUiRunning
+          ? t('assistant_account.switch_ready_body')
+          : t('assistant_account.switch_stopped_body');
+        // VC-P2-39: Prefer authoritative preflight SSH counts/hosts over potentially stale context state
+        const effectiveSshCount =
+          typeof preflight?.activeSshWindowsCount === 'number'
+            ? preflight.activeSshWindowsCount
+            : sshWindowsCount;
+        const effectiveSshHosts =
+          Array.isArray(preflight?.activeSshHosts) && preflight.activeSshHosts.length > 0
+            ? preflight.activeSshHosts
+            : activeSshHosts;
+        const bodyWithSsh =
+          effectiveSshCount > 0
+            ? `${baseBody}\n\n${t('ssh.preflight.active_windows_warning', {
+                count: effectiveSshCount,
+                hosts: effectiveSshHosts.join(', ') || 'SSH',
+              })}`
+            : baseBody;
+
+        const confirmed = await askConfirm({
+          title: t('assistant_account.switch_prompt_title', { display }),
+          body: bodyWithSsh,
+          confirmLabel: detachedOnly
+            ? t('assistant_account.switch_detached_confirm')
+            : busy
+            ? t('assistant_account.switch_busy_confirm')
+            : t('assistant_account.switch_confirm'),
+          danger: busy || detachedOnly,
+        });
+        if (!confirmed) return;
+
+        if (needClose) {
+          const outcome = await closeAntigravitySafely(18_000, 'switch', detachedOnly);
+          if (!outcome.closed) {
+            if (outcome.reason === 'user_cancelled') {
+              showToast(
+                locale === 'en'
+                  ? 'Cancelled. You can quit Antigravity manually from the system tray.'
+                  : '已取消。您可自行从系统托盘退出 Antigravity 后重试。',
+              );
+              return;
+            }
+            showToast(
+              outcome.reason === 'visible_window_open'
+                ? locale === 'en'
+                  ? 'Visible Antigravity windows are still open. Save and close them before switching accounts.'
+                  : '检测到 Antigravity 仍有未关闭的可见窗口，请先保存并关闭后再切换账号。'
+                : outcome.reason === 'uipi_access_denied'
+                ? locale === 'en'
+                  ? 'Antigravity is running elevated (administrator). Close it manually before switching accounts.'
+                  : '检测到 Antigravity 以管理员权限运行，无法直接关闭。请先手动退出后再切换账号。'
+                : detachedOnly
+                ? t('assistant_account.detached_daemons_remaining', {
+                    kinds: kindsLabel,
+                    pids: detachedPids.join(', ') || '-',
+                  })
+                : t('assistant_account.quit_first'),
+              true,
+            );
+            return;
+          }
+        }
+
+        try {
+          const switchRes = await backendRequest<{ message?: string }>({
+            command: 'account_switch',
+            id: acc.id,
+            target: 'all',
+            autoRefreshToken: true,
+          });
+          const maskedNow = Boolean(configRef.current.privacyMaskAccounts);
+          const switchedMsg = switchRes?.message
+            ? maskEmailsInText(switchRes.message, [acc.email], maskedNow)
+            : t('assistant_account.switched_to', {
+                email: displayAccountIdentity(acc.name, acc.email, locale, maskedNow).email || identity.name,
+              });
+          showToast(switchedMsg);
+        } finally {
+          if (hasUiRunning) {
+            await launchAntigravity().catch((e) => {
+              showToast(
+                t('assistant.relaunch_failed', { detail: e instanceof Error ? e.message : String(e) }),
+                true,
+              );
+            });
+          }
+        }
+
+        await refreshAll(true);
+      } catch (err) {
+        showToast(
+          t('assistant_account.switch_failed', {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+          true,
+        );
+      } finally {
+        setSwitchingAccount(false);
+      }
+    },
+    [activeSshHosts, askConfirm, closeAntigravitySafely, locale, reachable, refreshAll, showToast, sshWindowsCount, switchingAccount, t],
+  );
+
+  const reconnectBackend = useCallback(async () => {
+    try {
+      await restartBackend();
+      await refreshAll(true);
+      showToast(t('status.connected'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), true);
+    }
+  }, [refreshAll, showToast, t]);
+
+  const refreshAllRef = useRef(refreshAll);
+  const fetchUsageRef = useRef(fetchUsage);
+  const fetchMaintenanceScanRef = useRef(fetchMaintenanceScan);
+  const showToastRef = useRef(showToast);
+  const askBackgroundExitConfirmationRef = useRef(askBackgroundExitConfirmation);
+  const scheduleTimerRef = useRef(scheduleTimer);
+  const tRef = useRef(t);
+
+  refreshAllRef.current = refreshAll;
+  fetchUsageRef.current = fetchUsage;
+  fetchMaintenanceScanRef.current = fetchMaintenanceScan;
+  showToastRef.current = showToast;
+  askBackgroundExitConfirmationRef.current = askBackgroundExitConfirmation;
+  scheduleTimerRef.current = scheduleTimer;
+  tRef.current = t;
+
+  // Initial load & cross-window event sync (VC-P1-30)
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      const bootRev = configRevisionRef.current;
+      const [cfg, info] = await Promise.all([loadUiConfig(), getAppInfo()]);
+      if (!mounted) return;
+      if (configRevisionRef.current === bootRev) {
+        configRef.current = cfg;
+        setConfig(cfg);
+      }
+      setConfigLoaded(true);
+      setAppInfo(info);
+      const effectiveCfg = configRef.current;
+      if (windowRole === 'main' && effectiveCfg.lastPage >= 0 && effectiveCfg.lastPage < PAGE_INDEX_MAP.length) {
+        setActivePageState(PAGE_INDEX_MAP[effectiveCfg.lastPage]);
+      }
+      await refreshAllRef.current(false);
+      if (mounted) {
+        void fetchUsageRef.current('today', false);
+        void fetchMaintenanceScanRef.current(7, false);
+      }
+    })();
+
+    const unlisteners: Array<Promise<() => void>> = [
+      listenEvent<UiConfig>('ui-config-changed', (nextCfg) => {
+        if (!nextCfg || typeof nextCfg !== 'object' || typeof nextCfg.schema !== 'number') {
+          return;
+        }
+        configRevisionRef.current += 1;
+        configRef.current = nextCfg;
+        setConfig(nextCfg);
+      }),
+      listenEvent<string>('navigate-page', (page) => {
+        if (PAGE_INDEX_MAP.includes(page as PageKey)) {
+          setActivePageState(page as PageKey);
+        }
+      }),
+      listenEvent<{ command?: string } | string | null>('backend-data-changed', (payload) => {
+        const cmd = typeof payload === 'string' ? payload : payload?.command ?? '';
+        void refreshAllRef.current(false);
+        if (
+          !cmd ||
+          cmd.startsWith('pricing_sync') ||
+          cmd.startsWith('usage_revalue') ||
+          cmd.startsWith('maintenance_') ||
+          cmd === 'remote_quota_refresh' ||
+          cmd.startsWith('account_')
+        ) {
+          void fetchUsageRef.current('today', false);
+        }
+        if (cmd.startsWith('maintenance_')) {
+          void fetchMaintenanceScanRef.current(7, false);
+        }
+      }),
+      listenEvent<{ message: string; error?: boolean }>('toast-message', (msg) => {
+        showToastRef.current(msg.message, Boolean(msg.error));
+      }),
+      listenEvent<{ message?: string }>('confirm-background-relaunch', (payload) => {
+        if (windowRole !== 'main') return;
+        void (async () => {
+          const ok = await askBackgroundExitConfirmationRef.current(payload?.message ?? '', 'relaunch');
+          if (!ok) return;
+          setRelaunching(true);
+          try {
+            const res = await safeRelaunchAntigravity(true);
+            showToastRef.current(res.message, !res.ok);
+            scheduleTimerRef.current(() => void refreshAllRef.current(true), 1200);
+          } catch (err) {
+            showToastRef.current(
+              tRef.current('assistant.safe_relaunch_failed', {
+                detail: err instanceof Error ? err.message : String(err),
+              }),
+              true,
+            );
+          } finally {
+            setRelaunching(false);
+          }
+        })();
+      }),
+      listenEvent<void>('tray-opened', () => {
+        if (windowRole === 'tray') {
+          void refreshAllRef.current(false);
+          void fetchUsageRef.current('today', false);
+        }
+      }),
+    ];
+
+    return () => {
+      mounted = false;
+      for (const p of unlisteners) {
+        void p.then((fn) => fn());
+      }
+    };
+  }, [windowRole]);
+
+  // VC-P1-31: Visibility-aware status & data polling (visible 4s, hidden main 15s, hidden tray paused)
+  useEffect(() => {
+    let statusTimer = 0;
+    let active = true;
+
+    const scheduleNextStatus = () => {
+      if (!active) return;
+      const visible = document.visibilityState === 'visible';
+      if (!visible && windowRole === 'tray') {
+        return; // Hidden tray pauses polling; wakes via visibilitychange / tray-opened
+      }
+      const delay = visible ? 4000 : 15_000;
+      statusTimer = window.setTimeout(() => {
+        if (!active) return;
+        const stillVisible = document.visibilityState === 'visible';
+        if (stillVisible || windowRole === 'main') {
+          void fetchStatus().finally(() => scheduleNextStatus());
+        } else {
+          scheduleNextStatus();
+        }
+      }, delay);
+    };
+
+    const onVisibilityChange = () => {
+      window.clearTimeout(statusTimer);
+      statusTimer = 0;
+      if (document.visibilityState === 'visible') {
+        void fetchStatus().finally(() => scheduleNextStatus());
+      } else {
+        scheduleNextStatus();
+      }
+    };
+
+    scheduleNextStatus();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const dataInterval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchDashboard(false);
+        void fetchAccounts();
+        void fetchAutoSwitch();
+        void fetchProxy(false);
+      }
+    }, 20_000);
+
+    return () => {
+      active = false;
+      window.clearTimeout(statusTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(dataInterval);
+    };
+  }, [fetchAccounts, fetchAutoSwitch, fetchDashboard, fetchProxy, fetchStatus, windowRole]);
+
+  // Global keyboard shortcut: Ctrl+Shift+M (or Cmd+Shift+M) toggles privacy masking
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'm') {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (
+          target?.isContentEditable ||
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        void updateConfig({ privacyMaskAccounts: !configRef.current.privacyMaskAccounts });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [updateConfig]);
+
+  // VC-P1-31: Scheduled periodic quota refresh via stable ref + timestamp freshness guard against backend timer collision
+  const refreshAllQuotasRef = useRef(refreshAllQuotas);
+  refreshAllQuotasRef.current = refreshAllQuotas;
+  const accountsRef = useRef(accounts);
+  accountsRef.current = accounts;
+  const switchingAccountRef = useRef(switchingAccount);
+  switchingAccountRef.current = switchingAccount;
+
+  useEffect(() => {
+    const allowedIntervals = [5, 10, 15, 30, 60];
+    const mins = config.quotaRefreshMinutes;
+    if (!allowedIntervals.includes(mins) || windowRole !== 'main' || !reachable) return;
+    const intervalMs = mins * 60_000;
+    const guardThresholdMs = Math.max(60_000, intervalMs - 60_000);
+    const id = window.setInterval(() => {
+      if (quotaRefreshLockRef.current || switchingAccountRef.current) return;
+      const eligible = accountsRef.current.filter((a) => {
+        if (a.disabled || a.validation_blocked) return false;
+        if (a.credentialReadiness?.state === 'needs_authorization') return false;
+        const standbyMode = a.standbyRefreshStatus?.mode;
+        if (standbyMode === 'snapshot_cooling' || standbyMode === 'snapshot_cooldown_elapsed') {
+          return false;
+        }
+        return true;
+      });
+      if (eligible.length === 0) return;
+      let oldestMs = Number.POSITIVE_INFINITY;
+      let allHaveTimestamp = true;
+      for (const acc of eligible) {
+        const rawTs = Number(
+          acc.persisted_quota_last_updated ??
+            (acc.quota as { last_updated?: number } | null)?.last_updated ??
+            acc.quota_last_updated ??
+            acc.quotaLastUpdated ??
+            0,
+        );
+        if (!Number.isFinite(rawTs) || rawTs <= 0) {
+          allHaveTimestamp = false;
+          break;
+        }
+        const ms = rawTs < 10_000_000_000 ? rawTs * 1000 : rawTs;
+        if (ms < oldestMs) oldestMs = ms;
+      }
+      // Backend already runs its own periodic quota refresh; skip if all eligible accounts are fresh
+      if (allHaveTimestamp && oldestMs < Number.POSITIVE_INFINITY && Date.now() - oldestMs < guardThresholdMs) {
+        return;
+      }
+      void refreshAllQuotasRef.current({ silent: true });
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [config.quotaRefreshMinutes, reachable, windowRole]);
+
+  // VC-P1-29: Controlled 24h auto update check driven by config.autoUpdateEnabled
+  const checkForUpdatesRef = useRef(checkForUpdates);
+  checkForUpdatesRef.current = checkForUpdates;
+  useEffect(() => {
+    if (windowRole !== 'main' || !configLoaded || !config.autoUpdateEnabled || !reachable) return;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const maybeCheck = () => {
+      try {
+        const lastRaw = localStorage.getItem('gb.lastUpdateCheckAt');
+        const last = lastRaw ? Number(lastRaw) : 0;
+        if (Number.isFinite(last) && last > 0 && Date.now() - last < DAY_MS) {
+          return;
+        }
+      } catch {
+        // Proceed if storage unavailable
+      }
+      void checkForUpdatesRef.current({ silent: true });
+    };
+    const bootTimer = window.setTimeout(maybeCheck, 5000);
+    const hourlyTimer = window.setInterval(maybeCheck, 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(bootTimer);
+      window.clearInterval(hourlyTimer);
+    };
+  }, [windowRole, configLoaded, config.autoUpdateEnabled, reachable]);
+
+  const activeAccountId = useMemo(() => {
+    const liveEmail = (status.liveAccountEmail ?? '').trim().toLowerCase();
+    if (liveEmail) {
+      const matched = accounts.find((a) => a.email.toLowerCase() === liveEmail);
+      if (matched) return matched.id;
+    }
+    return accountsPayload?.activeId ?? accountsPayload?.currentAccountId ?? '';
+  }, [accounts, accountsPayload, status.liveAccountEmail]);
+
+  const hasPendingSwitch = useMemo(() => {
+    const p = accountsPayload?.pendingSwitch;
+    if (typeof p === 'boolean') return p;
+    return Boolean(p?.isPending);
+  }, [accountsPayload]);
+
+  const value = useMemo<AppContextValue>(
+    () => ({
+      windowRole,
+      config,
+      updateConfig,
+      locale,
+      languageSetting,
+      setLanguage,
+      themeMode,
+      isDark,
+      setThemeMode,
+      t,
+      activePage,
+      setActivePage,
+      appInfo,
+      reachable,
+      status,
+      dashboard,
+      accountsPayload,
+      accounts,
+      activeAccountId,
+      hasPendingSwitch,
+      autoSwitchConfig,
+      autoSwitchPreview,
+      usageByPeriod,
+      usageLoading,
+      usageErrors,
+      maintenanceScan,
+      proxyInfo,
+      environments,
+      sshEnvironments,
+      sshWindowsCount,
+      activeSshHosts,
+      remoteSyncing,
+      updateCheck,
+      quotaRefreshing,
+      refreshingAccountIds,
+      relaunching,
+      switchingAccount,
+      maskText,
+      checkForUpdates,
+      refreshAll,
+      fetchDashboard,
+      fetchAccounts,
+      fetchAutoSwitch,
+      fetchUsage,
+      fetchMaintenanceScan,
+      fetchProxy,
+      applyProxy,
+      refreshRemoteEnvironments,
+      refreshAllQuotas,
+      refreshSingleAccountQuota,
+      toggleLocalization,
+      toggleHud,
+      openAntigravity,
+      triggerSafeRelaunch,
+      closeAntigravitySafely,
+      interactiveSwitchAccount,
+      reconnectBackend,
+      toast,
+      showToast,
+      clearToast,
+      confirmDialog,
+      askConfirm,
+    }),
+    [
+      windowRole,
+      config,
+      updateConfig,
+      locale,
+      languageSetting,
+      setLanguage,
+      themeMode,
+      isDark,
+      setThemeMode,
+      t,
+      activePage,
+      setActivePage,
+      appInfo,
+      reachable,
+      status,
+      dashboard,
+      accountsPayload,
+      accounts,
+      activeAccountId,
+      hasPendingSwitch,
+      autoSwitchConfig,
+      autoSwitchPreview,
+      usageByPeriod,
+      usageLoading,
+      usageErrors,
+      maintenanceScan,
+      proxyInfo,
+      environments,
+      sshEnvironments,
+      sshWindowsCount,
+      activeSshHosts,
+      remoteSyncing,
+      updateCheck,
+      quotaRefreshing,
+      refreshingAccountIds,
+      relaunching,
+      switchingAccount,
+      maskText,
+      checkForUpdates,
+      refreshAll,
+      fetchDashboard,
+      fetchAccounts,
+      fetchAutoSwitch,
+      fetchUsage,
+      fetchMaintenanceScan,
+      fetchProxy,
+      applyProxy,
+      refreshRemoteEnvironments,
+      refreshAllQuotas,
+      refreshSingleAccountQuota,
+      toggleLocalization,
+      toggleHud,
+      openAntigravity,
+      triggerSafeRelaunch,
+      closeAntigravitySafely,
+      interactiveSwitchAccount,
+      reconnectBackend,
+      toast,
+      showToast,
+      clearToast,
+      confirmDialog,
+      askConfirm,
+    ],
+  );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+}
+
+export function useApp(): AppContextValue {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used within AppProvider');
+  return ctx;
+}

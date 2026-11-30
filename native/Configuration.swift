@@ -25,7 +25,8 @@ struct DesktopApplicationTarget {
 
     func matches(_ app: NSRunningApplication) -> Bool { matchesStrict(app) }
     func matchesStrict(_ app: NSRunningApplication) -> Bool {
-        app.bundleIdentifier == bundleIdentifier && app.bundleURL?.standardizedFileURL.path == URL(fileURLWithPath: path).standardizedFileURL.path
+        app.bundleIdentifier == bundleIdentifier
+            && app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
     }
     static func matchesAny(_ app: NSRunningApplication) -> Bool { DesktopApplicationTarget().matchesStrict(app) }
     static func isRegisteredRunning() -> Bool {
@@ -42,18 +43,23 @@ struct AppConfiguration: Codable {
     var quotaRefreshMinutes = 0
     var hudEnabled = true
     var autoPricingSyncEnabled = false
-    var syncAntigravityLifecycle = false
+    var autoDictionarySyncEnabled = false
+    var launchAntigravityOnStart = false
     var autoUpdateEnabled = false
     var lastCleanedVersion = ""
     var accountsCollapsed = false
     var menuSelectedTab = 0
     var menuUsagePeriod = 0
+    var menuUsageEnvironmentId = "all"
     var menuTrendMetric = "tokens"
     var applicationChannel = "stable"
     var appLanguage: String? = nil
+    var antigravityProxyMode = "off"
+    var antigravityProxyManualUrl = ""
+    var privacyMaskAccounts = false
 
     enum CodingKeys: String, CodingKey {
-        case autoPricingSyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, syncAntigravityLifecycle, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuTrendMetric, applicationChannel, appLanguage
+        case autoPricingSyncEnabled, autoDictionarySyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, privacyMaskAccounts
     }
 
     init() {}
@@ -61,12 +67,13 @@ struct AppConfiguration: Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         autoPricingSyncEnabled = (try? container.decode(Bool.self, forKey: .autoPricingSyncEnabled)) ?? false
+        autoDictionarySyncEnabled = (try? container.decode(Bool.self, forKey: .autoDictionarySyncEnabled)) ?? false
         hudEnabled = (try? container.decode(Bool.self, forKey: .hudEnabled)) ?? true
         quotaRefreshMinutes = (try? container.decode(Int.self, forKey: .quotaRefreshMinutes)) ?? 0
         schema = (try? container.decode(Int.self, forKey: .schema)) ?? 2
         lastPage = (try? container.decode(Int.self, forKey: .lastPage)) ?? 0
         navigationVersion = try? container.decode(Int.self, forKey: .navigationVersion)
-        syncAntigravityLifecycle = (try? container.decode(Bool.self, forKey: .syncAntigravityLifecycle)) ?? false
+        launchAntigravityOnStart = (try? container.decode(Bool.self, forKey: .launchAntigravityOnStart)) ?? false
         autoUpdateEnabled = (try? container.decode(Bool.self, forKey: .autoUpdateEnabled)) ?? false
         lastCleanedVersion = (try? container.decode(String.self, forKey: .lastCleanedVersion)) ?? ""
         accountsCollapsed = (try? container.decode(Bool.self, forKey: .accountsCollapsed)) ?? false
@@ -76,6 +83,8 @@ struct AppConfiguration: Codable {
         }
         menuSelectedTab = max(0, min(2, (try? container.decode(Int.self, forKey: .menuSelectedTab)) ?? 0))
         menuUsagePeriod = max(0, min(3, (try? container.decode(Int.self, forKey: .menuUsagePeriod)) ?? 0))
+        let rawMenuEnv = ((try? container.decodeIfPresent(String.self, forKey: .menuUsageEnvironmentId)) ?? "all").trimmingCharacters(in: .whitespacesAndNewlines)
+        menuUsageEnvironmentId = rawMenuEnv.isEmpty ? "all" : rawMenuEnv
         if let rawMetric = try? container.decode(String.self, forKey: .menuTrendMetric), ["tokens", "requests"].contains(rawMetric) {
             menuTrendMetric = rawMetric
         } else {
@@ -85,6 +94,15 @@ struct AppConfiguration: Codable {
             let trimmed = rawLang.trimmingCharacters(in: .whitespacesAndNewlines)
             appLanguage = trimmed.isEmpty ? nil : trimmed
         }
+        if let rawProxyMode = try? container.decodeIfPresent(String.self, forKey: .antigravityProxyMode) {
+            let trimmedMode = rawProxyMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            antigravityProxyMode = ["off", "system", "manual"].contains(trimmedMode) ? trimmedMode : "off"
+        } else {
+            antigravityProxyMode = "off"
+        }
+        antigravityProxyManualUrl = ((try? container.decodeIfPresent(String.self, forKey: .antigravityProxyManualUrl)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        privacyMaskAccounts = (try? container.decode(Bool.self, forKey: .privacyMaskAccounts)) ?? false
     }
 
     mutating func migrateNavigation() {
@@ -162,5 +180,6 @@ final class ConfigurationStore {
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw BackendFailure(message: L10n.t("config.error.unwritable")) }
         defer { try? FileManager.default.removeItem(at: temp) }
         if rename(temp.path, file.path) != 0 { throw BackendFailure(message: L10n.t("config.error.save_failed", ["errno": errno])) }
+        retainedDocument = document
     }
 }

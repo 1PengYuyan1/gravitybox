@@ -83,14 +83,29 @@ extension Assistant {
             item.removeValue(forKey: "periods")
             cachedUsageReportsByPeriod[p] = item
             usageLastFetchTimeByPeriod[p] = fetchedAt
+            usageLastSuccessAtByPeriod[p] = fetchedAt
+            usageNextRetryAtByPeriod.removeValue(forKey: p)
+            usageRemoteSyncRevisionByPeriod[p] = statusValue.remoteSyncRevision
             usageFetchErrorsByPeriod[p] = nil
             bootstrappedUsagePeriods.remove(p)
+            if p == "today" {
+                syncUsageEnvironmentsFromReport(item)
+            }
         }
     }
 
-    func fetchUsageSummary(period: String, force: Bool = false, allowCached: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
-        let cacheKey = period
-        if !force && allowCached,
+    func fetchUsageSummary(period: String, environmentId: String? = nil, accountId: String? = nil, startDate: String? = nil, endDate: String? = nil, force: Bool = false, allowCached: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
+        let trimmedEnv = environmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedEnv = trimmedEnv.isEmpty ? "all" : trimmedEnv
+        let trimmedAcc = accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedAcc = trimmedAcc.isEmpty ? "all" : trimmedAcc
+        let customS = (startDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let customE = (endDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let periodToken = period == "custom" ? "\(period):\(customS)..\(customE)" : period
+        let isDefaultAllFilter = (resolvedEnv == "all" && resolvedAcc == "all" && period != "custom")
+        let cacheKey = (resolvedEnv == "all" && resolvedAcc == "all") ? periodToken : "\(periodToken)|env=\(resolvedEnv)|acc=\(resolvedAcc)"
+        let cacheRevisionMatches = (usageRemoteSyncRevisionByPeriod[cacheKey] ?? statusValue.remoteSyncRevision) == statusValue.remoteSyncRevision
+        if !force && allowCached && cacheRevisionMatches,
            !bootstrappedUsagePeriods.contains(cacheKey),
            let cached = cachedUsageReportsByPeriod[cacheKey],
            let lastAt = usageLastFetchTimeByPeriod[cacheKey],
@@ -108,31 +123,43 @@ extension Assistant {
         if usageInFlightByPeriod[cacheKey] == true {
             if force {
                 usagePendingForceByPeriod.insert(cacheKey)
-                usageManualRefreshPeriods.insert(cacheKey)
-                menuPanelController?.syncHeaderRefreshState()
+                if resolvedAcc == "all" {
+                    usageManualRefreshPeriods.insert(cacheKey)
+                    menuPanelController?.syncHeaderRefreshState()
+                }
             }
             return
         }
         usageInFlightByPeriod[cacheKey] = true
         let generation = (usageGenerationByPeriod[cacheKey] ?? 0) + 1
         usageGenerationByPeriod[cacheKey] = generation
-        if force {
+        if force && resolvedAcc == "all" {
             usageManualRefreshPeriods.insert(cacheKey)
             menuPanelController?.syncHeaderRefreshState()
         }
         var payload: [String: Any] = ["command": "usage_summary", "period": period]
+        if period == "custom" {
+            payload["startDate"] = customS
+            payload["endDate"] = customE
+        }
+        if resolvedEnv != "all" { payload["environmentId"] = resolvedEnv }
+        if resolvedAcc != "all" { payload["accountId"] = resolvedAcc }
         if force { payload["force"] = true }
         bridge.send(payload) { [weak self] response in
             guard let self else { return }
             if self.usagePendingForceByPeriod.remove(cacheKey) != nil {
                 self.usageInFlightByPeriod[cacheKey] = false
-                self.fetchUsageSummary(period: period, force: true, allowCached: false)
+                self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, force: true, allowCached: false)
                 return
             }
             self.usageInFlightByPeriod[cacheKey] = false
-            self.usageManualRefreshPeriods.remove(cacheKey)
+            if resolvedAcc == "all" {
+                self.usageManualRefreshPeriods.remove(cacheKey)
+            }
             guard generation >= (self.usageGenerationByPeriod[cacheKey] ?? 0) else {
-                self.menuPanelController?.syncHeaderRefreshState()
+                if resolvedAcc == "all" {
+                    self.menuPanelController?.syncHeaderRefreshState()
+                }
                 return
             }
             let fetchedAt = Date()
@@ -143,16 +170,24 @@ extension Assistant {
             switch response {
             case .failure(let error):
                 self.usageFetchErrorsByPeriod[cacheKey] = error.localizedDescription
+                self.usageNextRetryAtByPeriod[cacheKey] = fetchedAt.addingTimeInterval(15.0)
             case .success(let value):
                 self.usageFetchErrorsByPeriod[cacheKey] = nil
-                if let periodsMap = value["periods"] as? [String: Any] {
+                self.usageLastSuccessAtByPeriod[cacheKey] = fetchedAt
+                self.usageNextRetryAtByPeriod.removeValue(forKey: cacheKey)
+                self.usageRemoteSyncRevisionByPeriod[cacheKey] = self.statusValue.remoteSyncRevision
+                if isDefaultAllFilter, let periodsMap = value["periods"] as? [String: Any] {
                     self.ingestUsagePeriods(from: periodsMap, fetchedAt: fetchedAt)
                 }
                 var cleanValue = value
                 cleanValue.removeValue(forKey: "periods")
                 self.cachedUsageReportsByPeriod[cacheKey] = cleanValue
+                self.pruneNonDefaultUsageCacheIfNeeded()
+                self.syncUsageEnvironmentsFromReport(cleanValue)
                 resolvedResponse = .success(cleanValue)
-                self.scheduleUIBootstrapSave()
+                if isDefaultAllFilter {
+                    self.scheduleUIBootstrapSave()
+                }
                 let failedCount = (cleanValue["summary"] as? [String: Any])?["failedDatabasesCount"] as? Int ?? 0
                 if failedCount == 0 {
                     self.usageAutoHealAttemptsByPeriod[cacheKey] = 0
@@ -166,7 +201,7 @@ extension Assistant {
                             guard let self else { return }
                             self.usageAutoHealPendingPeriods.remove(cacheKey)
                             guard self.reachable && !self.quitting else { return }
-                            self.fetchUsageSummary(period: period, force: false, allowCached: false)
+                            self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, force: false, allowCached: false)
                         }
                     }
                     #endif
@@ -174,10 +209,42 @@ extension Assistant {
                 if force && self.contentVisible && self.currentPage == 2 {
                     self.usagePage?.update(force: false)
                 }
+                if force && isDefaultAllFilter && period == "today" && self.contentVisible && self.currentPage == 0 {
+                    self.overview?.update(force: false)
+                }
             }
-            self.menuPanelController?.onUsageReportUpdated(period: period, result: resolvedResponse)
-            self.menuPanelController?.syncHeaderRefreshState()
+            if resolvedAcc == "all" {
+                self.menuPanelController?.onUsageReportUpdated(period: period, environmentId: resolvedEnv, result: resolvedResponse)
+                self.menuPanelController?.syncHeaderRefreshState()
+            }
             for waiter in waiters { waiter(resolvedResponse) }
+        }
+    }
+
+    func pruneNonDefaultUsageCacheIfNeeded(keeping maxExtraKeys: Int = 16) {
+        let coreKeys: Set<String> = ["today", "7d", "30d", "all"]
+        let extraKeys = cachedUsageReportsByPeriod.keys.filter { !coreKeys.contains($0) && usageInFlightByPeriod[$0] != true }
+        guard extraKeys.count > maxExtraKeys else { return }
+        let sortedOldest = extraKeys.sorted {
+            (usageLastFetchTimeByPeriod[$0] ?? .distantPast) < (usageLastFetchTimeByPeriod[$1] ?? .distantPast)
+        }
+        for key in sortedOldest.prefix(extraKeys.count - maxExtraKeys) {
+            cachedUsageReportsByPeriod.removeValue(forKey: key)
+            usageLastFetchTimeByPeriod.removeValue(forKey: key)
+            usageLastSuccessAtByPeriod.removeValue(forKey: key)
+            usageNextRetryAtByPeriod.removeValue(forKey: key)
+            usageRemoteSyncRevisionByPeriod.removeValue(forKey: key)
+            usageFetchErrorsByPeriod.removeValue(forKey: key)
+            usageAutoHealAttemptsByPeriod.removeValue(forKey: key)
+        }
+    }
+
+    func setAccountSwitchInFlight(_ inFlight: Bool) {
+        guard accountSwitchInFlight != inFlight else { return }
+        accountSwitchInFlight = inFlight
+        updateViews()
+        if contentVisible && currentPage == 1 {
+            accountsPage?.update()
         }
     }
 
@@ -217,6 +284,9 @@ extension Assistant {
                 }
                 if let globalErr = self.quotaRefreshError, !InterfaceText.isMultiAccountSummary(globalErr) {
                     self.quotaRefreshError = nil
+                }
+                if value["environments"] != nil || value["remoteSessions"] != nil {
+                    self.syncEnvironmentsFromPayload(value, notifyUI: false)
                 }
                 if var updated = value["account"] as? [String: Any] {
                     if updated["id"] == nil { updated["id"] = id }
@@ -268,18 +338,25 @@ extension Assistant {
                 let r = rhs.element["id"] as? String == activeAccountId
                 return l == r ? lhs.offset < rhs.offset : l
             }.map(\.element)
+            let masked = privacyMaskAccounts
             for acc in ordered {
                 let id = acc["id"] as? String ?? ""
-                let accEmail = acc["email"] as? String ?? L10n.t("assistant_account.unknown_account")
-                let label = acc["name"] as? String ?? ""
-                let displayName = label.isEmpty ? accEmail : "\(label) · \(accEmail)"
+                let rawEmail = acc["email"] as? String ?? ""
+                let accEmail = rawEmail.isEmpty
+                    ? L10n.t("assistant_account.unknown_account")
+                    : AccountIdentity.displayEmail(rawEmail, masked: masked)
+                let label = (acc["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let shownLabel = masked ? AccountIdentity.maskDisplayName(label) : label
+                let displayName = (!shownLabel.isEmpty && label.caseInsensitiveCompare(rawEmail) != .orderedSame)
+                    ? "\(shownLabel) · \(accEmail)"
+                    : accEmail
                 let accTier = AccountIdentity.normalizeTier(acc["subscription_tier"] as? String)
                 let title = [displayName, accTier, QuotaPresentation.menuQuotaText(acc)].filter { !$0.isEmpty }.joined(separator: " · ")
                 let accItem = NSMenuItem(title: title, action: #selector(switchAccountFromMenu(_:)), keyEquivalent: "")
                 accItem.target = self
                 accItem.representedObject = id
                 let isBlocked = acc["disabled"] as? Bool == true || acc["validation_blocked"] as? Bool == true
-                let isCurrent = id == activeAccountId || (activeAccountId.isEmpty && accEmail == statusValue.activeAccountEmail)
+                let isCurrent = id == activeAccountId || (activeAccountId.isEmpty && rawEmail == statusValue.activeAccountEmail)
                 accItem.isEnabled = !isBlocked && !isCurrent
                 if isCurrent { accItem.state = .on }
                 switchSubmenu.addItem(accItem)
@@ -307,6 +384,9 @@ extension Assistant {
     func invalidateUsageReportCache() {
         cachedUsageReportsByPeriod.removeAll()
         usageLastFetchTimeByPeriod.removeAll()
+        usageLastSuccessAtByPeriod.removeAll()
+        usageNextRetryAtByPeriod.removeAll()
+        usageRemoteSyncRevisionByPeriod.removeAll()
         usageFetchErrorsByPeriod.removeAll()
         bootstrappedUsagePeriods.removeAll()
         overview?.metricsKey = ""
@@ -316,7 +396,8 @@ extension Assistant {
         }
         if menuTracking || isMenuPanelShown {
             let periodKey = menuPanelController.map { MenuPanelController.periods[$0.selectedPeriod] } ?? "today"
-            fetchUsageSummary(period: periodKey, force: true, allowCached: false)
+            let envId = menuPanelController?.selectedEnvironmentId ?? usageFilterScope.rawEnvironmentId
+            fetchUsageSummary(period: periodKey, environmentId: envId, force: true, allowCached: false)
             menuPanelController?.syncFromAssistant()
         }
     }
@@ -328,11 +409,11 @@ extension Assistant {
     }
     func requestInteractiveAccountSwitch(id: String, email: String, name: String, completion: (() -> Void)? = nil) {
         guard !id.isEmpty, !accountSwitchInFlight, reachable else { return }
-        accountSwitchInFlight = true
+        setAccountSwitchInFlight(true)
         bridge.send(["command": "account_switch_preflight", "id": id]) { [weak self] result in
             guard let self else { return }
             guard case .success(let payload) = result else {
-                self.accountSwitchInFlight = false
+                self.setAccountSwitchInFlight(false)
                 if case .failure(let error) = result {
                     self.showMessage(L10n.t("assistant_account.preflight_failed", ["error": error.localizedDescription]), error: true)
                 }
@@ -341,16 +422,18 @@ extension Assistant {
             let appRunning = payload["appRunning"] as? Bool == true
             let insidersRunning = payload["insidersRunning"] as? Bool == true
             let stableRunning = (payload["stableRunning"] as? Bool) ?? (appRunning && !insidersRunning)
-            let shouldQuitAndRelaunch = !insidersRunning && (stableRunning || Self.isAntigravityRunning())
+            let uiRunning = (payload["uiRunning"] as? Bool) ?? stableRunning
+            let detachedDaemonCount = payload["detachedDaemonCount"] as? Int ?? 0
+            let detachedDaemonKinds = payload["detachedDaemonKinds"] as? [String] ?? []
+            let shouldQuitUi = !insidersRunning && (uiRunning || Self.isAntigravityRunning())
+            let shouldCleanDetachedDaemons = !insidersRunning && !shouldQuitUi && detachedDaemonCount > 0
+            let shouldRelaunchAfterSwitch = shouldQuitUi
             let hasRunningTask = (payload["hasRunningTask"] as? Bool == true) || (payload["safe"] as? Bool == false)
-            let display: String
-            if !name.isEmpty && name.caseInsensitiveCompare(email) != .orderedSame && !email.isEmpty {
-                display = L10n.shared.isEnglish ? "\(name) (\(email))" : "\(name)（\(email)）"
-            } else {
-                display = email.isEmpty ? (name.isEmpty ? L10n.t("assistant_account.target_fallback") : name) : email
-            }
+            let masked = privacyMaskAccounts
+            let targetDisplay = AccountIdentity.displayTarget(name: name, email: email, masked: masked, isEnglish: L10n.shared.isEnglish)
+            let display = targetDisplay.isEmpty ? L10n.t("assistant_account.target_fallback") : targetDisplay
             if insidersRunning {
-                self.accountSwitchInFlight = false
+                self.setAccountSwitchInFlight(false)
                 self.showMessage(L10n.t("assistant_account.insiders_running"), error: true)
                 return
             }
@@ -358,33 +441,64 @@ extension Assistant {
                 guard let self else { return }
                 self.suppressLifecycleAutoQuit(seconds: 75.0)
                 self.bridge.send(["command": "account_switch", "id": id, "target": "all", "autoRefreshToken": true]) { [weak self] response in
-                    guard let self else { return }; self.accountSwitchInFlight = false
+                    guard let self else { return }; self.setAccountSwitchInFlight(false)
                     switch response {
                     case .failure(let error):
-                        if shouldQuitAndRelaunch { self.relaunchAntigravityAfterSwitch() }
+                        if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
                         self.showMessage(L10n.t("assistant_account.switch_failed", ["error": error.localizedDescription]), error: true)
                     case .success(let value):
                         self.singleAccountRefreshNotices[id] = nil
                         self.singleAccountRefreshErrors[id] = nil
-                        self.showMessage(value["message"] as? String ?? L10n.t("assistant_account.switched_to", ["email": email]))
-                        if shouldQuitAndRelaunch { self.relaunchAntigravityAfterSwitch() }
+                        let maskedNow = self.privacyMaskAccounts
+                        let shownEmail = AccountIdentity.displayEmail(email, masked: maskedNow)
+                        let rawMsg = value["message"] as? String
+                        let finalMsg = maskedNow
+                            ? (rawMsg.map { AccountIdentity.maskEmailsInText($0, knownEmails: [email], masked: true) } ?? L10n.t("assistant_account.switched_to", ["email": shownEmail]))
+                            : (rawMsg ?? L10n.t("assistant_account.switched_to", ["email": email]))
+                        self.showMessage(finalMsg)
+                        if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
                         self.invalidateUsageReportCache()
                         self.refresh(); self.accountsPage?.fetch(); self.overview?.fetch(); completion?()
                     }
                 }
             }
+            let handleQuitResult: (QuitAntigravityResult) -> Void = { [weak self] quitResult in
+                guard let self else { return }
+                switch quitResult {
+                case .exited:
+                    performSwitch()
+                case .uiStillRunning:
+                    self.setAccountSwitchInFlight(false)
+                    self.showMessage(L10n.t("assistant_account.quit_first"), error: true)
+                case .detachedDaemonsRemaining(let kinds, let pids):
+                    self.setAccountSwitchInFlight(false)
+                    self.showMessage(
+                        L10n.t("assistant_account.detached_daemons_remaining", [
+                            "kinds": Self.formatDetachedDaemonKinds(kinds),
+                            "pids": Self.formatDetachedDaemonPids(pids)
+                        ]),
+                        error: true
+                    )
+                }
+            }
             let execute: (Bool) -> Void = { [weak self] confirmed in
                 guard let self else { return }
-                guard confirmed else { self.accountSwitchInFlight = false; return }
+                guard confirmed else { self.setAccountSwitchInFlight(false); return }
                 #if NATIVE_UI_TEST
                 if self.confirmSwitchForTesting != nil {
                     self.bridge.send(["command": "account_switch", "id": id, "target": "all", "autoRefreshToken": true]) { [weak self] response in
-                        guard let self else { return }; self.accountSwitchInFlight = false
+                        guard let self else { return }; self.setAccountSwitchInFlight(false)
                         if case .success(let value) = response {
                             self.singleAccountRefreshNotices[id] = nil
                             self.singleAccountRefreshErrors[id] = nil
-                            self.showMessage(value["message"] as? String ?? L10n.t("assistant_account.switched_to", ["email": email]))
-                            if shouldQuitAndRelaunch { self.relaunchAntigravityAfterSwitch() }
+                            let maskedNow = self.privacyMaskAccounts
+                            let shownEmail = AccountIdentity.displayEmail(email, masked: maskedNow)
+                            let rawMsg = value["message"] as? String
+                            let finalMsg = maskedNow
+                                ? (rawMsg.map { AccountIdentity.maskEmailsInText($0, knownEmails: [email], masked: true) } ?? L10n.t("assistant_account.switched_to", ["email": shownEmail]))
+                                : (rawMsg ?? L10n.t("assistant_account.switched_to", ["email": email]))
+                            self.showMessage(finalMsg)
+                            if shouldRelaunchAfterSwitch { self.relaunchAntigravityAfterSwitch() }
                             self.invalidateUsageReportCache()
                             self.refresh(); self.accountsPage?.fetch(); self.overview?.fetch(); completion?()
                         }
@@ -392,31 +506,65 @@ extension Assistant {
                     return
                 }
                 #endif
-                if shouldQuitAndRelaunch {
-                    self.quitAntigravityAndWait { [weak self] exited in
-                        guard let self else { return }
-                        guard exited else {
-                            self.accountSwitchInFlight = false
-                            self.showMessage(L10n.t("assistant_account.quit_first"), error: true)
-                            return
-                        }
-                        performSwitch()
-                    }
+                if shouldQuitUi {
+                    self.quitAntigravityAndWaitDetailed(completion: handleQuitResult)
+                } else if shouldCleanDetachedDaemons {
+                    self.terminateDetachedDaemonsGracefully(completion: handleQuitResult)
                 } else {
                     performSwitch()
                 }
             }
+            let sshCount = payload["activeSshWindowsCount"] as? Int ?? 0
+            let sshHostsList = payload["activeSshHosts"] as? [String] ?? []
+            let sep = L10n.shared.isEnglish ? ", " : "、"
+            let sshHostsSummary = sshHostsList.isEmpty ? "SSH" : sshHostsList.joined(separator: sep)
+            var sshWarningSuffix = sshCount > 0
+                ? "\n\n" + L10n.t("ssh.preflight.active_windows_warning", ["count": sshCount, "hosts": sshHostsSummary])
+                : ""
+            let sharedRemoteHosts = SshEnvironmentResolver.matchingHosts(
+                forAccount: ["id": id, "email": email],
+                hosts: self.canonicalRemoteHosts()
+            ).filter { $0.state.isOnlineOrAuthExpired }
+            if !sharedRemoteHosts.isEmpty {
+                let sharedHostsSummary = sharedRemoteHosts.map(\.hostLabel).joined(separator: sep)
+                sshWarningSuffix += "\n\n" + L10n.t(
+                    "accounts.ssh.shared_switch_confirm_note",
+                    ["hosts": sharedHostsSummary],
+                    fallback: L10n.shared.isEnglish
+                        ? "Note: This account is also active on SSH host(s) (\(sharedHostsSummary)). Switching locally won't alter remote logins, though SSH windows will briefly disconnect during restart."
+                        : "提示：该账号当前也正在 SSH 主机（\(sharedHostsSummary)）上使用；切换本机账号不会修改远端登录态，但本机重启期间 SSH 窗口会暂时断连。"
+                )
+            }
+            if shouldCleanDetachedDaemons {
+                #if NATIVE_UI_TEST
+                if let confirm = self.confirmSwitchForTesting { confirm(display, execute); return }
+                #endif
+                let daemonAlert = NSAlert()
+                daemonAlert.alertStyle = hasRunningTask ? .warning : .informational
+                daemonAlert.messageText = L10n.t("assistant_account.switch_prompt_title", ["display": display])
+                let bodyKey = hasRunningTask
+                    ? "assistant_account.switch_detached_busy_body"
+                    : "assistant_account.switch_detached_body"
+                daemonAlert.informativeText = L10n.t(bodyKey, [
+                    "kinds": Self.formatDetachedDaemonKinds(detachedDaemonKinds),
+                    "count": detachedDaemonCount
+                ]) + sshWarningSuffix
+                daemonAlert.addButton(withTitle: L10n.t("assistant_account.switch_detached_confirm"))
+                daemonAlert.addButton(withTitle: L10n.t("common.cancel"))
+                self.presentSheetAlert(daemonAlert) { execute($0 == .alertFirstButtonReturn) }
+                return
+            }
             if hasRunningTask {
                 #if NATIVE_UI_TEST
                 if self.confirmSwitchForTesting != nil {
-                    self.accountSwitchInFlight = false
+                    self.setAccountSwitchInFlight(false)
                     return
                 }
                 #endif
                 let busyAlert = NSAlert()
                 busyAlert.alertStyle = .warning
                 busyAlert.messageText = L10n.t("assistant_account.switch_prompt_title", ["display": display])
-                busyAlert.informativeText = L10n.t("assistant_account.switch_busy_body")
+                busyAlert.informativeText = L10n.t("assistant_account.switch_busy_body") + sshWarningSuffix
                 busyAlert.addButton(withTitle: L10n.t("assistant_account.switch_busy_confirm"))
                 busyAlert.addButton(withTitle: L10n.t("common.cancel"))
                 self.presentSheetAlert(busyAlert) { execute($0 == .alertFirstButtonReturn) }
@@ -428,9 +576,9 @@ extension Assistant {
             let alert = NSAlert()
             alert.alertStyle = .informational
             alert.messageText = L10n.t("assistant_account.switch_prompt_title", ["display": display])
-            alert.informativeText = appRunning
+            alert.informativeText = (shouldQuitUi
                 ? L10n.t("assistant_account.switch_ready_body")
-                : L10n.t("assistant_account.switch_stopped_body")
+                : L10n.t("assistant_account.switch_stopped_body")) + sshWarningSuffix
             alert.addButton(withTitle: L10n.t("assistant_account.switch_confirm"))
             alert.addButton(withTitle: L10n.t("common.cancel"))
             self.presentSheetAlert(alert) { execute($0 == .alertFirstButtonReturn) }
@@ -474,10 +622,14 @@ extension Assistant {
             if let control = view as? QuotaRefreshButton {
                 let cid = control.identifier?.rawValue ?? ""
                 let isOverviewHeroBtn = (control === overview?.refreshQuotaButton)
-                let targetId = isOverviewHeroBtn ? overviewActiveId : cid
-                let isCardBusy = !targetId.isEmpty && refreshingAccountIds.contains(targetId)
-                let resolvedErr = (isOverviewHeroBtn && !targetId.isEmpty ? singleAccountRefreshErrors[targetId] : nil) ?? quotaRefreshError
-                control.applyGlobalRefreshState(globalBusy: quotaRefreshing, available: available, error: resolvedErr, cardBusy: isCardBusy)
+                if isOverviewHeroBtn && selectedOverviewRemoteSession() != nil {
+                    control.applyGlobalRefreshState(globalBusy: remoteQuotaRefreshing, available: available, error: nil, cardBusy: remoteQuotaRefreshing)
+                } else {
+                    let targetId = isOverviewHeroBtn ? overviewActiveId : cid
+                    let isCardBusy = !targetId.isEmpty && refreshingAccountIds.contains(targetId)
+                    let resolvedErr = (isOverviewHeroBtn && !targetId.isEmpty ? singleAccountRefreshErrors[targetId] : nil) ?? quotaRefreshError
+                    control.applyGlobalRefreshState(globalBusy: quotaRefreshing, available: available, error: resolvedErr, cardBusy: isCardBusy)
+                }
             }
             for child in view.subviews { apply(child) }
         }
@@ -488,34 +640,39 @@ extension Assistant {
         }
     }
     func fetchAccountList(notifyPage: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
-        if let completion { accountListWaiters.append(completion) }
-        if notifyPage { accountListPendingNotifyPage = true }
-        guard !accountListInFlight else {
+        if accountListInFlight {
+            if let completion { accountListPendingWaiters.append(completion) }
+            if notifyPage { accountListPendingNotifyPage = true }
             accountListPendingRefetch = true
             return
         }
+        if let completion { accountListActiveWaiters.append(completion) }
+        accountListActiveNotifyPage = notifyPage
         accountListInFlight = true
         accountListGeneration += 1
         let generation = accountListGeneration
         let requestRevision = statusValue.accountsRevision
         let requestLiveEmail = statusValue.liveAccountEmail
+        accountListInFlightRevision = requestRevision
+        accountListInFlightLiveEmail = requestLiveEmail
         lastAccountListFetchAt = Date()
         bridge.send(["command": "account_list"]) { [weak self] res in
             guard let self else { return }
-            if self.accountListPendingRefetch {
-                self.accountListPendingRefetch = false
-                self.accountListInFlight = false
-                let pendingNotify = self.accountListPendingNotifyPage
-                self.fetchAccountList(notifyPage: pendingNotify)
-                return
-            }
-            self.accountListInFlight = false
-            let waiters = self.accountListWaiters
-            let shouldNotifyPage = self.accountListPendingNotifyPage
-            self.accountListWaiters.removeAll()
+            let shouldPendingRefetch = self.accountListPendingRefetch
+            let pendingNotify = self.accountListPendingNotifyPage
+            let shouldNotifyPage = self.accountListActiveNotifyPage
+            self.accountListPendingRefetch = false
+            self.accountListActiveNotifyPage = false
             self.accountListPendingNotifyPage = false
+            self.accountListInFlight = false
+            let waiters = self.accountListActiveWaiters
+            self.accountListActiveWaiters.removeAll()
             if case .success(let val) = res, generation >= self.accountListGeneration, let list = val["accounts"] as? [[String: Any]] {
+                self.hasLoadedAccountsOnce = true
                 self.bootstrappedAccounts = false
+                if val["environments"] != nil || val["environmentsRevision"] != nil || val["focusedEnvironmentId"] != nil {
+                    self.syncEnvironmentsFromPayload(val, notifyUI: false)
+                }
                 self.cachedAccountsBootstrapPayload = val
                 if self.statusValue.accountsRevision == requestRevision {
                     self.lastFetchedAccountsRevision = requestRevision
@@ -562,6 +719,12 @@ extension Assistant {
                 self.checkAndTriggerOverdueQuotaRefreshIfNeeded()
             }
             for waiter in waiters { waiter(res) }
+            if shouldPendingRefetch {
+                let queuedWaiters = self.accountListPendingWaiters
+                self.accountListPendingWaiters.removeAll()
+                self.accountListActiveWaiters.append(contentsOf: queuedWaiters)
+                self.fetchAccountList(notifyPage: pendingNotify)
+            }
         }
     }
 

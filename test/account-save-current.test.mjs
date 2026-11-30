@@ -1,5 +1,4 @@
 import test from 'node:test';
-import { execSqlite } from './sqlite-helper.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
@@ -73,7 +72,9 @@ async function createStateVscdb(vscdbPath, {
     'CREATE TABLE ItemTable(key TEXT PRIMARY KEY, value TEXT);',
     ...rows.map(([k, v]) => `INSERT INTO ItemTable(key, value) VALUES('${k.replaceAll("'", "''")}', '${v.replaceAll("'", "''")}');`),
   ].join('\n');
-  execSqlite(vscdbPath, sql);
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(vscdbPath);
+  try { db.exec(sql); } finally { db.close(); }
 }
 
 function makeLiveStatus(email, pct = 82) {

@@ -2,11 +2,22 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { bt } from './i18n.js';
-import { isLinux } from './platform.js';
+import {
+  credDelete,
+  credRead,
+  credWrite,
+  isLinux,
+  isWindows,
+  Win32HelperError,
+  type Win32HelperOptions,
+} from './platform/index.js';
 
 const execFileAsync = promisify(execFile);
 
+export type KeychainPayloadEncoding = 'go-keyring-base64' | 'raw';
+
 export interface KeychainAdapter {
+  readonly payloadEncoding?: KeychainPayloadEncoding;
   readPassword(service: string, account: string): Promise<string | null>;
   writePassword(service: string, account: string, password: string): Promise<void>;
   deletePassword(service: string, account: string): Promise<void>;
@@ -66,6 +77,8 @@ function resolveSecretToolBinary(): string | null {
  * Credentials are passed exclusively via stdin/stdout and never placed in argv.
  */
 export class LinuxSecretServiceKeychainAdapter implements KeychainAdapter {
+  readonly payloadEncoding: KeychainPayloadEncoding = 'go-keyring-base64';
+
   private runWithStdin(bin: string, args: string[], stdinPayload: string, errKey: string): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -157,11 +170,90 @@ export class LinuxSecretServiceKeychainAdapter implements KeychainAdapter {
   }
 }
 
-export class SystemKeychainAdapter implements KeychainAdapter {
-  private readonly linuxAdapter = isLinux ? new LinuxSecretServiceKeychainAdapter() : null;
+/**
+ * Windows Credential Manager adapter backed by `gravitybox-win-helper.exe`.
+ * Uses raw UTF-8 payload bytes to match `zalando/go-keyring/keyring_windows.go`.
+ */
+export class WindowsCredentialManagerAdapter implements KeychainAdapter {
+  readonly payloadEncoding: KeychainPayloadEncoding = 'raw';
+
+  constructor(private readonly options?: Win32HelperOptions) {}
 
   async readPassword(service: string, account: string): Promise<string | null> {
-    if (this.linuxAdapter) return this.linuxAdapter.readPassword(service, account);
+    try {
+      const value = await credRead(service, account, this.options);
+      return value && value.length > 0 ? value : null;
+    } catch {
+      throw new Error(bt('keychain.err.read'));
+    }
+  }
+
+  async writePassword(service: string, account: string, password: string): Promise<void> {
+    try {
+      await credWrite(service, account, password, this.options);
+    } catch (error) {
+      if (error instanceof Win32HelperError) {
+        if (error.code === 'HELPER_TIMEOUT') {
+          throw new Error(bt('keychain.err.write_timeout'));
+        }
+        if (
+          error.code === 'PAYLOAD_TOO_LARGE' ||
+          (error.code === 'INVALID_INPUT' && /2560|size|blob|limit|exceed/i.test(error.message))
+        ) {
+          throw new Error(bt('keychain.err.payload_too_large'));
+        }
+      }
+      throw new Error(bt('keychain.err.write'));
+    }
+  }
+
+  async deletePassword(service: string, account: string): Promise<void> {
+    try {
+      await credDelete(service, account, this.options);
+    } catch {
+      throw new Error(bt('keychain.err.delete'));
+    }
+  }
+}
+
+export function buildMacKeychainAddCommand(service: string, account: string, password: string): string {
+  const q = (val: string) => `"${String(val).replace(/[\\"\r\n]/g, m => (m === '\r' || m === '\n' ? '' : `\\${m}`))}"`;
+  const secretArg = password.length === 0
+    ? '-w ""'
+    : /[\r\n]/.test(password)
+      ? `-X ${Buffer.from(password, 'utf8').toString('hex')}`
+      : `-w ${q(password)}`;
+  return `add-generic-password -U -s ${q(service)} -a ${q(account)} ${secretArg}\n`;
+}
+
+export class SystemKeychainAdapter implements KeychainAdapter {
+  private readonly windowsAdapter: WindowsCredentialManagerAdapter | null;
+  private readonly linuxAdapter: LinuxSecretServiceKeychainAdapter | null;
+  readonly payloadEncoding: KeychainPayloadEncoding;
+
+  constructor(options?: Win32HelperOptions) {
+    if (isWindows()) {
+      this.windowsAdapter = new WindowsCredentialManagerAdapter(options);
+      this.linuxAdapter = null;
+      this.payloadEncoding = 'raw';
+    } else if (isLinux()) {
+      this.windowsAdapter = null;
+      this.linuxAdapter = new LinuxSecretServiceKeychainAdapter();
+      this.payloadEncoding = 'go-keyring-base64';
+    } else {
+      this.windowsAdapter = null;
+      this.linuxAdapter = null;
+      this.payloadEncoding = 'go-keyring-base64';
+    }
+  }
+
+  async readPassword(service: string, account: string): Promise<string | null> {
+    if (this.windowsAdapter) {
+      return this.windowsAdapter.readPassword(service, account);
+    }
+    if (this.linuxAdapter) {
+      return this.linuxAdapter.readPassword(service, account);
+    }
     try {
       const { stdout } = await execFileAsync('/usr/bin/security', [
         'find-generic-password',
@@ -179,11 +271,15 @@ export class SystemKeychainAdapter implements KeychainAdapter {
   }
 
   async writePassword(service: string, account: string, password: string): Promise<void> {
-    if (this.linuxAdapter) return this.linuxAdapter.writePassword(service, account, password);
+    if (this.windowsAdapter) {
+      return this.windowsAdapter.writePassword(service, account, password);
+    }
+    if (this.linuxAdapter) {
+      return this.linuxAdapter.writePassword(service, account, password);
+    }
     return new Promise((resolve, reject) => {
-      const q = (val: string) => `"${String(val).replace(/[\\"\r\n]/g, m => (m === '\r' || m === '\n' ? '' : `\\${m}`))}"`;
       // 通过 security -i 批处理从 stdin 传入完整命令与密码，既不在 argv 暴露凭据，也不触发 /dev/tty getpass() 阻塞
-      const child = spawn('/usr/bin/security', ['-i'], { stdio: ['pipe', 'pipe', 'pipe'] });
+      const child = spawn('/usr/bin/security', ['-i'], { stdio: ['pipe', 'ignore', 'pipe'] });
       let settled = false;
       const finish = (err?: Error) => {
         if (settled) return;
@@ -198,7 +294,7 @@ export class SystemKeychainAdapter implements KeychainAdapter {
       }, 5000);
 
       child.stdin.on('error', () => {});
-      child.stdin.end(`add-generic-password -U -s ${q(service)} -a ${q(account)} -w ${q(password)}\n`);
+      child.stdin.end(buildMacKeychainAddCommand(service, account, password));
 
       child.stderr.on('data', () => {});
       child.on('close', code => {
@@ -212,7 +308,12 @@ export class SystemKeychainAdapter implements KeychainAdapter {
   }
 
   async deletePassword(service: string, account: string): Promise<void> {
-    if (this.linuxAdapter) return this.linuxAdapter.deletePassword(service, account);
+    if (this.windowsAdapter) {
+      return this.windowsAdapter.deletePassword(service, account);
+    }
+    if (this.linuxAdapter) {
+      return this.linuxAdapter.deletePassword(service, account);
+    }
     try {
       await execFileAsync('/usr/bin/security', ['delete-generic-password', '-s', service, '-a', account], { timeout: 5000 });
     } catch (error) { if ((error as { code?: number }).code !== 44) throw new Error(bt('keychain.err.delete')); }
@@ -221,6 +322,11 @@ export class SystemKeychainAdapter implements KeychainAdapter {
 
 export class MockKeychainAdapter implements KeychainAdapter {
   private store = new Map<string, string>();
+  readonly payloadEncoding: KeychainPayloadEncoding;
+
+  constructor(options?: { payloadEncoding?: KeychainPayloadEncoding }) {
+    this.payloadEncoding = options?.payloadEncoding ?? 'go-keyring-base64';
+  }
 
   async readPassword(service: string, account: string): Promise<string | null> {
     return this.store.get(`${service}:${account}`) ?? null;
@@ -278,13 +384,69 @@ export function buildGoOauthPayload(acc: KeychainSyncAccount): string {
 }
 
 /**
- * 将指定账号写入系统 Keychain (gemini/antigravity) 免密持久化
+ * 解码系统凭据库中读取的 OAuth JSON 载荷：
+ * - macOS `go-keyring` 使用 `go-keyring-base64:<base64>` 包装；
+ * - Windows `go-keyring` 直接存储原始 UTF-8 JSON `{...}`。
+ */
+export function decodeKeychainOauthPayload(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('go-keyring-base64:')) {
+    try {
+      return Buffer.from(trimmed.slice('go-keyring-base64:'.length), 'base64').toString('utf8');
+    } catch {
+      return null;
+    }
+  }
+  if (trimmed.startsWith('{')) {
+    return trimmed;
+  }
+  return null;
+}
+
+export const WINDOWS_CRED_MAX_BYTES = 2560;
+
+export function encodeKeychainOauthPayload(
+  acc: KeychainSyncAccount,
+  encoding: KeychainPayloadEncoding = isWindows() ? 'raw' : 'go-keyring-base64',
+): string {
+  let payload = buildGoOauthPayload(acc);
+  if (encoding === 'raw') {
+    if (Buffer.byteLength(payload, 'utf8') > WINDOWS_CRED_MAX_BYTES) {
+      payload = buildGoOauthPayload({
+        ...acc,
+        token: { ...acc.token, id_token: undefined },
+      });
+    }
+    if (Buffer.byteLength(payload, 'utf8') > WINDOWS_CRED_MAX_BYTES) {
+      payload = buildGoOauthPayload({
+        ...acc,
+        token: {
+          ...acc.token,
+          id_token: undefined,
+          access_token: '',
+          expiry_timestamp: 0,
+          expires_in: 0,
+        },
+      });
+    }
+    if (Buffer.byteLength(payload, 'utf8') > WINDOWS_CRED_MAX_BYTES) {
+      throw new Error(bt('keychain.err.payload_too_large'));
+    }
+    return payload;
+  }
+  const b64 = Buffer.from(payload, 'utf8').toString('base64');
+  return `go-keyring-base64:${b64}`;
+}
+
+/**
+ * 将指定账号写入系统凭据库 (gemini/antigravity) 免密持久化
  */
 export async function syncAccountToKeychain(
   acc: KeychainSyncAccount,
   keychain: KeychainAdapter = new SystemKeychainAdapter()
 ): Promise<void> {
-  const payload = buildGoOauthPayload(acc);
-  const b64 = Buffer.from(payload, 'utf8').toString('base64');
-  await keychain.writePassword('gemini', 'antigravity', `go-keyring-base64:${b64}`);
+  const encoding: KeychainPayloadEncoding = keychain.payloadEncoding ?? 'go-keyring-base64';
+  await keychain.writePassword('gemini', 'antigravity', encodeKeychainOauthPayload(acc, encoding));
 }

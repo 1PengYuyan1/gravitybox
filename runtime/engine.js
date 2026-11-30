@@ -4,7 +4,7 @@
   const options = globalThis.__GRAVITYBOX_BOOT__;
   if (!options || location.origin !== options.origin) return;
   if (options.path === '/fixture' && location.pathname !== '/fixture') return;
-  const allowedPath=location.pathname==='/'||/^\/(?:history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?$/i.test(location.pathname)||/^\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?$/i.test(location.pathname)||/^\/(?:forked|view|battle)\/.*$/i.test(location.pathname)||(options.path==='/fixture'&&location.pathname==='/fixture');
+  const allowedPath=location.pathname==='/'||/^\/(?:feeds|history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?$/i.test(location.pathname)||/^\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?$/i.test(location.pathname)||/^\/(?:forked|view|battle)\/.*$/i.test(location.pathname)||(options.path==='/fixture'&&location.pathname==='/fixture');
   if(!allowedPath)return;
   if(options.conservative&&/^\/(?:oauth|auth|login|sign-in)(?:\/|$)/i.test(location.pathname))return;
   // Recognize the actual system-settings shell, then admit only its content pane.
@@ -15,6 +15,8 @@
   const normalize = s => s.replace(/\s+/g, ' ').trim();
   const nodeSlots = new WeakMap();
   let settingsPaneCache = null;
+  let settingsLookupDirty = true;
+  let settingsLookupHref = '';
   function settingsDialogRoot(el) {
     const root=el?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]');
     if(!root)return null;
@@ -23,16 +25,27 @@
     return hasHeader?root:null;
   }
   function systemSettingsPane() {
-    const query=new URL(location.href).searchParams;
+    const href = location.href;
+    if (href !== settingsLookupHref) {
+      settingsLookupHref = href;
+      settingsLookupDirty = true;
+    }
+    if (!settingsPaneCache && !settingsLookupDirty) {
+      return null;
+    }
+    const query=new URL(href).searchParams;
     const screen=query.get('settingsScreen');
-    if(screen&&!SETTINGS_SCREEN_RE.test(screen)){settingsPaneCache=null;return null;}
+    if(screen&&!SETTINGS_SCREEN_RE.test(screen)){settingsPaneCache=null;settingsLookupDirty=false;return null;}
     const cached = settingsPaneCache;
     // React can mount before updating the URL, and retain the dialog during its exit animation.
     // A validated, connected pane remains the same scope until it is replaced or detached.
     if(cached&&cached.path===location.pathname&&(!screen||screen===cached.screen)
       &&cached.root.isConnected&&cached.pane.isConnected&&cached.heading.isConnected
       &&cached.root.contains(cached.header)&&cached.pane.contains(cached.heading)&&!cached.pane.contains(cached.header))return cached.pane;
+    if (cached) settingsLookupDirty = true;
     settingsPaneCache=null;
+    if (!settingsLookupDirty) return null;
+    settingsLookupDirty = false;
     const clean=e=>(e?.textContent||'').replace(/\s+/g,' ').trim();
     const rawLabel=e=>normalize(originalText(e))||clean(e);
     const isNavMatch=e=>{const raw=rawLabel(e).toLowerCase(),cur=clean(e).toLowerCase();return SETTINGS_NAV_SET.has(raw)||SETTINGS_NAV_SET.has(cur);};
@@ -68,16 +81,45 @@
   }
 
   const KEY = '__GRAVITYBOX_ENGINE_V1__';
+  function reportWindowFocus() {
+    try {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof globalThis.__gravityboxWindowFocus === 'function') {
+        globalThis.__gravityboxWindowFocus(String(Date.now()));
+      }
+    } catch {}
+  }
+  function handleVisibilityFocus() {
+    if (typeof document === 'undefined' || !document.hidden) reportWindowFocus();
+  }
+  function installFocusListeners() {
+    if (typeof window !== 'undefined') window.addEventListener('focus', reportWindowFocus, true);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', handleVisibilityFocus, true);
+  }
+  function removeFocusListeners() {
+    if (typeof window !== 'undefined') window.removeEventListener('focus', reportWindowFocus, true);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', handleVisibilityFocus, true);
+  }
   if (options.translationEnabled === false) {
+    if (globalThis[KEY]) {
+      if (globalThis[KEY].state?.()?.runtimeId === options.runtimeId && globalThis[KEY].getLanguageMode?.() === 'en') {
+        globalThis[KEY].update?.(options.dictionary);
+        globalThis.__GRAVITYBOX_ATTACH_HUD__?.();
+        return;
+      }
+      try { globalThis[KEY].dispose?.({ keepHud: true }); } catch {}
+    }
+    installFocusListeners();
     // HUD-only connection: expose the lifecycle contract without installing
     // translators, project markers, mutation observers or scan collectors.
     let dictionary = options.dictionary;
-    const state = () => ({ active: true, version: dictionary.version, runtimeId: options.runtimeId,
+    const state = () => ({ active: true, hudOnly: true, version: dictionary.version, runtimeId: options.runtimeId,
       languageMode: 'en', pending: 0, scanCount: 0, translatedNodes: 0 });
     globalThis[KEY] = {
       state, getLanguageMode: () => 'en', refresh() {},
       update(next) { dictionary = next; }, setShortcutEnabled() {},
       dispose(opts) {
+        removeFocusListeners();
         if (!opts?.keepHud) { try { globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.(); } catch {} }
         delete globalThis[KEY];
         if (globalThis.__GRAVITYBOX_BOOT__ === options) delete globalThis.__GRAVITYBOX_BOOT__;
@@ -87,15 +129,54 @@
     globalThis.__GRAVITYBOX_ATTACH_HUD__?.();
     return;
   }
-  if (globalThis[KEY]) { globalThis[KEY].setShortcutEnabled?.(options.shortcutEnabled !== false); globalThis[KEY].update(options.dictionary); return; }
+  if (globalThis[KEY]) {
+    if (globalThis[KEY].state?.()?.hudOnly) {
+      try { globalThis[KEY].dispose?.({ keepHud: true }); } catch {}
+    } else {
+      globalThis[KEY].setShortcutEnabled?.(options.shortcutEnabled !== false);
+      globalThis[KEY].update(options.dictionary);
+      return;
+    }
+  }
+  installFocusListeners();
   let shortcutEnabled = options.path === '/fixture' && options.shortcutEnabled !== false;
   const ownedProjectMarkers = new Set();
-  const UI = '[data-gravitybox-ui],button,a[href],h1,h2,h3,h4,[role="navigation"],[role="button"],[role="menuitem"],[role="tab"],[role="option"],[role="tooltip"],[role="dialog"],[role="status"],[role="alert"],[role="banner"],label,th,td,summary,figcaption,.monaco-menu-item,[data-sonner-toast],[role="listitem"],[role="region"],[data-testid*="settings"],[data-testid*="preferences"],[data-testid*="empty"],[data-testid*="notice"],[data-testid*="banner"],[data-testid*="card"],[data-testid*="header"],[data-testid*="sidecar"],[data-testid*="trigger"],[data-testid="agent-input-box"],[contenteditable="true"][role="combobox"]+p,[data-testid="cascade-system-message-toolbar"],[data-testid="turn-cards-container"],[data-testid="side-question-followup-thinking"],[data-select-popup],[role="menu"],[role="listbox"]';
-  const UI_SELECTOR = 'button, [role="button"], [role="tab"], [role="menuitem"], [role="tooltip"], [role="option"], label, option, th, td, summary, figcaption, .monaco-menu-item, [data-sonner-toast], [role="listitem"], [role="region"], h1, h2, h3, h4, [data-select-popup], [role="menu"], [role="listbox"]';
+  const UI_WITHOUT_REGION = '[data-gravitybox-ui],button,a[href],h1,h2,h3,h4,[role="navigation"],[role="button"],[role="menuitem"],[role="tab"],[role="option"],[role="tooltip"],[role="dialog"],[role="status"],[role="alert"],[role="banner"],label,th,td,summary,figcaption,.monaco-menu-item,[data-sonner-toast],[data-testid="toast-notification"],[data-testid="ssh-connect-progress"],[data-testid="ssh-connect-error"],[data-testid="ssh-config-file"],[data-testid="ssh-machine-switcher-status"],[role="listitem"],[data-testid*="settings"],[data-testid*="preferences"],[data-testid*="empty"],[data-testid*="notice"],[data-testid*="banner"],[data-testid*="card"],[data-testid*="header"],[data-testid*="sidecar"],[data-testid*="trigger"],[data-testid="agent-input-box"],[contenteditable="true"][role="combobox"]+p,[data-testid="cascade-system-message-toolbar"],[data-testid="turn-cards-container"],[data-testid="side-question-followup-thinking"],[data-testid="file-tree-filter-input"],[data-testid="csv-filter-input"],[data-testid="new-tab-search-input"],[data-testid="aux-pane-terminals-section"],[data-testid="subagent-group-title"],[data-select-popup],[role="menu"],[role="listbox"]';
+  const UI = UI_WITHOUT_REGION + ',[role="region"]';
+  const UI_SELECTOR_WITHOUT_REGION = 'button, [role="button"], [role="tab"], [role="menuitem"], [role="tooltip"], [role="option"], label, option, th, td, summary, figcaption, .monaco-menu-item, [data-sonner-toast], [role="listitem"], h1, h2, h3, h4, [data-select-popup], [role="menu"], [role="listbox"]';
+  const UI_SELECTOR = UI_SELECTOR_WITHOUT_REGION + ', [role="region"]';
+  const CONTENT_HOST_REGION = '[data-side-panel-body],[data-testid="lsp-peek-references-panel"]';
+  const CONTENT_HOST_EMPTY_TEXTS = new Set([
+    'Empty directory',
+    'No files or folders found',
+    'No file changes',
+    'No background tasks',
+    'No artifacts generated',
+    'No subagents',
+    'Loading Notebook View...',
+    'Loading subagent...',
+    'Subagent ended',
+    'Ask a side question without interrupting the main conversation',
+    'No results',
+    'No results found',
+  ]);
+  const OVERVIEW_SECTION_LABELS = new Set([
+    'Overview',
+    'Background Tasks',
+    'Modified Files',
+    'Uploads',
+    'Goals',
+    'Documents',
+    'Links',
+    'Artifacts',
+    'Subagents',
+    'Side Questions',
+    'Terminals',
+  ]);
   /* PROTECTED keeps user content, code and editors in English. `[data-testid="conversation-row-sidebar"]`
      is the container the app really uses for the conversation list: its title <span> is NOT inside
      `a[href^="/c/"]`, so relying on the anchor alone left conversation titles translatable. */
-  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate';
+  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"],[data-testid="changed-file-row"],[data-testid="background-task-row"],[data-testid="overview-decorator-row"],[data-testid="browser-subagent-row"],[data-testid^="sidebar-agent-row-"],[data-testid="aux-pane-floating-composer-trigger"],[data-testid="feed-card-latest-reply"],[data-testid="feed-card-now-doing"],[data-testid="feed-card-blocker"],[data-testid="feed-details-plan-content"],[data-testid="agent-remote-session-search-result"],[data-testid="session-ref-snippet"],[data-testid="session-ref-title"],[data-testid="session-speaker-label"],[data-testid="chat-mention-chip"],[data-testid="credential-host-chips"]';
   const PROTECTED = PROTECTED_CORE + ',[data-testid*="model"]:not([data-testid^="shortcut-row-"])';
   const SETTINGS_MODEL_PROTECTED = '[data-testid*="model-selector"],[data-testid*="model-picker"],[data-testid*="model-option"],[data-testid*="model-item"],[data-testid*="model-name"],[data-testid*="custom-model"]';
   const SETTINGS_MODEL_WIDGET = '[role="combobox"],[aria-haspopup],[role="menu"],[role="listbox"],[role="option"]';
@@ -117,16 +198,34 @@
   function entityAnchorPath(anchor) {
     try { const url = new URL(anchor.getAttribute('href') || '', location.href); return url.origin === location.origin ? url.pathname : ''; } catch { return ''; }
   }
+  const USER_NAMED_CONTROL_EXEMPT =
+    '[data-testid*="-toggle"],[data-testid*="-trigger"],[data-testid$="-button"],[data-testid$="-select"],[data-testid="ssh-config-file"],[data-testid="ssh-connect-progress"],[data-testid="ssh-connect-error"]';
   function userNamed(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
-    if (element.closest('[data-testid*="-toggle"],[data-testid*="-trigger"],[data-testid$="-button"],[data-testid$="-select"]')) return false;
+    // 1. 显式 J01 用户内容契约与实体详情链接绝对优先，不可被外层 -trigger/-button/-select 绕过
     if (element.closest(USER_CONTENT)) return true;
     const anchor = element.closest('a[href]');
     if (anchor && ENTITY_HREF.test(entityAnchorPath(anchor))) return true;
+    // 2. 非用户内容内的常规交互控件保持可译
+    if (element.closest(USER_NAMED_CONTROL_EXEMPT)) return false;
     if (element.closest('[data-testid^="conversation-copy-"]')) return false;
-    if (element.matches(USER_NAME_ROW)) {
-      const row = element.closest(ENTITY_ROW);
-      if (row && !row.matches('[data-testid^="conversation-copy-"]') && (row.querySelector(ROW_ACTIONS) || (matches(row, ENTITY_CONTAINER) && !row.closest('[role="menu"]')) || row.closest(ENTITY_CONTAINER))) return true;
+    // 3. 穿透标题/名称内嵌子元素，同时放行标题内嵌操作按钮并保护本身即 name 节点的按钮 (CE-05)
+    const nameHeading = element.closest(USER_NAME_ROW);
+    if (nameHeading) {
+      const nearestBtn = element.closest('button,[role="button"],[role="menuitem"]');
+      if (!nearestBtn || nearestBtn === nameHeading || !nameHeading.contains(nearestBtn)) {
+        const row = nameHeading.closest(ENTITY_ROW);
+        if (
+          row &&
+          row.contains(element) &&
+          !row.matches('[data-testid^="conversation-copy-"]') &&
+          (row.querySelector(ROW_ACTIONS) ||
+            (matches(row, ENTITY_CONTAINER) && !row.closest('[role="menu"]')) ||
+            row.closest(ENTITY_CONTAINER))
+        ) {
+          return true;
+        }
+      }
     }
     const leaf = element.closest(USER_NAME_LEAF);
     if (leaf && !element.closest('button,[role="button"],a[href],label,[role="menuitem"]')) {
@@ -245,7 +344,7 @@
   let lastMatchedKeys=[];
   const conservative=!!options.conservative;
   const restrictedAdaptiveRoute=()=>false;
-  const scopeRoute=(el)=>{if(inSystemSettings(el,scanCount))return '/settings';const panel=el?.closest('[role="dialog"],[data-testid*="settings"],[data-testid*="preferences"]');if(panel&&((panel.getAttribute('data-testid')||'').match(/settings|preferences/)||/^(Settings|设置)$/i.test(panel.getAttribute('aria-label')||'')||/^(Settings|设置)$/.test(panel.querySelector('h1,[role="heading"]')?.textContent?.trim()??'')))return '/settings';return location.pathname==='/fixture'?'/fixture':/^\/customizations(?:\/installed)?$/.test(location.pathname)?location.pathname:location.pathname.startsWith('/settings')?'/settings':location.pathname.startsWith('/automations')?'/automations':location.pathname.startsWith('/sidecars')?'/sidecars':['/','/history'].includes(location.pathname)?location.pathname:'/other';};
+  const scopeRoute=(el)=>{if(inSystemSettings(el,scanCount))return '/settings';const panel=el?.closest('[role="dialog"],[data-testid*="settings"],[data-testid*="preferences"]');if(panel&&((panel.getAttribute('data-testid')||'').match(/settings|preferences/)||/^(Settings|设置)$/i.test(panel.getAttribute('aria-label')||'')||/^(Settings|设置)$/.test(panel.querySelector('h1,[role="heading"]')?.textContent?.trim()??'')))return '/settings';return location.pathname==='/fixture'?'/fixture':/^\/customizations(?:\/installed)?$/.test(location.pathname)?location.pathname:location.pathname.startsWith('/feeds')?'/feeds':location.pathname.startsWith('/settings')?'/settings':location.pathname.startsWith('/automations')?'/automations':location.pathname.startsWith('/sidecars')?'/sidecars':['/','/history'].includes(location.pathname)?location.pathname:'/other';};
   const scopeKey=(key,kind,route=scopeRoute())=>`@ui:${route}|${kind}|${key}`;
   /* J02 SPA route guard. The bootstrap allow-list above is evaluated once per document, but the app
      is a SPA: in-app navigation keeps the same document and the same injected engine, so an
@@ -254,7 +353,7 @@
      (the controller calls it after navigatedWithinDocument) and by a light poll. Outside the list
      the engine suspends, restores every translation it owns to English and drops its queue; when
      the route comes back the document is rescanned and Chinese is re-applied. */
-  const ALLOWED_ROUTE = /^(?:\/|\/(?:history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?|\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?|\/(?:forked|view|battle)\/.*)$/i;
+  const ALLOWED_ROUTE = /^(?:\/|\/(?:feeds|history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?|\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?|\/(?:forked|view|battle)\/.*)$/i;
   const RESTRICTED_ROUTE = /^\/(?:onboarding|oauth|auth|login|sign-in)(?:\/|$)/i;
   let routeExcluded = false;
   let routeTimer = null;
@@ -391,7 +490,7 @@
         compiled.push({
           key,
           pattern,
-          inlineOnly: item.inlineOnly === true || key.includes('{0}'),
+          inlineOnly: item.inlineOnly === true || /\{\d+\}/.test(key),
           replace: (...args) => {
             const groups = args.slice(1, -2);
             return replacement.replace(/\$([1-9]\d?|\$)/g, (_, token) => {
@@ -475,21 +574,64 @@
      entirely instead of scheduling a subtree rescan and a recorded-node reconcile. Only state that
      can flip "translatable <-> protected" (protection-relevant classes, role, contenteditable,
      protection markers, data-testid) invalidates the element, and therefore its recorded subtree. */
+  const ENTITY_TAB_ID_PREFIXES = ['file__', 'directory__', 'virtual__', 'artifact__', 'bgtask__', 'subagent__', 'subagent_convo__', 'side_question__', 'custom__', 'sidecar__', 'mcp_app__', 'terminal__'];
+  const SYSTEM_TAB_IDS = new Set(['overview', 'fileExplorer', 'review', 'terminal', 'file__empty', 'side_question__draft', 'newTab__empty']);
+  function isEntityTabId(tabId) {
+    if (!tabId || SYSTEM_TAB_IDS.has(tabId) || tabId.startsWith('side_question__draft__')) return false;
+    return ENTITY_TAB_ID_PREFIXES.some(prefix => tabId.startsWith(prefix));
+  }
+  function isEntityTabElement(el) {
+    return Boolean(el && el.nodeType === Node.ELEMENT_NODE && isEntityTabId(el.getAttribute?.('data-tab-id') || ''));
+  }
+  function isFilePathElement(el) {
+    return Boolean(el && el.nodeType === Node.ELEMENT_NODE && el.style?.unicodeBidi === 'embed' && el.parentElement?.style?.direction === 'rtl');
+  }
+  const TERMINAL_ENTITY_ROW = '[data-testid^="terminal-item-"],[data-testid^="bottom-terminal-panel-row-"],[data-testid^="aux-terminal-row-"],[data-testid^="overview-terminal-"]';
+  const TERMINAL_ROW_ACTION = '[data-testid^="bottom-terminal-panel-split-"],[data-testid^="bottom-terminal-panel-kill-"],[data-testid^="aux-terminal-kill-"],[data-testid^="split-terminal-"],[data-testid^="delete-terminal-"]';
+  const BLOCKED_ROW_ACTION_PAIRS = [
+    [TERMINAL_ENTITY_ROW, TERMINAL_ROW_ACTION],
+    ['[data-testid="attached-context-pill"]', '[data-testid="attached-context-pill-remove"]'],
+    ['[data-testid="changed-files-card-file"]', 'button'],
+    ['[data-testid="side-question-row"]', '[data-testid="side-question-row-delete"]'],
+  ];
+  function inProtectedEntityRowWithActions(el) {
+    return Boolean(el?.closest && BLOCKED_ROW_ACTION_PAIRS.some(([rowSel, actionSel]) => el.closest(rowSel) && !el.closest(actionSel)));
+  }
   const protectionTokens = new WeakMap();
-  const PROTECTIVE_CLASSES = new Set(['chat-message', 'message-content', 'conversation-title', 'terminal', 'output-view', 'debug-console', 'code-view', 'artifact-container', 'model-item', 'markdown', 'markdown-frontmatter', 'markdown-alert-title', 'notebook-markdown-cell', 'prose', 'file-tree', 'gravitybox-project-name']);
-  const PROTECTION_ATTRS = ['class', 'role', 'contenteditable', 'data-testid', 'data-gravitybox-protect', 'data-gravitybox-user-content', 'data-gravitybox-user-name'];
+  const PROTECTIVE_CLASSES = new Set(['chat-message', 'message-content', 'conversation-title', 'terminal', 'output-view', 'debug-console', 'code-view', 'artifact-container', 'model-item', 'markdown', 'markdown-frontmatter', 'markdown-alert-title', 'notebook-markdown-cell', 'prose', 'file-tree', 'monaco-editor', 'xterm', 'gravitybox-project-name', 'code-block', 'code-line', 'line-content', 'notebook-code-cell', 'notebook-code-input', 'notebook-output-text']);
+  const PROTECTION_ATTRS = ['class', 'role', 'contenteditable', 'data-testid', 'data-gravitybox-protect', 'data-gravitybox-user-content', 'data-gravitybox-user-name', 'data-message-id', 'data-message-author-role', 'data-line-tokens', 'href', 'data-tab-id', 'data-uri', 'data-file-uri', 'data-line-number', 'data-item-id'];
+  const PROTECTION_ATTR_SET = new Set(PROTECTION_ATTRS);
+  const OBSERVER_ATTR_FILTER = [...TRANSLATABLE_ATTRS, ...PROTECTION_ATTRS];
+  function isProtectedHref(el) {
+    if (!el || el.tagName !== 'A') return '';
+    const href = el.getAttribute('href') || '';
+    if (!href) return '';
+    if (href.startsWith('/c/') || href.includes('/c/') || ENTITY_HREF.test(entityAnchorPath(el))) return '1';
+    return '';
+  }
   function protectionToken(el) {
     const raw = typeof el.className === 'string' ? el.className : '';
     let protective = '';
     for (const token of raw.split(/\s+/)) if (token && PROTECTIVE_CLASSES.has(token)) protective += token + ' ';
+    const testid = el.getAttribute('data-testid') || '';
+    const entityFlags =
+      (isEntityTabElement(el) ? 'T' : '') +
+      ((el.hasAttribute('data-uri') && testid !== 'comment-pill') ? 'U' : '') +
+      ((el.hasAttribute('data-file-uri') && el.hasAttribute('data-line-number')) ? 'L' : '') +
+      ((testid.startsWith('fastpick-item-') && /(?:^\/|:\/\/)/.test(el.getAttribute('data-item-id') || '')) ? 'F' : '');
     return protective + '|' + (el.getAttribute('role') || '') + '|' + (el.getAttribute('contenteditable') || '') +
-      '|' + (el.hasAttribute('data-gravitybox-protect') ? 'p' : '') + (el.hasAttribute('data-gravitybox-user-content') ? 'u' : '') + (el.hasAttribute('data-gravitybox-user-name') ? 'n' : '') +
-      '|' + (el.getAttribute('data-testid') || '');
+      '|' + (el.hasAttribute('data-gravitybox-protect') ? 'p' : '') + (el.hasAttribute('data-gravitybox-user-content') ? 'u' : '') + (el.hasAttribute('data-gravitybox-user-name') ? 'n' : '') + (el.hasAttribute('data-line-tokens') ? 't' : '') +
+      '|' + (el.hasAttribute('data-message-id') ? 'm' : '') + (el.hasAttribute('data-message-author-role') ? 'a' : '') +
+      '|' + isProtectedHref(el) +
+      '|' + testid +
+      '|' + entityFlags;
   }
+  const EMPTY_PROTECTION_TOKEN = '|||||||';
   function protectionChanged(el) {
     const token = protectionToken(el);
     const previous = protectionTokens.get(el);
     protectionTokens.set(el, token);
+    if (previous === undefined) return token !== EMPTY_PROTECTION_TOKEN;
     return previous !== token;
   }
   /* Project names are not fixed at load time: projects can be created, renamed or rendered
@@ -569,8 +711,16 @@
     const next=headings.find(e=>e!==start&&(start.compareDocumentPosition(e)&Node.DOCUMENT_POSITION_FOLLOWING));
     return !next||!!(button.compareDocumentPosition(next)&Node.DOCUMENT_POSITION_FOLLOWING);
   }
+  function isDialogProjectButton(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || !projectNames.size) return false;
+    if (!matches(el, 'button,[role="button"]')) return false;
+    if (!el.closest('[role="dialog"]')) return false;
+    return projectNames.has(normalize(originalText(el)));
+  }
   function isProtectedElement(el, scan = 0) {
     if (matches(el, PROTECTED_CORE)) return true;
+    if (isEntityTabElement(el) || isFilePathElement(el)) return true;
+    if (isDialogProjectButton(el)) return true;
     if (matches(el, '[data-testid*="model"]:not([data-testid^="shortcut-row-"])')) {
       return !inSystemSettings(el, scan) || matches(el, SETTINGS_MODEL_PROTECTED);
     }
@@ -584,9 +734,12 @@
     if (isRelativeTimeBadge(element)) return false;
     if (modelUiLabel(element)) return false;
     if (userNamed(element) || settingsProjectName(element,scan)) return true;
+    if (inProtectedEntityRowWithActions(element)) return true;
     const cached = blockedCache.get(element);
     if (cached !== undefined && cached.scan === scan) return cached.val;
-    const isProt = ancestors(element).some(el => isProtectedElement(el, scan)) || (element.tagName === 'BUTTON' && Boolean(element.closest('[role="dialog"]')) && projectNames.has(normalize(element.textContent || '')));
+    const dialogProjectBtn = element.closest?.('[role="dialog"] button, [role="dialog"] [role="button"]');
+    const isDialogProject = Boolean(dialogProjectBtn && projectNames.has(normalize(originalText(dialogProjectBtn))));
+    const isProt = ancestors(element).some(el => isProtectedElement(el, scan)) || isDialogProject;
     blockedCache.set(element, { scan, val: isProt });
     return isProt;
   }
@@ -594,6 +747,25 @@
   function inSystemSettings(element,scan) {
     if(scan!==settingsScopeScan||settingsScope&&!settingsScope.isConnected){settingsScopeScan=scan;settingsScope=systemSettingsPane();}
     return !!element&&!!settingsScope&&settingsScope.contains(element);
+  }
+  function inContentHostRegion(element) {
+    return Boolean(element?.closest?.(CONTENT_HOST_REGION));
+  }
+  function isContentHostEmptyState(element) {
+    if (!element || element.nodeType !== Node.ELEMENT_NODE || element.childElementCount > 0) return false;
+    return CONTENT_HOST_EMPTY_TEXTS.has(normalize(originalText(element)));
+  }
+  function isOverviewSectionLabel(element) {
+    if (!element || element.nodeType !== Node.ELEMENT_NODE || element.childElementCount > 0) return false;
+    if (!element.classList?.contains('agy-hover-label') || element.closest('button,a[href],[role="button"]')) return false;
+    return OVERVIEW_SECTION_LABELS.has(normalize(originalText(element)));
+  }
+  function hasUiContext(element, withRegion, withoutRegion) {
+    if (!element) return false;
+    if (inContentHostRegion(element)) {
+      return Boolean(element.closest(withoutRegion)) || isContentHostEmptyState(element) || isOverviewSectionLabel(element);
+    }
+    return Boolean(element.closest(withRegion));
   }
   function isDialogPromptParagraph(element) {
     if (!element || element.nodeType !== Node.ELEMENT_NODE) return false;
@@ -610,17 +782,21 @@
     if (isRelativeTimeBadge(element)) return true;
     if (modelUiLabel(element)) return true;
     if (isDialogPromptParagraph(element)) return !blocked(element, scan);
-    if(conservative&&(!element||!element.closest('button,[role="button"],[role="tab"],[role="menuitem"],[role="tooltip"],label,h1,h2,h3,h4,a[href],[role="navigation"],[data-testid*="card"],[data-testid="cascade-system-message-toolbar"],[contenteditable="true"][role="combobox"]+p,[data-select-popup],[role="menu"],[role="listbox"],[role="option"],[data-testid*="empty"],[data-testid*="sidecar"],[data-testid*="trigger"],[data-testid*="modal"]'))&&!pluginDescription(element)&&!inSystemSettings(element,scan))return false;
+    if(conservative&&(!element||!element.closest('button,[role="button"],[role="tab"],[role="menuitem"],[role="tooltip"],[role="alert"],[role="status"],label,h1,h2,h3,h4,a[href],[role="navigation"],[data-testid*="card"],[data-testid="cascade-system-message-toolbar"],[contenteditable="true"][role="combobox"]+p,[data-select-popup],[role="menu"],[role="listbox"],[role="option"],[data-testid*="empty"],[data-testid*="sidecar"],[data-testid*="trigger"],[data-testid*="modal"],[data-testid="toast-notification"],[data-testid="ssh-connect-progress"],[data-testid="ssh-connect-error"],[data-testid="ssh-config-file"],[data-testid="ssh-machine-switcher-status"]'))&&!pluginDescription(element)&&!inSystemSettings(element,scan))return false;
     const cached = eligibleCache.get(element);
     if (cached !== undefined && cached.scan === scan) return cached.val;
-    const isElig = !blocked(element, scan) && (Boolean(element.closest(UI)) || pluginDescription(element) || inSystemSettings(element,scan));
+    const isElig = !blocked(element, scan) && (hasUiContext(element, UI, UI_WITHOUT_REGION) || pluginDescription(element) || inSystemSettings(element,scan));
     eligibleCache.set(element, { scan, val: isElig });
     return isElig;
   }
-  /* Dictionary keys are matched case-insensitively via pre-compiled foldedMap in O(1) time. */
+  /* Dictionary keys are matched case-insensitively via pre-compiled foldedMap in O(1) time,
+     except standalone all-lowercase identifiers which must match explicitly to prevent file/branch
+     names from colliding with capitalized UI labels. */
+  const SINGLE_LOWER_IDENT_RE = /^[a-z][a-z0-9_-]*$/;
   function entryFor(key) {
     const entries = dictionary.entries;
     if (Object.hasOwn(entries, key)) return entries[key];
+    if (SINGLE_LOWER_IDENT_RE.test(key)) return undefined;
     return foldedMap.get(foldKey(key));
   }
   function nestedLabel(name) {
@@ -641,6 +817,104 @@
       .replace(RE_DUR_S, '$1秒')
       .replace(RE_DUR_MS, '$1毫秒')
       .replace(RE_WHITESPACE, '');
+  }
+
+  const ENTITY_PROSE_STOP_WORDS = /^(?:a|an|the|your|our|my|this|that|these|those|what|when|where|how|why|which|who|all|any|some|each|every|more|most|allowed|denied|default|global|local|remote|external|workspace|editor|built-in|tab|link|hooks|new|other|in|on|at|to|for|from|with|by|of|as|if|or|and)\b/i;
+  function isEntityNameSlot(value, maxWords = 4) {
+    const v = String(value || '').trim();
+    if (!v || v.length > 80) return false;
+    if (/[.?!;:{}\n()]/.test(v)) return false;
+    if (v.includes(', ')) return false;
+    const words = v.split(/\s+/);
+    if (words.length > maxWords) return false;
+    if (words.length >= 2 && ENTITY_PROSE_STOP_WORDS.test(words[0])) return false;
+    return true;
+  }
+
+  const PERMISSION_PRESET_LABELS = {
+    'request review': '每次询问',
+    default: '按需询问',
+    auto: '自动审批',
+    turbo: '跳过审批',
+    autonomous: '自主模式',
+  };
+  const PERMISSION_PRESET_ARIA_LABELS = {
+    'request review': '每次询问',
+    default: '按需询问',
+    auto: '自动审批',
+    turbo: '跳过审批 (Turbo)',
+    autonomous: '自主模式',
+  };
+  const PERMISSION_PRESET_SUBTITLES = [
+    'Every command requires approval',
+    '每条命令均需批准',
+    'Ask before sensitive operations',
+    '在执行敏感操作前询问',
+    '仅在执行敏感操作前询问',
+    'Automatically decide if commands run',
+    '自动决定是否运行命令',
+    '自动判断是否直接运行命令',
+    'Run all commands without restriction',
+    '无限制运行所有命令',
+    '无限制地运行所有命令',
+    '免审批无限制运行所有命令',
+  ];
+
+  function isDefaultPresetBadgeElement(el, scopeRoot) {
+    if (!el) return false;
+    const parentBadge = el.parentElement && el.parentElement !== scopeRoot ? el.parentElement : null;
+    const parentBadgeText = parentBadge ? lower(normalize(parentBadge.textContent || '')) : '';
+    const hasBadgeSvg =
+      Boolean(el.querySelector?.('svg')) ||
+      Boolean(parentBadge && (parentBadgeText === 'default' || parentBadgeText === '默认') && parentBadge.querySelector?.('svg'));
+    if (hasBadgeSvg && !el.closest?.('button[aria-label*="Agent permissions preset" i],button[aria-label*="智能体权限预设"]')) {
+      return true;
+    }
+    if (!scopeRoot?.querySelectorAll) return false;
+    const firstTitleMatch = [...scopeRoot.querySelectorAll('*')].find((node) => {
+      if (!node || node.tagName === 'svg' || node.closest?.('svg')) return false;
+      if (node.childElementCount > 0) return false;
+      const t = lower(normalize(node.textContent || ''));
+      return t === 'default' || t === '按需询问';
+    });
+    return Boolean(firstTitleMatch && firstTitleMatch !== el && !el.contains(firstTitleMatch));
+  }
+
+  function resolvePermissionPresetLabel(key, el) {
+    if (!el) return undefined;
+    const lowerKey = lower(key);
+    if (!Object.prototype.hasOwnProperty.call(PERMISSION_PRESET_LABELS, lowerKey)) return undefined;
+    if (lowerKey === 'autonomous') return undefined;
+
+    const ariaPresetContainer = el.closest?.('[aria-label*="Agent permissions preset" i],[aria-label*="智能体权限预设"]');
+    const row = el.closest?.('[role="menuitem"],[role="option"],button,li,[role="listitem"]');
+    if (lowerKey === 'default' && isDefaultPresetBadgeElement(el, row || ariaPresetContainer)) {
+      return undefined;
+    }
+
+    if (ariaPresetContainer) {
+      return PERMISSION_PRESET_LABELS[lowerKey];
+    }
+
+    if (!row) return undefined;
+
+    const rowText = normalize(row.textContent || '');
+    const menuContainer = row.closest?.('[role="menu"],[role="listbox"],[data-select-popup]');
+    const containerText = normalize(menuContainer?.textContent || '');
+    const inPresetContext =
+      (menuContainer && /(?:Local Permissions|本地权限|Permission Presets?|Permissions Presets?|权限预设|Security Presets?|安全预设)/i.test(containerText)) ||
+      PERMISSION_PRESET_SUBTITLES.some((s) => rowText.includes(s));
+    if (!inPresetContext) return undefined;
+
+    if (lowerKey === 'default') {
+      const isDefaultPresetRow =
+        rowText.includes('Ask before sensitive operations') ||
+        rowText.includes('执行敏感操作前询问');
+      if (!isDefaultPresetRow) return undefined;
+      if (isDefaultPresetBadgeElement(el, row)) return undefined;
+    }
+
+    return PERMISSION_PRESET_LABELS[lowerKey];
   }
 
   const TEMPLATE_RULES = [
@@ -755,7 +1029,7 @@
 
     // 3. 针对特定目标的动态操作 (如 More actions for Google Drive)
     {
-      key: "More actions for {name}", pattern: /^More actions for\s+(.+)$/i,
+      key: "More actions for {name}", pattern: /^More actions for\s+([^.?!{}\n]{1,80})$/i,
       replace: (_, name) => `${name} 的更多操作`
     },
 
@@ -837,8 +1111,18 @@
     {
       key: "Agent permissions preset selector, current: {preset}", pattern: /^Agent permissions preset selector,\s*current:\s*(.+)$/i,
       replace: (_, preset) => {
-        const pMap = { Turbo: '极速模式 (Turbo)', Autonomous: '自主模式', Default: '默认模式' };
-        return `智能体权限预设选择器，当前：${pMap[preset.trim()] || preset}`;
+        const clean = preset.trim();
+        return `智能体权限预设选择器，当前：${PERMISSION_PRESET_ARIA_LABELS[clean.toLowerCase()] || clean}`;
+      }
+    },
+    {
+      key: "Agent permissions preset: {preset}, {detail}", pattern: /^Agent permissions preset:\s*([^,]+),\s*(.+)$/i,
+      replace: (_, preset, detail) => {
+        const cleanPreset = preset.trim();
+        const presetLabel = PERMISSION_PRESET_ARIA_LABELS[cleanPreset.toLowerCase()] || cleanPreset;
+        const detailNorm = normalize(detail);
+        const detailLabel = entryFor(detailNorm) || detail.trim();
+        return `智能体权限预设：${presetLabel}，${detailLabel}`;
       }
     },
 
@@ -860,6 +1144,10 @@
     },
     {
       key: "{count}{timeUnit}", pattern: /^(\d+)(m|h|d|w|mo|y)$/,
+      guard: (el) =>
+        (isRelativeTimeBadge(el) || Boolean(el?.closest?.('[data-gravitybox-ui]'))) &&
+        !isElapsedDurationNode(el) &&
+        !el?.closest?.('[data-testid*="model"],[data-testid*="quota"],[role="menu"]'),
       replace: (_, n, u) => {
         const uMap = { m: '分钟前', h: '小时前', d: '天前', w: '周前', mo: '个月前', y: '年前' };
         return `${n}${uMap[u] || u}`;
@@ -914,7 +1202,7 @@
     },
     {
       key: "{provider} models", pattern: /^(Gemini|Claude and GPT)\s+models$/i,
-      replace: (_, brand) => `${brand === 'Claude and GPT' ? 'Claude 与 GPT' : brand} 系列模型`
+      replace: (_, brand) => `${brand.toLowerCase() === 'claude and gpt' ? 'Claude 与 GPT' : brand} 系列模型`
     },
 
     // 9. 界面复合前缀与截断片段 (消除拼接断裂感)
@@ -1390,7 +1678,7 @@
       replace: (_, b) => `已将 ${b} 发布到远端 origin。`
     },
     {
-      key: "All changes since {ref}", pattern: /^All\s+changes\s+since\s+(.+)$/i,
+      key: "All changes since {ref}", pattern: /^All\s+changes\s+since\s+([^.?!{}\n]{1,80})$/i,
       replace: (_, r) => `自 ${r} 以来的所有更改`
     },
     {
@@ -1908,7 +2196,7 @@
     },
     {
       key: "Add bundle {name}",
-      pattern: /^Add\s+bundle\s+(.+)$/i,
+      pattern: /^Add\s+bundle\s+([^.?!{}\n]{1,80})$/i,
       replace: (_, name) => `添加扩展包 ${name}`
     },
     {
@@ -1971,6 +2259,509 @@
       pattern: /^Uses\s+standalone\s+Antigravity\s+chords\s+\(e\.g\.\s+(.+?)\)\.\s*Replaces\s+Go\s+to\s+Symbol\s+\(([^)]+)\)\s+and\s+Trigger\s+Suggest\s+\(([^)]+)\),\s*and\s+rebinds\s+VS\s+Code\s+Settings\s+to\s+(.+?)\.?$/i,
       replace: (_, s, sym, sug, cfg) =>
         `使用独立 Antigravity 组合快捷键（例如：${translateKeybindingExamples(s)}）。将替代转到符号 (${sym}) 与触发建议 (${sug})，并将 VS Code 设置重新绑定至 ${cfg}。`
+    },
+    // 14. 2.33.0 SSH 远程主机状态与连接进度动态模板（具体长句须先于泛化 Connecting to）
+    {
+      key: "Connected to {host}",
+      pattern: /^Connected\s+to\s+(.+)$/i,
+      replace: (_, h) => `已连接到 ${h}`
+    },
+    {
+      key: "SSH Config ({name})",
+      pattern: /^SSH\s+Config\s*\((.+)\)$/i,
+      replace: (_, n) => `SSH 配置（${n}）`
+    },
+    {
+      key: "{count} hidden hosts",
+      pattern: /^(\d+)\s+hidden\s+hosts?$/i,
+      replace: (_, n) => `${n} 个已隐藏主机`
+    },
+    {
+      key: "No hosts in {file} yet. Type one above.",
+      pattern: /^No\s+hosts\s+in\s+(.+?)\s+yet\.\s*Type\s+one\s+above\.?$/i,
+      replace: (_, f) => `${f} 中暂无主机，请在上方输入。`
+    },
+    {
+      key: "Remove {host} from Recent",
+      pattern: /^Remove\s+(.+?)\s+from\s+Recent$/i,
+      replace: (_, h) => `从最近项中移除 ${h}`
+    },
+    {
+      key: "Waiting for the sign-in callback on port {port}.",
+      pattern: /^Waiting\s+for\s+the\s+sign-in\s+callback\s+on\s+port\s+(\d+)\.?$/i,
+      replace: (_, p) => `正在等待端口 ${p} 上的登录回调。`
+    },
+    {
+      key: "Waiting for another window to finish installing on {host}…",
+      pattern: /^Waiting\s+for\s+another\s+window\s+to\s+finish\s+installing\s+on\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在等待另一窗口完成在 ${h} 上的安装…`
+    },
+    {
+      key: "Downloading the Antigravity server on {host}…",
+      pattern: /^Downloading\s+the\s+Antigravity\s+server\s+on\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在 ${h} 上下载 Antigravity 服务…`
+    },
+    {
+      key: "Uploading the Antigravity server to {host}…",
+      pattern: /^Uploading\s+the\s+Antigravity\s+server\s+to\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在向 ${h} 上传 Antigravity 服务…`
+    },
+    {
+      key: "Starting the Antigravity server on {host}…",
+      pattern: /^Starting\s+the\s+Antigravity\s+server\s+on\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在 ${h} 上启动 Antigravity 服务…`
+    },
+    {
+      key: "Connecting to the running server on {host}…",
+      pattern: /^Connecting\s+to\s+the\s+running\s+server\s+on\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在连接到 ${h} 上运行中的服务…`
+    },
+    {
+      key: "Restarting the Antigravity server on {host}…",
+      pattern: /^Restarting\s+the\s+Antigravity\s+server\s+on\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在重启 ${h} 上的 Antigravity 服务…`
+    },
+    {
+      key: "Connecting to the Antigravity server on {host}…",
+      pattern: /^Connecting\s+to\s+the\s+Antigravity\s+server\s+on\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在连接到 ${h} 上的 Antigravity 服务…`
+    },
+    {
+      key: "Checking {host}…",
+      pattern: /^Checking\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在检查 ${h}…`
+    },
+    {
+      key: "Connecting to {host}…",
+      pattern: /^Connecting\s+to\s+(.+?)(?:\u2026|\.\.\.)$/i,
+      replace: (_, h) => `正在连接到 ${h}…`
+    },
+    // 15. 2.34.0 新增动态模板与内联整句模板（Screen Recording、遥测、子智能体、自动换行、保存报错等）
+    {
+      key: "In System Settings, turn on {0}. If it isn't in the list, drag it in from the small window next to System Settings. Already on? Select {1}, click {2}, then drag it back in from the small window.",
+      pattern: /^In\s+System\s+Settings,\s*turn\s+on\s+\{(\d+)\}\.\s*If\s+it\s+isn['’]t\s+in\s+the\s+list,\s*drag\s+it\s+in\s+from\s+the\s+small\s+window\s+next\s+to\s+System\s+Settings\.\s*Already\s+on\?\s*Select\s+\{(\d+)\},\s*click\s+\{(\d+)\},\s*then\s+drag\s+it\s+back\s+in\s+from\s+the\s+small\s+window\.?$/i,
+      replace: (_, a, b, c) => `请在系统设置中开启 {${a}}。如果列表中没有它，请从系统设置旁的小窗口将其拖入。已开启？选中 {${b}}，点击 {${c}}，然后从小窗口将其重新拖入。`
+    },
+    {
+      key: "In System Settings, turn on {0}. If it isn't in the list, drag it in from the small window next to System Settings.",
+      pattern: /^In\s+System\s+Settings,\s*turn\s+on\s+\{(\d+)\}\.\s*If\s+it\s+isn['’]t\s+in\s+the\s+list,\s*drag\s+it\s+in\s+from\s+the\s+small\s+window\s+next\s+to\s+System\s+Settings\.?$/i,
+      replace: (_, a) => `请在系统设置中开启 {${a}}。如果列表中没有它，请从系统设置旁的小窗口将其拖入。`
+    },
+    {
+      key: "In System Settings, click {0}, choose {1}, then turn it on. Already on? Select {2}, click {3}, then click {4} and add it again.",
+      pattern: /^In\s+System\s+Settings,\s*click\s+\{(\d+)\},\s*choose\s+\{(\d+)\},\s*then\s+turn\s+it\s+on\.\s*Already\s+on\?\s*Select\s+\{(\d+)\},\s*click\s+\{(\d+)\},\s*then\s+click\s+\{(\d+)\}\s+and\s+add\s+it\s+again\.?$/i,
+      replace: (_, a, b, c, d, e) => `请在系统设置中点击 {${a}}，选择 {${b}}，然后开启它。已开启？选中 {${c}}，点击 {${d}}，然后点击 {${e}} 重新添加。`
+    },
+    {
+      key: "In System Settings, click {0}, choose {1}, then turn it on.",
+      pattern: /^In\s+System\s+Settings,\s*click\s+\{(\d+)\},\s*choose\s+\{(\d+)\},\s*then\s+turn\s+it\s+on\.?$/i,
+      replace: (_, a, b) => `请在系统设置中点击 {${a}}，选择 {${b}}，然后开启它。`
+    },
+    {
+      key: "Relaunch {app} to finish Screen Recording.",
+      pattern: /^Relaunch\s+(.+?)\s+to\s+finish\s+Screen\s+Recording\.?$/i,
+      replace: (_, app) => `重新启动 ${app} 以完成屏幕录制配置。`
+    },
+    {
+      key: "Telemetry is turned off for your account. {product} does not collect any of your prompts, content, or model responses but will still collect general usage patterns (e.g., feature adoption, active user counts).",
+      pattern: /^Telemetry\s+is\s+turned\s+off\s+for\s+your\s+account\.\s*(?:This\s+means\s+)?(.+?)\s+does\s+not\s+collect\s+any\s+of\s+your\s+prompts,\s*content,\s*or\s+model\s+responses,?\s*but\s+will\s+still\s+collect\s+general\s+usage\s+patterns\s*\(e\.g\.,\s*feature\s+adoption,\s*active\s+user\s+counts\)\.?$/i,
+      replace: (_, product) => `您的账号已关闭遥测。${product} 不会收集您的任何提示词、内容或模型回复，但仍会收集常规使用模式（例如功能采用率、活跃用户数）。`
+    },
+    {
+      key: "{product} does not collect any of your prompts, content, or model responses but does collect general usage patterns such as feature adoption and active user counts (“product analytics”). Telemetry data will be handled in accordance with the Google Privacy Policy.",
+      pattern: /^(.+?)\s+does\s+not\s+collect\s+any\s+of\s+your\s+prompts,\s*content,\s*or\s+model\s+responses\s+but\s+does\s+collect\s+general\s+usage\s+patterns\s+such\s+as\s+feature\s+adoption\s+and\s+active\s+user\s+counts\s*\([“"]product\s+analytics[”"]\)\.\s*Telemetry\s+data\s+will\s+be\s+handled\s+in\s+accordance\s+with\s+the\s+Google\s+Privacy\s+Policy\.?$/i,
+      replace: (_, product) => `${product} 不会收集您的任何提示词、内容或模型回复，但会收集常规使用模式，例如功能采用率与活跃用户数（“产品分析”）。遥测数据将按照 Google 隐私政策处理。`
+    },
+    {
+      key: "When toggled on, {product} collects usage data to help Google enhance performance and features.",
+      pattern: /^When\s+toggled\s+on,\s*(.+?)\s+collects\s+usage\s+data\s+to\s+help\s+Google\s+enhance\s+performance\s+and\s+features\.?$/i,
+      replace: (_, product) => `开启后，${product} 将收集使用数据，以帮助 Google 提升性能与功能体验。`
+    },
+    {
+      key: "Receive product updates, tips, and promotions from Google {product} via email.",
+      pattern: /^Receive\s+product\s+updates,\s*tips,\s*and\s+promotions\s+from\s+Google\s+(.+?)\s+via\s+email\.?$/i,
+      replace: (_, product) => `通过电子邮件接收来自 Google ${product} 的产品动态、使用技巧与推广通知。`
+    },
+    {
+      key: "Show {count} more subagents",
+      pattern: /^Show\s+(\d+)\s+more\s+subagents?$/i,
+      replace: (_, n) => `显示另外 ${n} 个子智能体`
+    },
+    {
+      key: "Enable Word Wrap ({shortcut})",
+      pattern: /^Enable\s+Word\s+Wrap(?:\s+(\([^)]+\)))?$/i,
+      replace: (_, s) => `开启自动换行${s ? ' ' + s : ''}`
+    },
+    {
+      key: "Disable Word Wrap ({shortcut})",
+      pattern: /^Disable\s+Word\s+Wrap(?:\s+(\([^)]+\)))?$/i,
+      replace: (_, s) => `关闭自动换行${s ? ' ' + s : ''}`
+    },
+    {
+      key: "Toggle Word Wrap ({shortcut})",
+      pattern: /^Toggle\s+Word\s+Wrap(?:\s+(\([^)]+\)))?$/i,
+      replace: (_, s) => `切换自动换行${s ? ' ' + s : ''}`
+    },
+    {
+      key: "Failed to save cloud permission settings: {reason}",
+      pattern: /^Failed\s+to\s+save\s+cloud\s+permission\s+settings:\s*(.+)$/i,
+      replace: (_, r) => `保存云端权限设置失败：${r}`
+    },
+    {
+      key: "Failed to save project Google3 configuration: {reason}",
+      pattern: /^Failed\s+to\s+save\s+project\s+Google3\s+configuration:\s*(.+)$/i,
+      replace: (_, r) => `保存项目 Google3 配置失败：${r}`
+    },
+    {
+      key: "Failed to save project permissions: {reason}",
+      pattern: /^Failed\s+to\s+save\s+project\s+permissions:\s*(.+)$/i,
+      replace: (_, r) => `保存项目权限失败：${r}`
+    },
+    {
+      key: "Failed to save project settings: {reason}",
+      pattern: /^Failed\s+to\s+save\s+project\s+settings:\s*(.+)$/i,
+      replace: (_, r) => `保存项目设置失败：${r}`
+    },
+    {
+      key: "Failed to save project: {reason}",
+      pattern: /^Failed\s+to\s+save\s+project:\s*(.+)$/i,
+      replace: (_, r) => `保存项目失败：${r}`
+    },
+    {
+      key: "Failed to save settings: {reason}",
+      pattern: /^Failed\s+to\s+save\s+settings:\s*(.+)$/i,
+      replace: (_, r) => `保存设置失败：${r}`
+    },
+    {
+      key: "Failed to create project: {reason}",
+      pattern: /^Failed\s+to\s+create\s+project:\s*(.+)$/i,
+      replace: (_, r) => `创建项目失败：${r}`
+    },
+    {
+      key: "Failed to unarchive project: {reason}",
+      pattern: /^Failed\s+to\s+unarchive\s+project:\s*(.+)$/i,
+      replace: (_, r) => `取消归档项目失败：${r}`
+    },
+    {
+      key: "Failed to delete recordings: {reason}",
+      pattern: /^Failed\s+to\s+delete\s+recordings:\s*(.+)$/i,
+      replace: (_, r) => `删除录制文件失败：${r}`
+    },
+    {
+      key: "Failed to resolve folder: {path} ({reason})",
+      pattern: /^Failed\s+to\s+resolve\s+folder:\s*(.+?)\s+\((.+)\)$/i,
+      replace: (_, p, r) => `无法解析文件夹：${p}（${r}）`
+    },
+    {
+      key: "Failed to load page {page}: {reason}",
+      pattern: /^Failed\s+to\s+load\s+page\s+(\d+):\s*(.+)$/i,
+      replace: (_, p, r) => `加载第 ${p} 页失败：${r}`
+    },
+    {
+      key: 'Cannot add folder: "{path}" is not a valid folder location.',
+      pattern: /^Cannot\s+add\s+folder:\s*[“"](.+?)[”"]\s+is\s+not\s+a\s+valid\s+folder\s+location\.?$/i,
+      replace: (_, p) => `无法添加文件夹：“${p}”不是有效的文件夹位置。`
+    },
+    {
+      key: "A file already exists at {path}.",
+      pattern: /^A\s+file\s+already\s+exists\s+at\s+(.+?)\.?$/i,
+      replace: (_, p) => `${p} 处已存在同名文件。`
+    },
+    {
+      key: "Couldn't disconnect {target}: {reason}",
+      pattern: /^Couldn['’]t\s+disconnect\s+(.+?):\s*(.+)$/i,
+      replace: (_, t, r) => `无法断开 ${t}：${r}`
+    },
+    {
+      key: "Configure {server}",
+      pattern: /^Configure\s+([^.!?;:{}\n()]{1,80})$/i,
+      guard: (_el, m) => isEntityNameSlot(m[1], 4),
+      replace: (_, s) => `配置 ${s}`
+    },
+    {
+      key: "More options for {title}",
+      pattern: /^More\s+options\s+for\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, t) => `${t} 的更多选项`
+    },
+    {
+      key: "Forked from {source}",
+      pattern: /^Forked\s+from\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, s) => `复刻自 ${s}`
+    },
+    {
+      key: "Make {account} the default {provider} account",
+      pattern: /^Make\s+(.+?)\s+the\s+default\s+(.+?)\s+account$/i,
+      replace: (_, a, p) => `将 ${a} 设为默认 ${p} 账号`
+    },
+    {
+      key: "Secret for a new {provider} account",
+      pattern: /^Secret\s+for\s+a\s+new\s+(.+?)\s+account$/i,
+      replace: (_, p) => `新 ${p} 账号的密钥`
+    },
+    {
+      key: "Secret for {provider}",
+      pattern: /^Secret\s+for\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, p) => `${p} 的密钥`
+    },
+    {
+      key: "New secret for {account}",
+      pattern: /^New\s+secret\s+for\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, a) => `${a} 的新密钥`
+    },
+    {
+      key: "See more in {name}",
+      pattern: /^See\s+more\s+in\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, n) => `在 ${nestedLabel(n)} 中查看更多`
+    },
+    {
+      key: "See less in {name}",
+      pattern: /^See\s+less\s+in\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, n) => `在 ${nestedLabel(n)} 中收起部分内容`
+    },
+    {
+      key: "Sign in from the {panel} panel.",
+      pattern: /^Sign\s+in\s+from\s+the\s+(.+?)\s+panel\.?$/i,
+      replace: (_, p) => `请从 ${p} 面板登录。`
+    },
+    {
+      key: "Sign in to use {name}!",
+      pattern: /^Sign\s+in\s+to\s+use\s+(.+?)!$/i,
+      replace: (_, n) => `登录以使用 ${n}！`
+    },
+    {
+      key: "{label}, error",
+      pattern: /^(.+?),\s*error$/i,
+      replace: (_, label) => `${nestedLabel(label)}（出错）`
+    },
+    {
+      key: "{name}, voice {current} of {total}",
+      pattern: /^(.+?),\s*voice\s+(\d+)\s+of\s+(\d+)$/i,
+      replace: (_, n, c, t) => `${n}，第 ${c} / ${t} 个语音`
+    },
+    {
+      key: "Line {from} → {to}",
+      pattern: /^Line\s+(\d+)\s*→\s*(\d+)$/i,
+      replace: (_, a, b) => `第 ${a} → ${b} 行`
+    },
+    {
+      key: "Image: {name}",
+      pattern: /^Image:\s*(.+)$/i,
+      replace: (_, n) => `图片：${n}`
+    },
+    {
+      key: "Pin Entire {target}",
+      pattern: /^Pin\s+Entire\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, t) => `固定整个 ${nestedLabel(t)}`
+    },
+    {
+      key: "Unpin {target}",
+      pattern: /^Unpin\s+([^.?!{}\n]{1,80})$/i,
+      replace: (_, t) => `取消固定 ${nestedLabel(t)}`
+    },
+    {
+      key: "Opens the New Conversation screen for this {target}",
+      pattern: /^Opens\s+the\s+New\s+Conversation\s+screen\s+for\s+this\s+(.+)$/i,
+      replace: (_, t) => `打开此${nestedLabel(t)}的新建对话界面`
+    },
+    {
+      key: "{count} days",
+      pattern: /^(\d+)\s+days?$/i,
+      replace: (_, n) => `${n} 天`
+    },
+    {
+      key: "{count} CEL values",
+      pattern: /^(\d+)\s+CEL\s+values?$/i,
+      replace: (_, n) => `${n} 个 CEL 值`
+    },
+    // 16. 2.35.2 新增动态模板
+    {
+      key: "All {count} will be revoked. The plugin will ask before doing this again.",
+      pattern: /^All\s+(\d+)\s+will\s+be\s+revoked\.\s+The\s+plugin\s+will\s+ask\s+before\s+doing\s+this\s+again\.?$/i,
+      replace: (_, n) => `全部 ${n} 项都将被撤销。插件再次执行此类操作前会先询问您。`
+    },
+    {
+      key: 'Move this conversation to "{target}"?',
+      pattern: /^Move\s+this\s+conversation\s+to\s+[“"](.+?)[”"]\?$/i,
+      replace: (_, t) => `要将此对话移动到“${t}”吗？`
+    },
+    {
+      key: "Remove this conversation from its {target}?",
+      pattern: /^Remove\s+this\s+conversation\s+from\s+its\s+(workspace|project)\?$/i,
+      replace: (_, k) => `要从此${k.toLowerCase() === 'workspace' ? '工作区' : '项目'}中移除此对话吗？`
+    },
+    {
+      key: "Revoke all: {target}",
+      pattern: /^Revoke\s+all:\s*(.+)$/i,
+      replace: (_, a) => `全部撤销：${a}`
+    },
+    {
+      key: "Revoke: {target}",
+      pattern: /^Revoke:\s*(.+)$/i,
+      replace: (_, a) => `撤销：${a}`
+    },
+    {
+      key: 'Resolved "{title}"',
+      pattern: /^Resolved\s+[“"](.+?)[”"]$/i,
+      replace: (_, t) => `已解决“${t}”`
+    },
+    {
+      key: "{name} (excluded by current filter)",
+      pattern: /^(.+?)\s+\(excluded\s+by\s+current\s+filter\)$/i,
+      replace: (_, a) => `${nestedLabel(a)}（已被当前筛选条件排除）`
+    },
+    {
+      key: "{name} (incompatible with current filter)",
+      pattern: /^(.+?)\s+\(incompatible\s+with\s+current\s+filter\)$/i,
+      replace: (_, a) => `${nestedLabel(a)}（与当前筛选条件不兼容）`
+    },
+    // 17. 2.36.0 新增动态模板
+    {
+      key: "{count} replies",
+      pattern: /^(\d+)\s+replies$/i,
+      replace: (_, n) => `${n} 条回复`
+    },
+    {
+      key: "{status} — restore split view",
+      pattern: /^(.+?)\s+—\s+restore\s+split\s+view$/i,
+      replace: (_, s) => `${nestedLabel(s)} — 恢复分栏视图`
+    },
+    {
+      key: "{name} (Disabled)",
+      pattern: /^([^?!{}\n]{1,120})\s+\(Disabled\)$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `${nestedLabel(n)}（已禁用）`
+    },
+    {
+      key: "{count} agents are working quietly in the background. Anything that needs your input will show up here.",
+      pattern: /^(\d+)\s+agents?\s+(?:is|are)\s+working\s+quietly\s+in\s+the\s+background\.\s+Anything\s+that\s+needs\s+your\s+input\s+will\s+show\s+up\s+here\.?$/i,
+      replace: (_, n) => `${n} 个智能体正在后台静默运行。任何需要您处理的事项都会显示在这里。`
+    },
+    {
+      key: "{count} plugins. Managed by your organization. Disabling the bundle turns off its plugins.",
+      pattern: /^(\d+)\s+plugins?\.\s+Managed\s+by\s+your\s+organization\.\s+Disabling\s+the\s+bundle\s+turns\s+off\s+its\s+plugins\.?$/i,
+      replace: (_, n) => `${n} 个插件。由您的组织管理。禁用此捆绑包将停用其包含的插件。`
+    },
+    {
+      key: "{count} plugins. Managed by your organization.",
+      pattern: /^(\d+)\s+plugins?\.\s+Managed\s+by\s+your\s+organization\.?$/i,
+      replace: (_, n) => `${n} 个插件。由您的组织管理。`
+    },
+    {
+      key: "Copied link to {target}",
+      pattern: /^Copied\s+link\s+to\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, t) => `已复制 ${t} 的链接`
+    },
+    {
+      key: "Copy link to {target}",
+      pattern: /^Copy\s+link\s+to\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, t) => `复制 ${t} 的链接`
+    },
+    {
+      key: "Couldn't load plugin configuration: {error}",
+      pattern: /^Couldn['’]t\s+load\s+plugin\s+configuration:\s*(.+)$/i,
+      replace: (_, e) => `无法加载插件配置：${e}`
+    },
+    {
+      key: "Show in Sidebar ({shown}/{total})",
+      pattern: /^Show\s+in\s+Sidebar\s+\((\d+)\/(\d+)\)$/i,
+      replace: (_, a, b) => `在侧边栏中显示 (${a}/${b})`
+    },
+    {
+      key: "Retry loading {name} configuration",
+      pattern: /^Retry\s+loading\s+([^?!{}\n]{1,120})\s+configuration$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `重试加载 ${n} 配置`
+    },
+    {
+      key: "Reply in thread to {name}",
+      pattern: /^Reply\s+in\s+thread\s+to\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `在话题中回复 ${n}`
+    },
+    {
+      key: "Retry uploading {name}",
+      pattern: /^Retry\s+uploading\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `重试上传 ${n}`
+    },
+    {
+      key: "Upload failed for {name}",
+      pattern: /^Upload\s+failed\s+for\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `${n} 上传失败`
+    },
+    {
+      key: "Uploading {name}",
+      pattern: /^Uploading\s+([^?!{}\n]{1,120}?)(\u2026|\.\.\.)?$/i,
+      guard: (_, m) => {
+        const v = String(m[1] || '').trim();
+        if (!v || /\.\s|\.$/.test(v) || /[;:{}\n()]/.test(v)) return false;
+        const firstWord = v.split(/\s+/)[0] || '';
+        return !ENTITY_PROSE_STOP_WORDS.test(firstWord) && v.split(/\s+/).length <= 4;
+      },
+      replace: (_, n, dots) => `正在上传 ${n}${dots || ''}`
+    },
+    {
+      key: "View {name} full screen",
+      pattern: /^View\s+([^?!{}\n]{1,120})\s+full\s+screen$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `全屏查看 ${n}`
+    },
+    {
+      key: "Permission: {name}",
+      pattern: /^Permission:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `权限：${nestedLabel(n)}`
+    },
+    {
+      key: "Plugin: {name}",
+      pattern: /^Plugin:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `插件：${n}`
+    },
+    {
+      key: "Project: {name}",
+      pattern: /^Project:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `项目：${n}`
+    },
+    {
+      key: "Thread: {name}",
+      pattern: /^Thread:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `话题：${n}`
+    },
+    {
+      key: "Replace {name}",
+      pattern: /^Replace\s+([^?!{}\n]{1,80})$/i,
+      guard: (_, m) => {
+        const v = String(m[1] || '').trim();
+        if (!v || /^(?:Secret|Variable|with(?:\s+New)?)$/i.test(v)) return false;
+        if (/[;:{}\n()]|\.\s|\.$/.test(v) || v.includes(', ')) return false;
+        const words = v.split(/\s+/);
+        return words.length <= 4 && !(words.length >= 2 && ENTITY_PROSE_STOP_WORDS.test(words[0]));
+      },
+      replace: (_, n) => `替换 ${n}`
+    },
+    {
+      key: "Preview {name}",
+      pattern: /^Preview\s+([^?!{}\n]{1,80})$/i,
+      guard: (_, m) => {
+        const v = String(m[1] || '').trim();
+        if (!v || /^(?:unavailable|disabled|is)\b/i.test(v)) return false;
+        if (/[;:{}\n()]|\.\s|\.$/.test(v) || v.includes(', ')) return false;
+        const words = v.split(/\s+/);
+        return words.length <= 4 && !(words.length >= 2 && ENTITY_PROSE_STOP_WORDS.test(words[0]));
+      },
+      replace: (_, n) => `预览 ${n}`
+    },
+    {
+      key: "Create plugin, {name}",
+      pattern: /^Create\s+plugin,\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `创建插件，${n}`
     }
   ];
 
@@ -1986,36 +2777,88 @@
   }
 
   for (const rule of TEMPLATE_RULES) {
-    rule.inlineOnly = rule.key.includes('{0}');
+    rule.inlineOnly = /\{\d+\}/.test(rule.key);
   }
   function matchTemplate(key, el) {
     if (isElapsedDurationNode(el) && /^\d+\s*(?:d|h|m|s|ms)(?:\s+\d+\s*(?:h|m|s|ms))*$/i.test(key)) {
       lastMatchedKeys = ['{duration}'];
       return formatDuration(key);
     }
-    const hasInlineSlot = key.includes('{0}');
+    const hasInlineSlot = /\{\d+\}/.test(key);
     for (let i = 0; i < customTemplateRules.length; i++) {
       const rule = customTemplateRules[i];
-      if (rule.inlineOnly && !hasInlineSlot) continue;
-      if (rule.pattern.test(key)) {
-        lastMatchedKeys = [rule.key];
-        return key.replace(rule.pattern, rule.replace);
-      }
+      if (Boolean(rule.inlineOnly) !== hasInlineSlot) continue;
+      if (!rule.pattern.test(key)) continue;
+      const replaced = key.replace(rule.pattern, rule.replace);
+      if (!hasInlineSlot && /\{\d+\}/.test(replaced)) continue;
+      lastMatchedKeys = [rule.key];
+      return replaced;
     }
     for (let i = 0; i < TEMPLATE_RULES.length; i++) {
       const rule = TEMPLATE_RULES[i];
-      if (rule.inlineOnly && !hasInlineSlot) continue;
-      if (rule.pattern.test(key)) {
-        lastMatchedKeys = [rule.key];
-        return key.replace(rule.pattern, rule.replace);
-      }
+      if (Boolean(rule.inlineOnly) !== hasInlineSlot) continue;
+      const match = key.match(rule.pattern);
+      if (!match) continue;
+      if (rule.guard && !rule.guard(el, match)) continue;
+      const replaced = key.replace(rule.pattern, rule.replace);
+      if (!hasInlineSlot && /\{\d+\}/.test(replaced)) continue;
+      lastMatchedKeys = [rule.key];
+      return replaced;
     }
     return undefined;
+  }
+
+  function translateSshErrorText(original, el) {
+    lastMatchedKeys = [];
+    const lines = String(original).split('\n');
+    let changed = false;
+    const out = lines.map((rawLine) => {
+      const lead = rawLine.match(/^\s*/)[0];
+      const tail = rawLine.match(/\s*$/)[0];
+      const trimmed = rawLine.trim();
+      if (!trimmed || /^Logs:\s+\S+/i.test(trimmed)) return rawLine;
+      const codeMatch = trimmed.match(/^([A-Z][A-Z0-9_]{2,}:\s+)([\s\S]+)$/);
+      const codePrefix = codeMatch ? codeMatch[1] : '';
+      const body = codeMatch ? codeMatch[2] : trimmed;
+      const reportedMatch = body.match(/^(.+?)\s+reported:\s*([\s\S]*)$/);
+      if (reportedMatch) {
+        lastMatchedKeys.push('{host} reported: {detail}');
+        changed = true;
+        return `${lead}${codePrefix}${reportedMatch[1]} 返回：${reportedMatch[2]}${tail}`;
+      }
+      const normBody = normalize(body);
+      if (!normBody || /(?:https?:\/\/|^(?:\/|~\/|[A-Za-z]:\\))/.test(normBody)) return rawLine;
+      let val = entryFor(normBody);
+      if (val !== undefined) {
+        lastMatchedKeys.push(normBody);
+      } else {
+        val = matchTemplate(normBody, el);
+      }
+      if (val !== undefined && val !== body) {
+        changed = true;
+        return `${lead}${codePrefix}${val}${tail}`;
+      }
+      return rawLine;
+    });
+    return changed ? out.join('\n') : original;
   }
 
   function translation(original,el,kind) {
     lastMatchedKeys=[];
     const key = normalize(original);
+    if (el?.closest?.('[data-testid="ssh-config-file-name"],[data-testid="ssh-config-file"]') && /\s+\(default\)$/i.test(key)) {
+      const localized = original.replace(/\s+\(default\)(\s*)$/i, '（默认）$1');
+      if (localized !== original) { lastMatchedKeys = ['{name} (Default)']; return localized; }
+    }
+    const permissionPresetLabel = resolvePermissionPresetLabel(key, el);
+    if (permissionPresetLabel !== undefined) {
+      lastMatchedKeys = [key];
+      return original.match(/^\s*/)[0] + permissionPresetLabel + original.match(/\s*$/)[0];
+    }
+    if (el?.closest?.('[data-testid="ssh-connect-error"],[data-testid="toast-notification"][data-notification-tag="ssh-connect-failed"]')
+        && (original.includes('\n') || /^.+\s+reported:\s*/i.test(key) || /^[A-Z][A-Z0-9_]{2,}:\s+/.test(key))) {
+      return translateSshErrorText(original, el);
+    }
     if (!key || /(?:https?:\/\/|^(?:\/|~\/|[A-Za-z]:\\))/.test(key)) return original;
     if (/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/.test(key)) {
       const templated = matchTemplate(key, el);
@@ -2155,6 +2998,8 @@
       return ancestors(element).every(el=>!matches(el,PROTECTED)||el===row);
     }
     if (userNamed(element)) return false;
+    if (inProtectedEntityRowWithActions(element)) return false;
+    if (attribute === 'title' && element.matches('[data-testid="webview-download-open"]')) return false;
     if (attribute === 'aria-label' && element.matches('button[data-testid="model-selector-trigger"],[role="button"][data-testid="model-selector-trigger"]')
         && /^Select model,\s*current:\s*.+$/i.test(original)) {
       return ancestors(element).every(el => !isProtectedElement(el, scanCount) || el === element);
@@ -2164,8 +3009,8 @@
     // These first-party controls have no UI ancestor. Keep the exception exact so arbitrary
     // form metadata outside known UI (including the unknown-area fixture) remains untouched.
     if (attribute==='placeholder' && element.matches('input') && normalize(original)==='Search customizations...') return true;
-    if (attribute==='aria-label' && normalize(original)==='Customizations views') return true;
-    return Boolean(element.closest(UI));
+    if (attribute==='aria-label' && (normalize(original)==='Customizations views' || (element.tagName==='NAV' && (normalize(original)==='File path breadcrumbs' || normalize(original)==='Sidebar')))) return true;
+    return hasUiContext(element, UI, UI_WITHOUT_REGION);
   }
   const INLINE_TAGS = new Set(['CODE', 'STRONG', 'EM', 'A', 'KBD', 'B', 'I', 'SPAN', 'MARK', 'SMALL', 'SVG']);
   function isInlineTag(el) { return Boolean(el && INLINE_TAGS.has((el.tagName || '').toUpperCase())); }
@@ -2174,6 +3019,10 @@
   function isInlineGroupContainer(el, scan = 0) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (!eligible(el, scan) || blocked(el, scan)) return false;
+    if (el.closest?.('[data-testid="ssh-connect-error"],[data-testid="toast-notification"][data-notification-tag="ssh-connect-failed"]')
+        && ((el.textContent || '').includes('\n') || el.querySelector?.('.font-mono'))) {
+      return false;
+    }
     const children = el.childNodes;
     if (children.length < 2 || children.length > 20) return false;
     let hasText = false;
@@ -2394,8 +3243,71 @@
       return !slot || slot.group !== el || slot.groupParent !== node.parentElement || (getValue(node, '') !== slot.last && getValue(node, '') !== slot.original);
     })) invalidateInlineGroup(el);
   }
+  function mapZhTerminalPunct(ch) {
+    if (ch === '.') return '。';
+    if (ch === '?') return '？';
+    if (ch === '!') return '！';
+    return '';
+  }
+  function translateInlineGroupText(norm, el) {
+    const direct = translation(norm, el);
+    if (direct !== norm && /[\u3400-\u9fff]/.test(direct)) {
+      return { zh: direct, keys: [...lastMatchedKeys] };
+    }
+    // Trailing standalone placeholder(s) after a complete sentence (e.g. "Main sentence. {0}.")
+    const trailingMatch = norm.match(/^([\s\S]+?[.?!])(\s*)((?:\{\d+\})+)([.?!])?$/);
+    if (trailingMatch) {
+      const [, prefix, sep, tailPh, tailPunct] = trailingMatch;
+      const prefixZh = translation(prefix, el);
+      const prefixKeys = [...lastMatchedKeys];
+      if (
+        prefixZh !== prefix &&
+        /[\u3400-\u9fff]/.test(prefixZh) &&
+        placeholderTokens(prefixZh).join(',') === placeholderTokens(prefix).join(',')
+      ) {
+        const mappedPunct = tailPunct ? mapZhTerminalPunct(tailPunct) : '';
+        return { zh: `${prefixZh}${sep ? ' ' : ''}${tailPh}${mappedPunct}`, keys: prefixKeys };
+      }
+    }
+    // Atomic sentence-level split: only accept if every sentence translates cleanly with preserved placeholders.
+    const sentences = norm.split(/(?<=[.?!])\s+/);
+    if (sentences.length < 2) return null;
+    const translatedParts = [];
+    const collectedKeys = [];
+    let hasTranslatedProse = false;
+    for (const rawSentence of sentences) {
+      const sentence = normalize(rawSentence);
+      if (!sentence) continue;
+      const purePh = sentence.match(/^((?:\{\d+\})+)([.?!])?$/);
+      if (purePh) {
+        translatedParts.push(`${purePh[1]}${purePh[2] ? mapZhTerminalPunct(purePh[2]) : ''}`);
+        continue;
+      }
+      const partZh = translation(sentence, el);
+      const partKeys = [...lastMatchedKeys];
+      if (
+        partZh === sentence ||
+        !/[\u3400-\u9fff]/.test(partZh) ||
+        placeholderTokens(partZh).join(',') !== placeholderTokens(sentence).join(',')
+      ) {
+        return null;
+      }
+      hasTranslatedProse = true;
+      translatedParts.push(partZh);
+      for (const k of partKeys) if (!collectedKeys.includes(k)) collectedKeys.push(k);
+    }
+    if (!hasTranslatedProse || !translatedParts.length) return null;
+    let combined = translatedParts[0];
+    for (let i = 1; i < translatedParts.length; i++) {
+      const prev = combined;
+      const next = translatedParts[i];
+      const needSpace = /\{\d+\}$/.test(prev) || /^\{\d+\}/.test(next);
+      combined += (needSpace ? ' ' : '') + next;
+    }
+    return { zh: combined, keys: collectedKeys };
+  }
   function tryTranslateInlineGroup(el, scan = 0, queue = waiting) {
-    if (conservative && !inSystemSettings(el, scan) && !el.closest('[data-testid*="empty"],[data-testid*="sidecar"],[data-testid*="modal"],[data-testid*="card"],[role="region"]')) return false;
+    if (conservative && !inSystemSettings(el, scan) && !el.closest(inContentHostRegion(el) ? '[data-testid*="empty"],[data-testid*="sidecar"],[data-testid*="modal"],[data-testid*="card"]' : '[data-testid*="empty"],[data-testid*="sidecar"],[data-testid*="modal"],[data-testid*="card"],[role="region"]')) return false;
     const standard = isInlineGroupContainer(el, scan);
     if (!standard) {
       const composite = compositePromptGroup(el, scan);
@@ -2407,13 +3319,13 @@
       invalidateRecordedGroupIfStale(el);
       const norm = normalize(composite.rawTemplate);
       if (!norm) return false;
-      const zh = translation(norm, el);
-      const groupKeys = [...lastMatchedKeys];
-      if (zh === norm || !/[\u3400-\u9fff]/.test(zh)) {
+      const resolved = translateInlineGroupText(norm, el);
+      if (!resolved) {
         if (inlineGroups.has(el)) invalidateInlineGroup(el);
         clearInlineGroupUnsupported(el);
         return true;
       }
+      const { zh, keys: groupKeys } = resolved;
       const segments = validateInlineSegments(norm, zh, composite.slotsMap);
       if (!segments) {
         if (inlineGroups.has(el)) invalidateInlineGroup(el);
@@ -2425,9 +3337,9 @@
     const { rawTemplate, inlineElements, slotsMap } = groupTemplate(el);
     const norm = normalize(rawTemplate);
     if (!norm) return false;
-    const zh = translation(norm, el);
-    const groupKeys = [...lastMatchedKeys];
-    if (zh === norm || !/[\u3400-\u9fff]/.test(zh)) { clearInlineGroupUnsupported(el); return false; }
+    const resolved = translateInlineGroupText(norm, el);
+    if (!resolved) { clearInlineGroupUnsupported(el); return false; }
+    const { zh, keys: groupKeys } = resolved;
     if (!inlineElements.length) {
       const items = slotsMap.get(0) || [];
       if (items.length <= 1) return false;
@@ -2476,6 +3388,18 @@
         if (isConvoRow) for (const badge of node.querySelectorAll('span,time')) if (isRelativeTimeBadge(badge)) queue.add(badge);
         if (isConvoRow) for (const control of node.querySelectorAll('button,[role="button"]')) queue.add(control);
         if (node.closest('[data-testid*="model"]')) for (const label of node.querySelectorAll('span,p,h1,h2,h3,h4,div')) if (modelUiLabel(label)) queue.add(label);
+        if ((matches(node, USER_NAME_ROW) || matches(node, USER_NAME_LEAF)) && !node.closest(USER_CONTENT)) {
+          for (const control of node.querySelectorAll(`button,[role="button"],a[href],label,[role="menuitem"],${USER_NAMED_CONTROL_EXEMPT}`)) {
+            if (!blocked(control, scan)) queue.add(control);
+          }
+        }
+        for (const [rowSel, actionSel] of BLOCKED_ROW_ACTION_PAIRS) {
+          if (matches(node, rowSel)) {
+            for (const action of node.querySelectorAll(actionSel)) {
+              if (!blocked(action, scan)) queue.add(action);
+            }
+          }
+        }
         return;
       }
       if (node.shadowRoot) { observe(node.shadowRoot); queue.add(node.shadowRoot); }
@@ -2496,6 +3420,13 @@
     if (!reconcileQueue) { reconcilePasses++; reconcileQueue = { nodes: [...activeNodes], index: 0 }; }
     const queue = reconcileQueue;
     const scan = ++scanCount;
+    if (queue.index === 0 && inlineGroupContainers.size) {
+      refreshProjectNames(scan);
+      for (const groupEl of [...inlineGroupContainers]) {
+        if (!groupEl.isConnected) { inlineGroupContainers.delete(groupEl); continue; }
+        if (!eligible(groupEl, scan)) invalidateInlineGroup(groupEl);
+      }
+    }
     const started = performance.now();
     while (queue.index < queue.nodes.length && performance.now() - started < RECONCILE_BUDGET_MS) {
       const node = queue.nodes[queue.index++];
@@ -2589,30 +3520,40 @@
     }
     maxSliceMs = Math.max(maxSliceMs, performance.now() - flushStarted);
   }
-  const observerOptions = { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['title', 'aria-label', 'data-tooltip', 'placeholder', 'class', 'role', 'contenteditable', 'data-testid', 'data-gravitybox-protect', 'data-gravitybox-user-content', 'data-gravitybox-user-name'] };
+  const observerOptions = { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: OBSERVER_ATTR_FILTER };
   function observe(root) { if (!observed.has(root)) { observed.add(root); observer.observe(root, observerOptions); } }
-  /* Any mutation of class / role / contenteditable / data-gravitybox-protect can switch a node between
-     "translatable" and "protected", so a reconcile pass is requested; the reconcile walks only the
-     recorded nodes instead of re-scanning the changed node's whole subtree. */
+  /* Any mutation of class / role / contenteditable / protection / message / link attributes can switch
+     a node between "translatable" and "protected", so a reconcile pass is requested; the reconcile
+     walks only the recorded nodes instead of re-scanning the changed node's whole subtree. */
+  const STATIC_PROTECTED_OBS_SELECTOR =
+    '[data-gravitybox-protect],.monaco-editor,.xterm,[data-message-id],[data-message-author-role],[data-testid="planner-response-text"],.markdown,.prose,pre,code,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[contenteditable]:not([contenteditable="false"]),[role="tree"],[role="treeitem"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"])';
   observer = new MutationObserver(mutations => {
     if (!scanning) checkRoute();
+    if (routeExcluded) return;
     let hasAdded = false;
     for (const mutation of mutations) {
       const targetEl = mutation.target.nodeType === Node.ELEMENT_NODE ? mutation.target : mutation.target.parentElement;
+      const staticRoot = targetEl?.closest?.(STATIC_PROTECTED_OBS_SELECTOR) ?? null;
       const inStaticProtected = Boolean(
-        targetEl?.closest?.('[data-gravitybox-protect],.monaco-editor,.xterm') &&
+        staticRoot &&
         !targetEl.closest?.('[data-testid="conversation-row-sidebar"],[data-testid*="model"]')
       );
       if (mutation.type === 'childList') {
         if (inStaticProtected) {
           if (mutation.removedNodes.length && [...mutation.removedNodes].some(n => activeNodes.has(n))) reconcileRequested = true;
+          if (mutation.addedNodes.length && activeNodes.size > 0 && [...mutation.addedNodes].some(n => activeNodes.has(n) || (n.nodeType === Node.ELEMENT_NODE && (n.hasAttribute('data-gravitybox-loc') || n.querySelector?.('[data-gravitybox-loc="1"]'))))) reconcileRequested = true;
           continue;
         }
         for (const node of mutation.addedNodes) {
           pending.add(node);
           hasAdded = true;
         }
-        if (mutation.removedNodes.length) reconcileRequested = true;
+        if (mutation.removedNodes.length) {
+          reconcileRequested = true;
+          if (settingsPaneCache && (!settingsPaneCache.root.isConnected || !settingsPaneCache.pane.isConnected)) {
+            settingsLookupDirty = true;
+          }
+        }
         if (inlineGroups.has(mutation.target)) refreshInlineGroup(mutation.target, ++scanCount);
         if (!projectSearchDirty && mutation.target.nodeType === Node.ELEMENT_NODE && (matches(mutation.target, '[data-testid="project-header"],[data-testid*="project-selector"]') || mutation.target.closest('[data-testid="project-header"],[data-testid*="project-selector"]'))) projectSearchDirty = true;
       } else if (mutation.type === 'characterData') {
@@ -2628,9 +3569,18 @@
         const attr = mutation.attributeName || '';
         const slot = nodeSlots.get(mutation.target)?.get(attr);
         if (slot && getValue(mutation.target, attr) === slot.last) continue;
-        if (PROTECTION_ATTRS.includes(attr)) {
+        if (attr === 'href' && mutation.target.tagName !== 'A') continue;
+        if (inStaticProtected && staticRoot !== mutation.target && !nodeSlots.has(mutation.target)) continue;
+        if (PROTECTION_ATTR_SET.has(attr)) {
+          if (attr === 'role' || attr === 'data-testid') {
+            if (settingsPaneCache !== null || targetEl?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]') || targetEl?.getAttribute?.('role') === 'dialog') {
+              settingsLookupDirty = true;
+            }
+          }
           if (!protectionChanged(mutation.target)) continue;
           reconcileRequested = true;
+        } else if (attr === 'aria-label' && (settingsPaneCache !== null || targetEl?.getAttribute?.('role') === 'dialog' || targetEl?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]'))) {
+          settingsLookupDirty = true;
         }
         pending.add(mutation.target);
       }
@@ -2641,6 +3591,7 @@
       const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
       return el?.closest?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]') || el?.querySelector?.('[role="dialog"],[data-testid="settings-root"],[data-testid="settings-dialog"]');
     }));
+    if (maybeSettings) settingsLookupDirty = true;
     const settingsPane = maybeSettings ? systemSettingsPane() : null;
     const settingsRoot = settingsPane ? settingsPaneCache?.root : null;
     const settingsChanged = (settingsRoot || settingsPane) && [...pending].some(node => (settingsRoot || settingsPane).contains(node));
@@ -2650,10 +3601,13 @@
       timer = setTimeout(flush, 0);
     }
   });
+  let updateGeneration = 0;
+  let updateTimer = null;
   const api = {
     refresh() {
       if (!active) return api.state();
       checkRoute();
+      settingsLookupDirty = true;
       const pane = systemSettingsPane();
       if (pane) {
         pending.add(settingsPaneCache?.root || pane);
@@ -2666,14 +3620,18 @@
     update(next) {
       if (!active || !next || next.schema !== 1 || typeof next.version !== 'string' || !next.entries) throw new Error('Invalid dictionary');
       checkRoute();
+      settingsLookupDirty = true;
       const changed = next.version !== dictionary.version || JSON.stringify(next.templateRules ?? null) !== JSON.stringify(dictionary?.templateRules ?? null);
       if (!changed) return api.refresh();
       rebuildIndex(next);
       dictionaryToastPending = true;
+      const generation = ++updateGeneration;
+      if (updateTimer !== null) { clearTimeout(updateTimer); updateTimer = null; }
       const groups = [...inlineGroupContainers], nodes = [...activeNodes];
       let groupIndex = 0, nodeIndex = 0;
       const updateSlice = () => {
-        if (!active) return;
+        if (!active || generation !== updateGeneration) return;
+        updateTimer = null;
         const started = performance.now();
         const scan = ++scanCount;
         while (groupIndex < groups.length && performance.now()-started < 4) refreshInlineGroup(groups[groupIndex++], scan);
@@ -2684,7 +3642,8 @@
           for (const attr of [...slots.keys()]) updateValue(node,attr,scan);
         }
         maxSliceMs = Math.max(maxSliceMs,performance.now()-started);
-        if(groupIndex<groups.length||nodeIndex<nodes.length)setTimeout(updateSlice,0);
+        if (generation !== updateGeneration) return;
+        if(groupIndex<groups.length||nodeIndex<nodes.length) updateTimer = setTimeout(updateSlice,0);
         else {requeueDocument=true;schedule(document);}
       };
       updateSlice();
@@ -2695,13 +3654,31 @@
     toggleLanguage(mode) {
       const next = mode || (languageMode === 'zh' ? 'en' : 'zh');
       languageMode = next;
-      for (const node of activeNodes) {
+      const scan = ++scanCount;
+      refreshProjectNames(scan);
+      for (const groupEl of [...inlineGroupContainers]) {
+        if (!groupEl.isConnected) { inlineGroupContainers.delete(groupEl); continue; }
+        if (!eligible(groupEl, scan)) invalidateInlineGroup(groupEl);
+      }
+      for (const node of [...activeNodes]) {
         if (!node.isConnected) { activeNodes.delete(node); continue; }
         const slots = nodeSlots.get(node);
-        if (!slots) continue;
-        for (const [attr, slot] of slots) {
-          const targetVal = languageMode === 'en' ? slot.original : slot.last;
-          setValue(node, attr, targetVal);
+        if (!slots) { activeNodes.delete(node); continue; }
+        for (const [attr, slot] of [...slots]) {
+          const current = getValue(node, attr);
+          if (!translatable(node, attr, scan)) {
+            if (current === slot.last) setValue(node, attr, slot.original);
+            slots.delete(attr);
+            if (!slots.size) activeNodes.delete(node);
+            syncElementLocFlag(attr ? node : node.parentElement);
+            if (slot.group) syncElementLocFlag(slot.group);
+            continue;
+          }
+          if (languageMode === 'en') {
+            if (current === slot.last) setValue(node, attr, slot.original);
+          } else {
+            if (current === slot.original) setValue(node, attr, slot.last);
+          }
           syncElementLocFlag(attr ? node : node.parentElement);
           if (slot.group) syncElementLocFlag(slot.group);
         }
@@ -2737,7 +3714,7 @@
         if(template&&conservative&&!inSystemSettings(el,scan))return;
         if(conservative&&!attribute&&!template&&!isDialogPromptParagraph(el)&&!el?.closest('button,[role="button"],[role="tab"],[role="menuitem"],[role="tooltip"],label,h1,h2,h3,h4,[data-select-popup],[role="menu"],[role="listbox"],[role="option"]')&&!inSystemSettings(el,scan))return;
         const valid=template?isValidTemplateText(raw):isValidUiText(raw);
-        if(rows.size>=500||!visibleUi(el)||userNamed(el)||(attribute ? !attributeAllowed(el,attribute) : blocked(el,scan)||(!template&&!el.closest(UI_SELECTOR)&&!inSystemSettings(el,scan)&&!isDialogPromptParagraph(el)))||pluginDescription(el)||!valid)return;
+        if(rows.size>=500||!visibleUi(el)||userNamed(el)||(attribute ? !attributeAllowed(el,attribute) : blocked(el,scan)||(!template&&!hasUiContext(el,UI_SELECTOR,UI_SELECTOR_WITHOUT_REGION)&&!inSystemSettings(el,scan)&&!isDialogPromptParagraph(el)))||pluginDescription(el)||!valid)return;
         const key=normalize(raw),route=scopeRoute(el);
         if(isBrandName(key))return;
         /* An unsupported inline layout is still a candidate even when the dictionary holds an
@@ -2859,9 +3836,11 @@
       if (!opts?.keepHud) { try { globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.(); } catch {} }
       auditKeys = null; auditTrail.clear();
       active = false; observer.disconnect(); clearTimeout(timer); timer = null; reconcileQueue = null;
+      ++updateGeneration; if (updateTimer !== null) { clearTimeout(updateTimer); updateTimer = null; }
       if (routeTimer) { clearInterval(routeTimer); routeTimer = null; }
       try { window.removeEventListener('popstate', checkRoute); window.removeEventListener('hashchange', checkRoute); } catch {}
       pending.clear(); waiting.clear(); settingsWaiting.clear();
+      removeFocusListeners();
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', handleKeydown, true);
       }

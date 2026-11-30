@@ -121,14 +121,14 @@ test('P1-Batch2: 归档容量裁剪、只读 StateDb、四档套餐权重与基�
  const dir=await mkdtemp(join(tmpdir(),'gb-p1-batch2-'));
  t.after(()=>rm(dir,{recursive:true,force:true}));
 
- // 1) accounts-removed 最多保留最近 10 份快照
+ // 1) 删除账号不生成 accounts-removed 快照副本
  const mgr=new AccountsManager(dir);
  for(let i=0;i<13;i++){
   const acc=await mgr.upsertAccount({email:`u${i}@example.invalid`,refreshToken:`rt-${i}`});
   await mgr.deleteAccount(acc.id);
  }
- const removedFiles=(await readdir(join(dir,'accounts-removed'))).filter(f=>f.endsWith('.json'));
- assert.ok(removedFiles.length<=10,`accounts-removed 应裁剪至 <=10 份，实际 ${removedFiles.length}`);
+ const removedFiles=await readdir(join(dir,'accounts-removed')).catch(()=>[]);
+ assert.equal(removedFiles.length,0,`accounts-removed 不应写入留档副本，实际 ${removedFiles.length}`);
 
  // 2) 四档套餐等级权重：ULTRA > PRO > 待确认 > FREE（真实 PRO 严格优先于等级未确认账号）
  const makeQuota=(rem,tier)=>({...mgr.fuseQuota(
@@ -254,23 +254,25 @@ test('Release-Audit-P0: 费率重估同步 JSON 锁、HUD 编排器模型消歧�
  const beforeJson=await readFile(join(dir,'usage-rate-locks.json'),'utf8');
  assert.equal(Object.keys(JSON.parse(beforeJson).entries).length,2);
 
- // 更新价格表：model-keep 涨至 $5，model-drop 移除未核实的 cacheWrite 费率（重估后该事件转为未计价，删除原锁）
+ // 更新价格表：model-keep 涨至 $5，model-drop 移除未核实的 cacheWrite 费率（1B-07：缺 cacheWrite 时保留原合法锁 $2 不归零）
  await usageMgr.savePricingTable({
   'model-keep':{model:'model-keep',input:5,output:1,cached:0},
   'model-drop':{model:'model-drop',input:1,output:1,cached:0},
  });
  const preview1=await usageMgr.previewRevalueHistory();
  assert.equal(preview1.before,3);
- assert.equal(preview1.after,5);
+ assert.equal(preview1.after,7);
+ assert.equal(preview1.unverifiableCount,1);
  await usageMgr.revalueHistory(true,{previewId:preview1.previewId});
  const appliedJson=JSON.parse(await readFile(join(dir,'usage-rate-locks.json'),'utf8'));
- assert.equal(Object.keys(appliedJson.entries).length,1,'变成未计价的费率锁必须从磁盘 usage-rate-locks.json 同步移除');
+ assert.equal(Object.keys(appliedJson.entries).length,2,'重估后保留缺 cacheWrite 合法锁并同步更新已重估费率锁至 usage-rate-locks.json');
+ assert.equal(Object.values(appliedJson.entries).reduce((sum,e)=>sum+Number(e.usd),0),7);
 
- // 重启新实例后验证已删除的 model-drop 费率锁不会从磁盘 JSON 复活，且支持连续二次预览
+ // 重启新实例后验证重估后的新费率锁持久化生效，且支持连续二次预览
  const restartedMgr=new UsageStatsManager({geminiDir:dir,stateDir:dir});
- assert.equal((await restartedMgr.getUsageSummary(true)).all_time.estimated_usd,5);
+ assert.equal((await restartedMgr.getUsageSummary(true)).all_time.estimated_usd,7);
  const preview2=await restartedMgr.previewRevalueHistory();
- assert.equal(preview2.before,5);
+ assert.equal(preview2.before,7);
 
  // 回退第一次重估后，磁盘 JSON 与总金额均精确恢复为原值 $3（2 条锁）
  await restartedMgr.restoreRevalueHistory(preview1.previewId,true);
@@ -304,16 +306,13 @@ test('Release-Audit-P0: 费率重估同步 JSON 锁、HUD 编排器模型消歧�
  assert.equal(hudHydrogen.context.capacitySource,'reference');
  assert.equal(hudHydrogen.tokens.estimatedCostUsd,1.5,'Orchestrator (Hydrogen) 应按 Hydrogen $1.5/1M 计费而非 Argon $2.0/1M');
 
- // 3) deleteAccount 写入 accounts-removed 快照时必须脱敏 OAuth 令牌
+ // 3) deleteAccount 删除账号后不保留 accounts-removed 留档且彻底清除原账号文件与令牌
  const accMgr=new AccountsManager(dir);
  const victim=await accMgr.upsertAccount({email:'sec@example.invalid',refreshToken:'1//secret-rt',accessToken:'ya29.secret-at',idToken:'eyJ.secret-id'});
  await accMgr.deleteAccount(victim.id);
- const removedSnapFiles=(await readdir(join(dir,'accounts-removed'))).filter(f=>f.startsWith(victim.id));
- const removedSnap=JSON.parse(await readFile(join(dir,'accounts-removed',removedSnapFiles[0]),'utf8'));
- assert.equal(removedSnap.account.token.redacted,true);
- assert.equal(JSON.stringify(removedSnap).includes('secret-rt'),false);
- assert.equal(JSON.stringify(removedSnap).includes('secret-at'),false);
- assert.equal(JSON.stringify(removedSnap).includes('secret-id'),false);
+ const removedSnapFiles=await readdir(join(dir,'accounts-removed')).catch(()=>[]);
+ assert.equal(removedSnapFiles.length,0);
+ assert.equal(await readFile(join(dir,'accounts',`${victim.id}.json`),'utf8').catch(()=>null),null);
 
  // 4) typescript-ast-v2 对账与 2.32.1 新增 JSX 词条核验
  const jsxSource='(0,r.jsx)("h2",{children:"Agent working"});';

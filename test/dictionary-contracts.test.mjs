@@ -1,19 +1,20 @@
 import test from "node:test";
 import { describe as describeContractGroup } from "node:test";
 import assert from "node:assert/strict";
-import { dictionaryFromEntries, loadDictionaryLayers, migrateLegacyIncrementalDictionaries, DictionaryStore } from "../dist/dictionary.js";
+import { dictionaryFromEntries, loadDictionaryLayers, migrateLegacyIncrementalDictionaries, DictionaryStore, validateTemplateRules } from "../dist/dictionary.js";
 import { coverageMetricSnapshot, coverageScopes, coverageTranslationLookup, createCoverage, extractCoverageStrings, isCoverageNoise, recordCoverageVisit, recountCoverage, resolveCoverageTranslation, shouldHideCoverageRow, filterCoverageEntries } from "../dist/coverage.js";
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { safeRoute, scopedKey, decodeScopedKey, previewItemId, selectedPreviewItems } from "../dist/candidates.js";
+import { safeRoute, scopedKey, decodeScopedKey, describeContext, previewItemId, selectedPreviewItems } from "../dist/candidates.js";
 import { Controller } from "../dist/controller.js";
 import { fileURLToPath } from "node:url";
 import { validateTranslations } from "../tools/merge-translations.mjs";
 import { loadDictLayers } from "../tools/coverage-report.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { extractUiStrings, extractedKind } from "../dist/bundle.js";
+import { extractUiStrings, extractedKind, looksLikeNoise, foldDictionaryKey } from "../dist/bundle.js";
+import { extractInlineGroupsAst, inlineSlotViolations, resolveInlineGroupCoverage, validateInlineSlotLayout } from "../tools/extract-inline-groups-ast.mjs";
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
 describeContractGroup("词典与抽取 · audit-p3-coverage", { concurrency: false }, async () => {
@@ -225,7 +226,7 @@ test('巡检编辑仅允许明确 UI，保留场景，修改后失效旧实机�
 // Fixture state and hooks are scoped to this group; child cases run serially.
 describeContractGroup("词典与抽取 · refactor", { concurrency: false }, async () => {
 const root = new URL('../', import.meta.url);
-async function state() { const directory = await mkdtemp('/tmp/gb-test-'); await mkdir(join(directory, '词典')); return directory; }
+async function state() { const directory = await mkdtemp(join(tmpdir(), 'gb-test-')); await mkdir(join(directory, '词典')); return directory; }
 
 test('运行时与发布门禁采用相同词典优先级', async () => {
   const runtime = await loadDictionaryLayers(fileURLToPath(new URL('dict/', root))); const gate = await loadDictLayers(fileURLToPath(new URL('dict/', root)));
@@ -491,6 +492,452 @@ test('P1-15: 栈扫描拦截多层嵌套括号量词 ReDoS 绕过，且 Dictiona
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('P0-3: looksLikeNoise 拦截带斜杠/数字 Tailwind 变体串，且不误伤正常小写英文短语', () => {
+  const tailwindNoise = [
+    'group-hover/plugin-row:pr-8 group-focus-within/plugin-row:pr-8',
+    'pr-2 group-hover/header:pr-16 group-focus-within/header:pr-16',
+  ];
+  for (const s of tailwindNoise) {
+    assert.equal(looksLikeNoise(s), true, `应判为 Tailwind 噪声：${s}`);
+  }
+  const normalPhrases = ['any time', 'add note', 'Add note', 'Any time', 'git pull'];
+  for (const s of normalPhrases) {
+    assert.equal(looksLikeNoise(s), false, `不应误杀正常英文短语：${s}`);
+  }
+});
+
+test('P2-3: runtime/engine.js 与 dist/dictionary.js 的 hasNestedQuantifiedGroup 跨端行为 100% 一致', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const { hasNestedQuantifiedGroup: distHasNested } = await import('../dist/dictionary.js');
+  const engineSrc = await readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8');
+  const match = engineSrc.match(
+    /function isRepeatableBraceQuantifier\([\s\S]*?\n  function hasNestedQuantifiedGroup\([\s\S]*?\n  \}\r?\n(?=\s*function compileDeclarativeTemplateRules)/
+  );
+  assert.ok(match, 'runtime/engine.js 中应存在 isRepeatableBraceQuantifier 与 hasNestedQuantifiedGroup');
+  const { hasNestedQuantifiedGroup: runtimeHasNested } = runInNewContext(`${match[0]}; ({ hasNestedQuantifiedGroup })`);
+  assert.equal(typeof runtimeHasNested, 'function');
+
+  const cases = [
+    // 正例（存在嵌套量词 ReDoS 风险，预期 true）
+    ['^((?:a+)+)+$', true],
+    ['^([a-z]+(\\s+[a-z]+)+)+$', true],
+    ['^((a*)*)$', true],
+    ['^(a{1,3}){2,}$', true],
+    ['^(a+){2}$', true],
+    ['^(a+){1,}$', true],
+    ['^(a+)?$', true],
+    ['^(?:[a-z]+\\s*)+$', true],
+    ['^((a{2})+)$', true],
+    ['^(?:\\d+)+$', true],
+    ['^([\\(\\)a]+)+$', true],
+    // 反例（安全正则与边界转义/字符类，预期 false）
+    ['^Synced\\s+(\\d+)\\s+workspaces?$', false],
+    ['^([a-z+]+)\\s+(\\d+)$', false],
+    ['^([a-z*]+)\\s+(a\\+)+$', false],
+    ['^(a){1}$', false],
+    ['^(a{0,1})+$', false],
+    ['^\\((a+)\\)+$', false],
+    ['^([\\(\\)a]+)\\s+(\\d+)$', false],
+    ['^Processed\\s+(\\d+)\\s+items?$', false],
+    ['^(\\d+)(m|h|d|w|mo|y)$', false],
+    ['^([a-z]{1,1})$', false],
+  ];
+
+  for (const [pattern, expected] of cases) {
+    const distResult = distHasNested(pattern);
+    const runtimeResult = runtimeHasNested(pattern);
+    assert.equal(distResult, expected, `dist hasNestedQuantifiedGroup("${pattern}") 预期 ${expected}`);
+    assert.equal(runtimeResult, expected, `runtime hasNestedQuantifiedGroup("${pattern}") 预期 ${expected}`);
+    assert.equal(runtimeResult, distResult, `跨端结果不一致：${pattern}`);
+  }
+});
+
+test('P1-34 & P1-36: 2.34.0 新增词条与模板规则有效，且 proxy.err.* 中英文键与占位符完全对齐', async () => {
+  const dict = JSON.parse(await readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'));
+  const required234Keys = [
+    'Enable Word Wrap',
+    'Disable Word Wrap',
+    'In System Settings, click {0}, choose {1}, then turn it on.',
+    'In System Settings, click {0}, choose {1}, then turn it on. Already on? Select {2}, click {3}, then click {4} and add it again.',
+    "In System Settings, turn on {0}. If it isn't in the list, drag it in from the small window next to System Settings.",
+    "In System Settings, turn on {0}. If it isn't in the list, drag it in from the small window next to System Settings. Already on? Select {1}, click {2}, then drag it back in from the small window.",
+  ];
+  for (const key of required234Keys) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.34.0 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.34.0 词条译文应含中文：${key}`);
+  }
+
+  const engineSrc = await readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8');
+  for (const ruleKey of [
+    'Relaunch {app} to finish Screen Recording.',
+    'Show {count} more subagents',
+    'Enable Word Wrap ({shortcut})',
+    'Disable Word Wrap ({shortcut})',
+    'Toggle Word Wrap ({shortcut})',
+    'Failed to save settings: {reason}',
+    'Failed to save project settings: {reason}',
+    'Configure {server}',
+  ]) {
+    assert.ok(engineSrc.includes(ruleKey), `runtime/engine.js 应包含 2.34.0 规则：${ruleKey}`);
+  }
+
+  const zh = JSON.parse(await readFile(fileURLToPath(new URL('../assets/i18n/zh-Hans.json', import.meta.url)), 'utf8'));
+  const en = JSON.parse(await readFile(fileURLToPath(new URL('../assets/i18n/en.json', import.meta.url)), 'utf8'));
+  const proxyKeys = [
+    'proxy.err.url_must_be_string',
+    'proxy.err.url_empty',
+    'proxy.err.url_invalid_chars',
+    'proxy.err.url_invalid',
+    'proxy.err.unsupported_scheme_named',
+    'proxy.err.unsupported_scheme',
+    'proxy.err.missing_host',
+    'proxy.err.disallowed_path_query_fragment',
+    'proxy.err.missing_port',
+    'proxy.err.invalid_host_port',
+    'proxy.err.invalid_port',
+    'proxy.err.invalid_mode',
+    'proxy.err.manual_url_must_be_string',
+  ];
+  const ph = (s) => (s.match(/\{[a-zA-Z0-9_.-]+\}/g) ?? []).sort().join('|');
+  for (const k of proxyKeys) {
+    assert.equal(typeof zh.backend[k], 'string', `zh-Hans.json 缺少 ${k}`);
+    assert.equal(typeof en.backend[k], 'string', `en.json 缺少 ${k}`);
+    assert.match(zh.backend[k], /[\u4e00-\u9fff]/, `zh-Hans.json.${k} 应为中文`);
+    assert.equal(ph(zh.backend[k]), ph(en.backend[k]), `${k} 占位符应完全一致`);
+  }
+});
+
+test('P2-17 ~ P2-22: 语言包补齐、HUD 三方同步、template 上下文、setBaseDir 重建监听与 engine.js 更新防交错', async () => {
+  const [zhRaw, enRaw, engineSrc, hudMod] = await Promise.all([
+    readFile(fileURLToPath(new URL('../assets/i18n/zh-Hans.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../assets/i18n/en.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    import('../runtime/hud-i18n.js'),
+  ]);
+  const zh = JSON.parse(zhRaw);
+  const en = JSON.parse(enRaw);
+
+  // P2-17: quota.standalone.daily_known
+  assert.equal(zh.backend['quota.standalone.daily_known'], '{shortLabel} 每日配额已取得（剩余 {pct}%）');
+  assert.equal(en.backend['quota.standalone.daily_known'], '{shortLabel} daily quota retrieved ({pct}% remaining)');
+
+  // P2-18: snapshot(s) 单复数修复
+  assert.equal(en.app['overview.ssh.companion_offline_suffix'], ' ({count} offline snapshot(s))');
+
+  // P2-20: candidate.kind.template 映射与双语词条
+  assert.equal(zh.backend['candidate.kind.template'], '模板');
+  assert.equal(en.backend['candidate.kind.template'], 'Template');
+  assert.match(describeContext({ route: '/settings', kind: 'template' }), /模板|Template/);
+
+  // P2-21: engine.js updateGeneration 与大小写不敏感匹配
+  assert.ok(engineSrc.includes('let updateGeneration = 0;'), 'engine.js 应维护 updateGeneration 令牌');
+  assert.ok(engineSrc.includes("brand.toLowerCase() === 'claude and gpt'"), 'engine.js 应使用大小写不敏感的 Claude and GPT 判断');
+
+  // P2-22: HUD_I18N 与语言包三方 100% 对齐，且确认废弃的 7 个 hud key 与 10 个 OAuth key 已清理
+  assert.deepEqual(hudMod.HUD_I18N['zh-Hans'], zh.hud);
+  assert.deepEqual(hudMod.HUD_I18N.en, en.hud);
+  for (const deadHud of ['lblStageSectionOrchestrator', 'stageRolePlanner', 'stageCompactionBadge', 'ariaContextSessionCompNote']) {
+    assert.equal(deadHud in zh.hud, false);
+    assert.equal(deadHud in en.hud, false);
+  }
+  assert.equal('add_account.google_title' in zh.app, false);
+  assert.equal('add_account.google_title' in en.app, false);
+
+  // P2-19: DictionaryStore.setBaseDir 切换目录后重建 watcher 并能响应新目录热更新
+  const dir = await mkdtemp(join(tmpdir(), 'gb-p2-19-'));
+  try {
+    const baseA = join(dir, 'base-a');
+    const baseB = join(dir, 'base-b');
+    await mkdir(baseA, { recursive: true });
+    await mkdir(baseB, { recursive: true });
+    await writeFile(join(baseA, 'base.json'), JSON.stringify({ Open: '打开' }));
+    await writeFile(join(baseB, 'base.json'), JSON.stringify({ Open: '开启' }));
+    const store = new DictionaryStore(baseA);
+    await store.start();
+    try {
+      assert.equal(store.current?.entries.Open, '打开');
+      await store.setBaseDir(baseB);
+      assert.equal(store.current?.entries.Open, '开启');
+      const updated = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('setBaseDir 后新目录变更未触发 watcher 热更新')), 2500);
+        store.once('updated', (next) => {
+          clearTimeout(timer);
+          resolve(next);
+        });
+      });
+      await writeFile(join(baseB, 'base.json'), JSON.stringify({ Open: '立即开启' }));
+      const nextDict = await updated;
+      assert.equal(nextDict.entries.Open, '立即开启');
+    } finally {
+      store.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁与 JSX 内联组提取校验', async () => {
+  const [engineSrc, ui234Raw, ui235Raw, ui236Raw, dictRaw] = await Promise.all([
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.34.0.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.35.2.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.36.0.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+  ]);
+  const ui234 = JSON.parse(ui234Raw);
+  const ui235 = JSON.parse(ui235Raw);
+  const ui236 = JSON.parse(ui236Raw);
+  const dict = JSON.parse(dictRaw);
+
+  // 1. validateTemplateRules 拒绝非内联规则在 replacement 中注入 {0} 占位符
+  const filteredRules = validateTemplateRules([
+    { key: 'Configure {server}', pattern: '^Configure\\s+(.+)$', replacement: '配置 {0}' },
+    { key: 'Safe {0} rule', pattern: '^Safe\\s+\\{0\\}\\s+rule$', replacement: '安全 {0} 规则' },
+  ]);
+  assert.equal(filteredRules.length, 1);
+  assert.equal(filteredRules[0].key, 'Safe {0} rule');
+
+  // 2. 直接执行 runtime/engine.js 中的 TEMPLATE_RULES + isEntityNameSlot 校验全量语料防碰撞
+  const startIdx = engineSrc.indexOf('const ENTITY_PROSE_STOP_WORDS =');
+  const endIdx = engineSrc.indexOf('function translateKeybindingExamples');
+  assert.ok(startIdx > 0 && endIdx > startIdx, 'runtime/engine.js 应包含 ENTITY_PROSE_STOP_WORDS 与 TEMPLATE_RULES');
+  const snippet = engineSrc.slice(startIdx, endIdx);
+  const rules = new Function(
+    'MODEL_GROUP_LABEL', 'formatDuration', 'nestedLabel', 'entryFor', 'isRelativeTimeBadge', 'isElapsedDurationNode', 'translateKeybindingExamples',
+    `${snippet}\nfor (const r of TEMPLATE_RULES) r.inlineOnly = /\\{\\d+\\}/.test(r.key);\nreturn TEMPLATE_RULES;`
+  )(/^Models within this group:\s*(.*)$/i, d => d, s => s, () => undefined, () => false, () => false, s => s);
+
+  const matchWithRules = (text) => {
+    const hasInlineSlot = /\{\d+\}/.test(text);
+    for (const rule of rules) {
+      if (Boolean(rule.inlineOnly) !== hasInlineSlot) continue;
+      const m = text.match(rule.pattern);
+      if (!m) continue;
+      if (rule.guard && !rule.guard(null, m)) continue;
+      const replaced = text.replace(rule.pattern, rule.replace);
+      if (!hasInlineSlot && /\{\d+\}/.test(replaced)) continue;
+      return { key: rule.key, replaced };
+    }
+    return null;
+  };
+
+  // 2a. Configure {server} 必须匹配短实体名，但绝不匹配完整英文长句或含 {0} 的内联组
+  assert.equal(matchWithRules('Configure chrome-devtools')?.replaced, '配置 chrome-devtools');
+  assert.equal(matchWithRules('Configure what the agent can do in local and remote conversations.'), null);
+  assert.equal(matchWithRules('Configure what the agent can do in local and remote conversations. {0}.'), null);
+  assert.equal(matchWithRules('Configure global allowed and denied resource permissions. {0}.'), null);
+  assert.equal(matchWithRules('Configure default behaviors, skills, and MCP servers. {0}.'), null);
+
+  const folded = new Map();
+  for (const [k, v] of Object.entries(dict)) {
+    const f = foldDictionaryKey(k);
+    if (!folded.has(f)) folded.set(f, v);
+  }
+
+  // 2b. 全量 2.34.0 / 2.35.2 / 2.36.0 非 template/fragment 句子及其合成 {0}. 变体：任何非 inlineOnly 规则都不得命中 {0} 串，也不得吞噬完整英文长句或未收录词条
+  for (const [ver, ui] of [['2.34.0', ui234], ['2.35.2', ui235], ['2.36.0', ui236]]) {
+    for (const row of ui.strings) {
+      if (row.kinds?.includes('template') || row.kinds?.includes('fragment')) continue;
+      const syntheticInline = `${row.text} {0}.`;
+      const inlineHit = matchWithRules(syntheticInline);
+      if (inlineHit) {
+        const matchedRule = rules.find(r => r.key === inlineHit.key);
+        assert.equal(matchedRule?.inlineOnly, true, `[${ver}] 非 inlineOnly 规则 ${inlineHit.key} 不得匹配内联串：${syntheticInline}`);
+      }
+      const plainHit = matchWithRules(row.text);
+      if (plainHit && plainHit.key === 'Configure {server}') {
+        assert.equal(folded.has(foldDictionaryKey(row.text)), true, `[${ver}] Configure {server} 不应命中未收录静态句：${row.text}`);
+        assert.equal(/[.?!]/.test(row.text), false, `[${ver}] Configure {server} 不应吞噬带标点完整句：${row.text}`);
+      }
+    }
+  }
+
+  // 2c. 2.35.2 新增动态模板规则命中预期且不回归已有文案
+  assert.equal(matchWithRules('All 3 will be revoked. The plugin will ask before doing this again.')?.replaced, '全部 3 项都将被撤销。插件再次执行此类操作前会先询问您。');
+  assert.equal(matchWithRules('Move this conversation to "GravityBox"?')?.replaced, '要将此对话移动到“GravityBox”吗？');
+  assert.equal(matchWithRules('Remove this conversation from its workspace?')?.replaced, '要从此工作区中移除此对话吗？');
+  assert.equal(matchWithRules('Remove this conversation from its project?')?.replaced, '要从此项目中移除此对话吗？');
+  assert.equal(matchWithRules('Can’t create this path — “/tmp/foo” is a file, not a folder.')?.replaced, '无法创建此路径 — “/tmp/foo”是文件，而非文件夹。');
+  assert.equal(matchWithRules('2 folders in this project could not be loaded because their locations are invalid.')?.replaced, '此项目中有 2 个文件夹因其位置无效而无法加载。');
+  assert.equal(matchWithRules('Revoke all: Filesystem')?.replaced, '全部撤销：Filesystem');
+  assert.equal(matchWithRules('Revoke: Edit files')?.replaced, '撤销：Edit files');
+  assert.equal(matchWithRules('Stop 4 selected')?.replaced, '停止已选中的 4 项');
+  assert.equal(matchWithRules('Resolved "Fix issue"')?.replaced, '已解决“Fix issue”');
+  assert.equal(matchWithRules('Plugin A (excluded by current filter)')?.replaced, 'Plugin A（已被当前筛选条件排除）');
+  assert.equal(matchWithRules('Plugin B (incompatible with current filter)')?.replaced, 'Plugin B（与当前筛选条件不兼容）');
+
+  // 3. extract-inline-groups-ast.mjs 提取与槽位布局校验
+  const sampleJsx = `
+    const A = E.createElement("span", null, ua ? "Configure what the agent can do in local and remote conversations." : "Configure global allowed and denied resource permissions.", " ", E.createElement("a", { href: "#" }, "Learn more"), ".");
+    const B = _jsx("p", { children: ["Visit ", _jsx("a", { href: "#", children: "Legal Help" }), " for info."] });
+    const C = E.createElement("div", null, "Plain text ", cond && E.createElement(E.Fragment, null, E.createElement("a", { href: "#" }, "Learn more"), "."));
+  `;
+  const extracted = extractInlineGroupsAst(sampleJsx).map(x => x.text);
+  assert.ok(extracted.includes('Configure what the agent can do in local and remote conversations. {0}.'));
+  assert.ok(extracted.includes('Configure global allowed and denied resource permissions. {0}.'));
+  assert.ok(extracted.includes('Visit {0} for info.'));
+  assert.ok(extracted.includes('Plain text {0}.'));
+
+  assert.equal(validateInlineSlotLayout('Gronk {0}', '{0}，请阅读').ok, false);
+  assert.equal(validateInlineSlotLayout('Blorp {0} zib {1}.', '先 {1}，再 {0}。').ok, false);
+  assert.equal(validateInlineSlotLayout('Configure {0}.', '配置 {0}。').ok, true);
+  assert.equal(inlineSlotViolations(dict).length, 0, 'dict/base.json 不应存在内联槽位布局违规');
+
+  assert.equal(resolveInlineGroupCoverage('Configure what the agent can do in local and remote conversations. {0}.', folded).mode, 'compositional');
+  assert.equal(resolveInlineGroupCoverage('This Google Cloud project is not supported. Input a different project, or sign in with another account. {0}', folded).mode, 'compositional');
+  assert.equal(resolveInlineGroupCoverage('Are you sure you want to delete {0}? This action cannot be undone.', folded).mode, 'compositional');
+  for (const inline235 of ['{0}Required', 'Command: {0}', 'Target{0}', 'When{0}']) {
+    assert.equal(typeof dict[inline235], 'string', `dict/base.json 应收录 2.35.2 内联组 ${inline235}`);
+    assert.equal(validateInlineSlotLayout(inline235, dict[inline235]).ok, true);
+    assert.equal(resolveInlineGroupCoverage(inline235, folded).mode, 'direct');
+  }
+  for (const inline236 of [
+    'Are you sure you want to delete {0}? Deleted environment variables cannot be recovered.',
+    'Are you sure you want to delete {0}? Deleted secrets cannot be recovered.',
+  ]) {
+    assert.equal(typeof dict[inline236], 'string', `dict/base.json 应收录 2.36.0 内联组 ${inline236}`);
+    assert.equal(validateInlineSlotLayout(inline236, dict[inline236]).ok, true);
+    assert.equal(resolveInlineGroupCoverage(inline236, folded).mode, 'direct');
+  }
+});
+
+test('Antigravity 2.36.0 新增词条、专名保留与动态模板规则完整登记', async () => {
+  const [dictRaw, engineSrc, bundleSrc] = await Promise.all([
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../src/bundle.ts', import.meta.url)), 'utf8'),
+  ]);
+  const dict = JSON.parse(dictRaw);
+
+  assert.match(bundleSrc, /\['2\.36\.0',\s*'8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55'\]/, 'src/bundle.ts 应登记 2.36.0 官方指纹');
+
+  for (const key of [
+    'Feeds',
+    'Approve & proceed',
+    'Approve & run',
+    'Mark done',
+    'Needs you',
+    'Fork in Current Folder',
+    'Fork in New Git Worktree',
+    'Creates a git worktree of this repository, with a working copy of its own.',
+    'Resume it to see its git changes.',
+    'Network secrets',
+    'Environment variables',
+    'Search settings',
+    'Settings search results',
+    'No settings match “',
+    'No messages matching “',
+    'Organization prepaid wallet is empty',
+    'Your organization has run out of Antigravity funds. Prompt generation is paused until your administrator adds funds.',
+    'Dynatrace API token',
+    'Platform Token',
+    'Open linked conversation',
+    'Open parent conversation',
+    'Are you sure you want to delete {0}? Deleted environment variables cannot be recovered.',
+    'Are you sure you want to delete {0}? Deleted secrets cannot be recovered.',
+  ]) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.36.0 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.36.0 词条译文应含中文：${key}`);
+  }
+  assert.equal(dict['Creates a git worktree of this repository, with a working copy of its own.'].includes('Git'), true, 'Git 专名必须原样保留');
+  assert.equal(dict['Your organization has run out of Antigravity funds. Prompt generation is paused until your administrator adds funds.'].includes('Antigravity'), true, 'Antigravity 专名必须原样保留');
+  assert.equal(dict['Dynatrace API token'].includes('Token'), true, 'token 术语须遵循 glossary 规则保留 Token');
+  assert.equal(dict['Open linked conversation'].includes('对话'), true, 'conversation 术语须译为对话');
+
+  const startIdx = engineSrc.indexOf('const ENTITY_PROSE_STOP_WORDS =');
+  const endIdx = engineSrc.indexOf('function translateKeybindingExamples');
+  const rules = new Function(
+    'MODEL_GROUP_LABEL', 'formatDuration', 'nestedLabel', 'entryFor', 'isRelativeTimeBadge', 'isElapsedDurationNode', 'translateKeybindingExamples',
+    `${engineSrc.slice(startIdx, endIdx)}\nfor (const r of TEMPLATE_RULES) r.inlineOnly = /\\{\\d+\\}/.test(r.key);\nreturn TEMPLATE_RULES;`
+  )(/^Models within this group:\s*(.*)$/i, d => d, s => s, () => undefined, () => false, () => false, s => s);
+  const matchRule = (text) => {
+    for (const r of rules) {
+      if (r.inlineOnly) continue;
+      const m = text.match(r.pattern);
+      if (!m) continue;
+      if (r.guard && !r.guard(null, m)) continue;
+      return text.replace(r.pattern, r.replace);
+    }
+    return null;
+  };
+  assert.equal(matchRule('3 replies'), '3 条回复');
+  assert.equal(matchRule('Working — restore split view'), 'Working — 恢复分栏视图');
+  assert.equal(matchRule('MyPlugin (Disabled)'), 'MyPlugin（已禁用）');
+  assert.equal(matchRule('3 agents are working quietly in the background. Anything that needs your input will show up here.'), '3 个智能体正在后台静默运行。任何需要您处理的事项都会显示在这里。');
+  assert.equal(matchRule('5 plugins. Managed by your organization.'), '5 个插件。由您的组织管理。');
+  assert.equal(matchRule('5 plugins. Managed by your organization. Disabling the bundle turns off its plugins.'), '5 个插件。由您的组织管理。禁用此捆绑包将停用其包含的插件。');
+  assert.equal(matchRule('Copied link to My Session'), '已复制 My Session 的链接');
+  assert.equal(matchRule('Copy link to My Session'), '复制 My Session 的链接');
+  assert.equal(matchRule("Couldn't load plugin configuration: timeout"), '无法加载插件配置：timeout');
+  assert.equal(matchRule('Show in Sidebar (2/5)'), '在侧边栏中显示 (2/5)');
+  assert.equal(matchRule('Retry loading chrome-devtools configuration'), '重试加载 chrome-devtools 配置');
+  assert.equal(matchRule('Reply in thread to Alice'), '在话题中回复 Alice');
+  assert.equal(matchRule('Retry uploading doc.pdf'), '重试上传 doc.pdf');
+  assert.equal(matchRule('Upload failed for doc.pdf'), 'doc.pdf 上传失败');
+  assert.equal(matchRule('Uploading doc.pdf…'), '正在上传 doc.pdf…');
+  assert.equal(matchRule('Uploading to Drive…'), null, 'Uploading 模板不得吞噬 Uploading to Drive…');
+  assert.equal(matchRule('View report.pdf full screen'), '全屏查看 report.pdf');
+  assert.equal(matchRule('Permission: Read files'), '权限：Read files');
+  assert.equal(matchRule('Plugin: chrome-devtools'), '插件：chrome-devtools');
+  assert.equal(matchRule('Project: my-proj'), '项目：my-proj');
+  assert.equal(matchRule('Thread: Build Fix'), '话题：Build Fix');
+  assert.equal(matchRule('Replace API_KEY'), '替换 API_KEY');
+  assert.equal(matchRule('Replace with New'), null, 'Replace 模板不得吞噬 Replace with New');
+  assert.equal(matchRule('Preview image.png'), '预览 image.png');
+  assert.equal(matchRule('Preview unavailable'), null, 'Preview 模板不得吞噬 Preview unavailable');
+  assert.equal(matchRule('Create plugin, MyPlugin'), '创建插件，MyPlugin');
+});
+
+test('Antigravity 2.35.2 新增词条、专名保留与动态模板规则完整登记', async () => {
+  const [dictRaw, engineSrc, bundleSrc] = await Promise.all([
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../src/bundle.ts', import.meta.url)), 'utf8'),
+  ]);
+  const dict = JSON.parse(dictRaw);
+
+  assert.match(bundleSrc, /\['2\.35\.2',\s*'[0-9a-f]{64}'\]/, 'src/bundle.ts 应登记 2.35.2 官方指纹');
+
+  for (const key of [
+    'Dictation languages',
+    'Available dictation languages',
+    'Auto-detect (browser defaults)',
+    'Cloud Conversation',
+    'Clone from Remote',
+    'Clone from This Computer',
+    'Continue as a new conversation',
+    'Coordinators Options',
+    'Default (Gemini Pro)',
+    'Changes plugins can make without asking.',
+    'Allowed by you',
+    'Application Menu',
+    'Auto-Resolve',
+    'Inbox Mode',
+    'Working Section',
+  ]) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.35.2 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.35.2 词条译文应含中文：${key}`);
+  }
+  assert.equal(dict['VS Code'], 'VS Code', 'VS Code 专有产品标识应保持原样');
+  assert.equal(dict['Default (Gemini Pro)'].includes('Gemini'), true, 'Gemini 专名必须原样保留');
+
+  for (const ruleKey of [
+    'All {count} will be revoked. The plugin will ask before doing this again.',
+    'Move this conversation to "{target}"?',
+    'Remove this conversation from its {target}?',
+    'Can’t create this path — “{path}” is a file, not a folder.',
+    '{count} folders in this project could not be loaded because their locations are invalid.',
+    'Revoke all: {target}',
+    'Revoke: {target}',
+    'Stop {count} selected',
+    'Resolved "{title}"',
+    '{name} (excluded by current filter)',
+    '{name} (incompatible with current filter)',
+  ]) {
+    assert.ok(engineSrc.includes(ruleKey), `runtime/engine.js 应包含 2.35.2 动态模板规则：${ruleKey}`);
   }
 });
 });
