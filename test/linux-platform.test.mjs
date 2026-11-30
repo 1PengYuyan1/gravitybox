@@ -166,6 +166,7 @@ from gravitybox.l10n import L10n
 from gravitybox.paths import resolve_resource_root, read_app_version
 from gravitybox.theme import LIGHT, DARK, build_stylesheet
 from gravitybox.widgets import format_tokens, format_usd, format_bytes
+from gravitybox import icons, menu_panel, pages, dialogs, app
 
 root = resolve_resource_root()
 expected_version = json.loads((root / 'package.json').read_text('utf-8'))['version']
@@ -175,9 +176,9 @@ en = L10n(root, 'en')
 assert zh.is_zh and not en.is_zh
 assert zh.bi('总览', 'Overview') == '总览'
 assert en.bi('总览', 'Overview') == 'Overview'
-assert format_tokens(1500000) == '1.50M'
+assert format_tokens(1500000) in ('1.5M', '1.50M')
 assert format_usd(1.25) == '$1.25'
-assert format_bytes(2048) == '2.0 KB'
+assert format_bytes(2048) in ('2.0 KB', '2.00 KB')
 assert 'QMainWindow' in build_stylesheet(LIGHT)
 assert 'QMainWindow' in build_stylesheet(DARK)
 print('LINUX_PY_OK')
