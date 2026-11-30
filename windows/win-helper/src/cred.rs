@@ -55,12 +55,12 @@ struct CredWriteInput {
     value: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct CredWriteResponse {
     pub ok: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct CredDeleteResponse {
     pub ok: bool,
     pub deleted: bool,
