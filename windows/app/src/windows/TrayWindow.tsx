@@ -430,9 +430,11 @@ export function TrayWindow() {
                   );
                 }}
               >
-                {onlineSshHosts.length === 1
-                  ? t('menu_panel.ssh.header_badge_one', { host: onlineSshHosts[0].hostLabel })
-                  : t('menu_panel.ssh.header_badge_many', { count: onlineSshHosts.length })}
+                <span className="gb-ellipsis-text">
+                  {onlineSshHosts.length === 1
+                    ? t('menu_panel.ssh.header_badge_one', { host: onlineSshHosts[0].hostLabel })
+                    : t('menu_panel.ssh.header_badge_many', { count: onlineSshHosts.length })}
+                </span>
               </button>
             )}
           </div>
@@ -632,12 +634,11 @@ export function TrayWindow() {
                         padding: '0 7px',
                         fontSize: 10.5,
                         maxWidth: 94,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
+                        minWidth: 0,
                       }}
                       onClick={() => selectEnvironment(host.id)}
                     >
-                      {host.hostLabel}
+                      <span className="gb-ellipsis-text">{host.hostLabel}</span>
                     </button>
                   ))}
                 </div>
@@ -895,12 +896,11 @@ export function TrayWindow() {
                         padding: '0 7px',
                         fontSize: 10.5,
                         maxWidth: 100,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
+                        minWidth: 0,
                       }}
                       onClick={() => setQuotaEnvId(host.id)}
                     >
-                      {host.hostLabel}
+                      <span className="gb-ellipsis-text">{host.hostLabel}</span>
                     </button>
                   ))}
                 </div>

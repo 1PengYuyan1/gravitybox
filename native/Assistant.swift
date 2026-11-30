@@ -447,6 +447,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         overview?.refreshPrivacyMaskState()
         accountsPage?.refreshPrivacyMaskState()
         usagePage?.refreshPrivacyMaskState()
+        preferencesController?.update()
+        aboutPage?.refreshUpdateState()
         menuPanelController?.refreshPrivacyMaskState()
         updateQuotaRefreshControls()
         NotificationCenter.default.post(name: Self.privacyMaskDidChangeNotification, object: self)

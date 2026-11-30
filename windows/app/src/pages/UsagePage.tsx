@@ -101,12 +101,16 @@ export function UsagePage() {
     return () => scroller.removeEventListener('scroll', onScroll);
   }, []);
 
-  const isCustomInvalid =
-    period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+  const MAX_CUSTOM_DATE_RANGE_DAYS = 3660;
   const customRangeDays = useMemo(
     () => (period === 'custom' ? countInclusiveDays(customStartDate, customEndDate) : null),
     [period, customStartDate, customEndDate],
   );
+  const isCustomReversed =
+    period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+  const isCustomTooLarge =
+    period === 'custom' && !isCustomReversed && customRangeDays !== null && customRangeDays > MAX_CUSTOM_DATE_RANGE_DAYS;
+  const isCustomInvalid = isCustomReversed || isCustomTooLarge;
 
   useEffect(() => {
     if (period !== 'custom') {
@@ -618,12 +622,14 @@ export function UsagePage() {
                           type="button"
                           title={host.hostLabel}
                           className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
-                          style={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                          style={{ maxWidth: 150, minWidth: 0 }}
                           onClick={() => setEnvironmentId(host.id)}
                         >
-                          {host.state === 'offline_recent' || host.state === 'historical_only'
-                            ? t('usage.env.offline_suffix', { label: t('usage.env.ssh_label', { host: host.hostLabel }) })
-                            : t('usage.env.ssh_label', { host: host.hostLabel })}
+                          <span className="gb-ellipsis-text">
+                            {host.state === 'offline_recent' || host.state === 'historical_only'
+                              ? t('usage.env.offline_suffix', { label: t('usage.env.ssh_label', { host: host.hostLabel }) })
+                              : t('usage.env.ssh_label', { host: host.hostLabel })}
+                          </span>
                         </button>
                       ))}
                     </div>
@@ -780,7 +786,9 @@ export function UsagePage() {
           )}
           {isCustomInvalid && (
             <span style={{ fontSize: 11.5, color: 'var(--warning)', fontWeight: 500, marginLeft: 3 }}>
-              {t('usage.custom.invalid_range')}
+              {isCustomTooLarge
+                ? t('usage.custom.range_too_large', { max: MAX_CUSTOM_DATE_RANGE_DAYS })
+                : t('usage.custom.invalid_range')}
             </span>
           )}
         </div>

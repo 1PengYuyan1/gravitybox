@@ -23,6 +23,7 @@ export const SUPPORTED_BUNDLES = new Map([
   ['2.33.0', 'f066a497c9c61198394cb3218e42ff61d85b03910d81282589c3ef066905f347'],
   ['2.34.0', 'd52ce739c15044c02a32e1b9df62bfe39dd8164c70a2ab783540e6ed5e070251'],
   ['2.35.2', '494f0599aa61a7fa97eea7d5d7ab6cd14ddf05866a0bfb0c709a2d75ddfcb58c'],
+  ['2.36.0', '8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55'],
 ]);
 export const VERIFIED_VERSIONS = new Set(SUPPORTED_BUNDLES.keys());
 export const ADDITIONAL_REMOTE_BUNDLES = new Map<string, Set<string>>();

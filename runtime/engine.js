@@ -4,7 +4,7 @@
   const options = globalThis.__GRAVITYBOX_BOOT__;
   if (!options || location.origin !== options.origin) return;
   if (options.path === '/fixture' && location.pathname !== '/fixture') return;
-  const allowedPath=location.pathname==='/'||/^\/(?:history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?$/i.test(location.pathname)||/^\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?$/i.test(location.pathname)||/^\/(?:forked|view|battle)\/.*$/i.test(location.pathname)||(options.path==='/fixture'&&location.pathname==='/fixture');
+  const allowedPath=location.pathname==='/'||/^\/(?:feeds|history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?$/i.test(location.pathname)||/^\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?$/i.test(location.pathname)||/^\/(?:forked|view|battle)\/.*$/i.test(location.pathname)||(options.path==='/fixture'&&location.pathname==='/fixture');
   if(!allowedPath)return;
   if(options.conservative&&/^\/(?:oauth|auth|login|sign-in)(?:\/|$)/i.test(location.pathname))return;
   // Recognize the actual system-settings shell, then admit only its content pane.
@@ -176,7 +176,7 @@
   /* PROTECTED keeps user content, code and editors in English. `[data-testid="conversation-row-sidebar"]`
      is the container the app really uses for the conversation list: its title <span> is NOT inside
      `a[href^="/c/"]`, so relying on the anchor alone left conversation titles translatable. */
-  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"],[data-testid="changed-file-row"],[data-testid="background-task-row"],[data-testid="overview-decorator-row"],[data-testid="browser-subagent-row"],[data-testid^="sidebar-agent-row-"]';
+  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"],[data-testid="changed-file-row"],[data-testid="background-task-row"],[data-testid="overview-decorator-row"],[data-testid="browser-subagent-row"],[data-testid^="sidebar-agent-row-"],[data-testid="aux-pane-floating-composer-trigger"],[data-testid="feed-card-latest-reply"],[data-testid="feed-card-now-doing"],[data-testid="feed-card-blocker"],[data-testid="feed-details-plan-content"],[data-testid="agent-remote-session-search-result"],[data-testid="session-ref-snippet"],[data-testid="session-ref-title"],[data-testid="session-speaker-label"],[data-testid="chat-mention-chip"],[data-testid="credential-host-chips"]';
   const PROTECTED = PROTECTED_CORE + ',[data-testid*="model"]:not([data-testid^="shortcut-row-"])';
   const SETTINGS_MODEL_PROTECTED = '[data-testid*="model-selector"],[data-testid*="model-picker"],[data-testid*="model-option"],[data-testid*="model-item"],[data-testid*="model-name"],[data-testid*="custom-model"]';
   const SETTINGS_MODEL_WIDGET = '[role="combobox"],[aria-haspopup],[role="menu"],[role="listbox"],[role="option"]';
@@ -213,7 +213,7 @@
     const nameHeading = element.closest(USER_NAME_ROW);
     if (nameHeading) {
       const nearestBtn = element.closest('button,[role="button"],[role="menuitem"]');
-      if (!nearestBtn || nearestBtn === nameHeading) {
+      if (!nearestBtn || nearestBtn === nameHeading || !nameHeading.contains(nearestBtn)) {
         const row = nameHeading.closest(ENTITY_ROW);
         if (
           row &&
@@ -344,7 +344,7 @@
   let lastMatchedKeys=[];
   const conservative=!!options.conservative;
   const restrictedAdaptiveRoute=()=>false;
-  const scopeRoute=(el)=>{if(inSystemSettings(el,scanCount))return '/settings';const panel=el?.closest('[role="dialog"],[data-testid*="settings"],[data-testid*="preferences"]');if(panel&&((panel.getAttribute('data-testid')||'').match(/settings|preferences/)||/^(Settings|设置)$/i.test(panel.getAttribute('aria-label')||'')||/^(Settings|设置)$/.test(panel.querySelector('h1,[role="heading"]')?.textContent?.trim()??'')))return '/settings';return location.pathname==='/fixture'?'/fixture':/^\/customizations(?:\/installed)?$/.test(location.pathname)?location.pathname:location.pathname.startsWith('/settings')?'/settings':location.pathname.startsWith('/automations')?'/automations':location.pathname.startsWith('/sidecars')?'/sidecars':['/','/history'].includes(location.pathname)?location.pathname:'/other';};
+  const scopeRoute=(el)=>{if(inSystemSettings(el,scanCount))return '/settings';const panel=el?.closest('[role="dialog"],[data-testid*="settings"],[data-testid*="preferences"]');if(panel&&((panel.getAttribute('data-testid')||'').match(/settings|preferences/)||/^(Settings|设置)$/i.test(panel.getAttribute('aria-label')||'')||/^(Settings|设置)$/.test(panel.querySelector('h1,[role="heading"]')?.textContent?.trim()??'')))return '/settings';return location.pathname==='/fixture'?'/fixture':/^\/customizations(?:\/installed)?$/.test(location.pathname)?location.pathname:location.pathname.startsWith('/feeds')?'/feeds':location.pathname.startsWith('/settings')?'/settings':location.pathname.startsWith('/automations')?'/automations':location.pathname.startsWith('/sidecars')?'/sidecars':['/','/history'].includes(location.pathname)?location.pathname:'/other';};
   const scopeKey=(key,kind,route=scopeRoute())=>`@ui:${route}|${kind}|${key}`;
   /* J02 SPA route guard. The bootstrap allow-list above is evaluated once per document, but the app
      is a SPA: in-app navigation keeps the same document and the same injected engine, so an
@@ -353,7 +353,7 @@
      (the controller calls it after navigatedWithinDocument) and by a light poll. Outside the list
      the engine suspends, restores every translation it owns to English and drops its queue; when
      the route comes back the document is rescanned and Chinese is re-applied. */
-  const ALLOWED_ROUTE = /^(?:\/|\/(?:history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?|\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?|\/(?:forked|view|battle)\/.*)$/i;
+  const ALLOWED_ROUTE = /^(?:\/|\/(?:feeds|history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?|\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?|\/(?:forked|view|battle)\/.*)$/i;
   const RESTRICTED_ROUTE = /^\/(?:onboarding|oauth|auth|login|sign-in)(?:\/|$)/i;
   let routeExcluded = false;
   let routeTimer = null;
@@ -2613,6 +2613,155 @@
       key: "{name} (incompatible with current filter)",
       pattern: /^(.+?)\s+\(incompatible\s+with\s+current\s+filter\)$/i,
       replace: (_, a) => `${nestedLabel(a)}（与当前筛选条件不兼容）`
+    },
+    // 17. 2.36.0 新增动态模板
+    {
+      key: "{count} replies",
+      pattern: /^(\d+)\s+replies$/i,
+      replace: (_, n) => `${n} 条回复`
+    },
+    {
+      key: "{status} — restore split view",
+      pattern: /^(.+?)\s+—\s+restore\s+split\s+view$/i,
+      replace: (_, s) => `${nestedLabel(s)} — 恢复分栏视图`
+    },
+    {
+      key: "{name} (Disabled)",
+      pattern: /^([^?!{}\n]{1,120})\s+\(Disabled\)$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `${nestedLabel(n)}（已禁用）`
+    },
+    {
+      key: "{count} agents are working quietly in the background. Anything that needs your input will show up here.",
+      pattern: /^(\d+)\s+agents?\s+(?:is|are)\s+working\s+quietly\s+in\s+the\s+background\.\s+Anything\s+that\s+needs\s+your\s+input\s+will\s+show\s+up\s+here\.?$/i,
+      replace: (_, n) => `${n} 个智能体正在后台静默运行。任何需要您处理的事项都会显示在这里。`
+    },
+    {
+      key: "{count} plugins. Managed by your organization. Disabling the bundle turns off its plugins.",
+      pattern: /^(\d+)\s+plugins?\.\s+Managed\s+by\s+your\s+organization\.\s+Disabling\s+the\s+bundle\s+turns\s+off\s+its\s+plugins\.?$/i,
+      replace: (_, n) => `${n} 个插件。由您的组织管理。禁用此捆绑包将停用其包含的插件。`
+    },
+    {
+      key: "{count} plugins. Managed by your organization.",
+      pattern: /^(\d+)\s+plugins?\.\s+Managed\s+by\s+your\s+organization\.?$/i,
+      replace: (_, n) => `${n} 个插件。由您的组织管理。`
+    },
+    {
+      key: "Copied link to {target}",
+      pattern: /^Copied\s+link\s+to\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, t) => `已复制 ${t} 的链接`
+    },
+    {
+      key: "Copy link to {target}",
+      pattern: /^Copy\s+link\s+to\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, t) => `复制 ${t} 的链接`
+    },
+    {
+      key: "Couldn't load plugin configuration: {error}",
+      pattern: /^Couldn['’]t\s+load\s+plugin\s+configuration:\s*(.+)$/i,
+      replace: (_, e) => `无法加载插件配置：${e}`
+    },
+    {
+      key: "Show in Sidebar ({shown}/{total})",
+      pattern: /^Show\s+in\s+Sidebar\s+\((\d+)\/(\d+)\)$/i,
+      replace: (_, a, b) => `在侧边栏中显示 (${a}/${b})`
+    },
+    {
+      key: "Retry loading {name} configuration",
+      pattern: /^Retry\s+loading\s+([^?!{}\n]{1,120})\s+configuration$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `重试加载 ${n} 配置`
+    },
+    {
+      key: "Reply in thread to {name}",
+      pattern: /^Reply\s+in\s+thread\s+to\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `在话题中回复 ${n}`
+    },
+    {
+      key: "Retry uploading {name}",
+      pattern: /^Retry\s+uploading\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `重试上传 ${n}`
+    },
+    {
+      key: "Upload failed for {name}",
+      pattern: /^Upload\s+failed\s+for\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `${n} 上传失败`
+    },
+    {
+      key: "Uploading {name}",
+      pattern: /^Uploading\s+([^?!{}\n]{1,120}?)(\u2026|\.\.\.)?$/i,
+      guard: (_, m) => {
+        const v = String(m[1] || '').trim();
+        if (!v || /\.\s|\.$/.test(v) || /[;:{}\n()]/.test(v)) return false;
+        const firstWord = v.split(/\s+/)[0] || '';
+        return !ENTITY_PROSE_STOP_WORDS.test(firstWord) && v.split(/\s+/).length <= 4;
+      },
+      replace: (_, n, dots) => `正在上传 ${n}${dots || ''}`
+    },
+    {
+      key: "View {name} full screen",
+      pattern: /^View\s+([^?!{}\n]{1,120})\s+full\s+screen$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `全屏查看 ${n}`
+    },
+    {
+      key: "Permission: {name}",
+      pattern: /^Permission:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `权限：${nestedLabel(n)}`
+    },
+    {
+      key: "Plugin: {name}",
+      pattern: /^Plugin:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `插件：${n}`
+    },
+    {
+      key: "Project: {name}",
+      pattern: /^Project:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `项目：${n}`
+    },
+    {
+      key: "Thread: {name}",
+      pattern: /^Thread:\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `话题：${n}`
+    },
+    {
+      key: "Replace {name}",
+      pattern: /^Replace\s+([^?!{}\n]{1,80})$/i,
+      guard: (_, m) => {
+        const v = String(m[1] || '').trim();
+        if (!v || /^(?:Secret|Variable|with(?:\s+New)?)$/i.test(v)) return false;
+        if (/[;:{}\n()]|\.\s|\.$/.test(v) || v.includes(', ')) return false;
+        const words = v.split(/\s+/);
+        return words.length <= 4 && !(words.length >= 2 && ENTITY_PROSE_STOP_WORDS.test(words[0]));
+      },
+      replace: (_, n) => `替换 ${n}`
+    },
+    {
+      key: "Preview {name}",
+      pattern: /^Preview\s+([^?!{}\n]{1,80})$/i,
+      guard: (_, m) => {
+        const v = String(m[1] || '').trim();
+        if (!v || /^(?:unavailable|disabled|is)\b/i.test(v)) return false;
+        if (/[;:{}\n()]|\.\s|\.$/.test(v) || v.includes(', ')) return false;
+        const words = v.split(/\s+/);
+        return words.length <= 4 && !(words.length >= 2 && ENTITY_PROSE_STOP_WORDS.test(words[0]));
+      },
+      replace: (_, n) => `预览 ${n}`
+    },
+    {
+      key: "Create plugin, {name}",
+      pattern: /^Create\s+plugin,\s*([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `创建插件，${n}`
     }
   ];
 
@@ -3240,7 +3389,7 @@
         if (isConvoRow) for (const control of node.querySelectorAll('button,[role="button"]')) queue.add(control);
         if (node.closest('[data-testid*="model"]')) for (const label of node.querySelectorAll('span,p,h1,h2,h3,h4,div')) if (modelUiLabel(label)) queue.add(label);
         if ((matches(node, USER_NAME_ROW) || matches(node, USER_NAME_LEAF)) && !node.closest(USER_CONTENT)) {
-          for (const control of node.querySelectorAll(`button,[role="button"],[role="menuitem"],${USER_NAMED_CONTROL_EXEMPT}`)) {
+          for (const control of node.querySelectorAll(`button,[role="button"],a[href],label,[role="menuitem"],${USER_NAMED_CONTROL_EXEMPT}`)) {
             if (!blocked(control, scan)) queue.add(control);
           }
         }

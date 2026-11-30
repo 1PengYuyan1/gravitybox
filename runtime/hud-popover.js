@@ -62,7 +62,7 @@ export function resolveVisibleHorizontalBounds(anchorEl, winOverride = null) {
   };
 
   const convView = lightAnchor.closest(
-    '[data-testid="conversation-view"], [data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]'
+    '[data-testid="conversation-view"], [data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]'
   );
   if (convView) {
     clampWithPane(convView, false);

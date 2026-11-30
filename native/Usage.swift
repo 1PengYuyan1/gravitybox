@@ -1308,19 +1308,41 @@ final class UsagePage: NSObject {
         label.attributedStringValue = attr
     }
 
-    private func isCustomDateRangeValid() -> Bool {
-        !customStartDate.isEmpty && !customEndDate.isEmpty && customStartDate <= customEndDate
+    static let maxCustomDateRangeDays = 3660
+
+    private enum CustomDateRangeValidation {
+        case valid(days: Int)
+        case reversed
+        case tooLarge(days: Int)
     }
 
-    private func customRangeDayCount() -> Int? {
-        guard isCustomDateRangeValid(),
+    private func customDateRangeValidation() -> CustomDateRangeValidation {
+        guard !customStartDate.isEmpty,
+              !customEndDate.isEmpty,
+              customStartDate <= customEndDate,
               let start = Self.parseIsoDay(customStartDate),
-              let end = Self.parseIsoDay(customEndDate) else { return nil }
+              let end = Self.parseIsoDay(customEndDate) else {
+            return .reversed
+        }
         let cal = Calendar(identifier: .gregorian)
         let startDay = cal.startOfDay(for: start)
         let endDay = cal.startOfDay(for: end)
         let diff = cal.dateComponents([.day], from: startDay, to: endDay).day ?? 0
-        return max(1, diff + 1)
+        let days = max(1, diff + 1)
+        if days > Self.maxCustomDateRangeDays {
+            return .tooLarge(days: days)
+        }
+        return .valid(days: days)
+    }
+
+    private func isCustomDateRangeValid() -> Bool {
+        if case .valid = customDateRangeValidation() { return true }
+        return false
+    }
+
+    private func customRangeDayCount() -> Int? {
+        if case .valid(let days) = customDateRangeValidation() { return days }
+        return nil
     }
 
     private func syncCustomDatePickersVisualState() {
@@ -1390,12 +1412,23 @@ final class UsagePage: NSObject {
             requestDetailsButton.isEnabled = true
             return
         }
-        if isCustomDateRangeValid() {
+        switch customDateRangeValidation() {
+        case .valid:
             customDateErrorLabel.stringValue = ""
             customDateErrorLabel.isHidden = true
             requestDetailsButton.isEnabled = true
-        } else {
+        case .reversed:
             customDateErrorLabel.stringValue = L10n.t("usage.custom.invalid_range")
+            customDateErrorLabel.isHidden = false
+            requestDetailsButton.isEnabled = false
+        case .tooLarge:
+            customDateErrorLabel.stringValue = L10n.t(
+                "usage.custom.range_too_large",
+                ["max": Self.maxCustomDateRangeDays],
+                fallback: L10n.shared.isEnglish
+                    ? "Custom date range cannot exceed \(Self.maxCustomDateRangeDays) days"
+                    : "自定义日期范围不能超过 \(Self.maxCustomDateRangeDays) 天"
+            )
             customDateErrorLabel.isHidden = false
             requestDetailsButton.isEnabled = false
         }
@@ -1909,14 +1942,15 @@ final class UsagePage: NSObject {
         Self.applyRequestsMetricValue(self.requestsMetric, requests: requests)
         let avgIn = requests > 0 ? total / requests : 0
         self.requestsDetail.stringValue = requests > 0 ? L10n.t("usage.requests.avg_per_call", ["count": self.formatCompactTokens(avgIn)]) : L10n.t("usage.requests.none")
-        self.requestsSubcardBox?.setAccessibilityHelp(
-            requests > 0
-                ? L10n.t("usage.requests.subcard_tooltip", [
-                    "count": InterfaceText.formatInteger(requests),
-                    "avg": self.formatCompactTokens(avgIn)
-                ])
-                : nil
-        )
+        let reqHelp: String? = requests > 0
+            ? L10n.t("usage.requests.subcard_tooltip", [
+                "count": InterfaceText.formatInteger(requests),
+                "avg": self.formatCompactTokens(avgIn)
+            ])
+            : nil
+        self.requestsSubcardBox?.setAccessibilityHelp(reqHelp)
+        self.requestsMetric.setAccessibilityHelp(reqHelp)
+        self.requestsDetail.setAccessibilityHelp(reqHelp)
 
         let avgTps = Self.optionalPositiveDoubleVal(summary, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])
             ?? Self.optionalPositiveDoubleVal(value, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])
@@ -1935,22 +1969,22 @@ final class UsagePage: NSObject {
             self.speedDetail.stringValue = speedSamples > 0
                 ? L10n.t("usage.speed.weighted_desc", ["count": InterfaceText.formatCompactCount(speedSamples, compactThreshold: 10_000)])
                 : ""
-            if speedSamples > 0 {
-                let exactCount = InterfaceText.formatInteger(speedSamples)
-                self.speedSubcardBox?.setAccessibilityHelp(
-                    speedOutputTokens > 0
-                        ? L10n.t("usage.speed.subcard_tooltip_tokens", [
-                            "count": exactCount,
-                            "tokens": self.formatCompactTokens(speedOutputTokens)
-                        ])
-                        : L10n.t("usage.speed.subcard_tooltip", ["count": exactCount])
-                )
-            } else {
-                self.speedSubcardBox?.setAccessibilityHelp(nil)
-            }
+            let speedHelp: String? = speedSamples > 0
+                ? (speedOutputTokens > 0
+                    ? L10n.t("usage.speed.subcard_tooltip_tokens", [
+                        "count": InterfaceText.formatInteger(speedSamples),
+                        "tokens": self.formatCompactTokens(speedOutputTokens)
+                    ])
+                    : L10n.t("usage.speed.subcard_tooltip", ["count": InterfaceText.formatInteger(speedSamples)]))
+                : nil
+            self.speedSubcardBox?.setAccessibilityHelp(speedHelp)
+            self.speedMetric.setAccessibilityHelp(speedHelp)
+            self.speedDetail.setAccessibilityHelp(speedHelp)
         } else {
             self.speedDetail.stringValue = L10n.t("usage.speed.no_samples")
             self.speedSubcardBox?.setAccessibilityHelp(nil)
+            self.speedMetric.setAccessibilityHelp(nil)
+            self.speedDetail.setAccessibilityHelp(nil)
         }
 
         self.updateReadStatus(summary, foldedUnpricedCount: effectiveUnpricedCount)
@@ -2183,6 +2217,8 @@ final class UsagePage: NSObject {
             let row = horizontal([dotWrap, details], spacing: 7)
             row.alignment = .top
             row.setAccessibilityHelp(slice.accessibilityDetail)
+            nameLbl.setAccessibilityHelp(slice.accessibilityDetail)
+            valLbl.setAccessibilityHelp(slice.accessibilityDetail)
             details.translatesAutoresizingMaskIntoConstraints = false
             details.widthAnchor.constraint(equalTo: row.widthAnchor, constant: -15).isActive = true
             donutLegendStack.addArrangedSubview(row)

@@ -63,6 +63,7 @@ test('IT-01: windowsSourceDigest 纳入 WINDOWS_ONLY_PATHS，同时 macOS source
     'tools/package-win.mjs',
     'tools/gravitybox-win.nsi',
     'tools/dev-win.mjs',
+    'tools/smoke-test-win-package.mjs',
     'test/windows-platform.test.mjs',
     '.github/workflows/ci-windows.yml',
     '.github/workflows/package-windows.yml',
@@ -642,7 +643,7 @@ test('IT-11: assets/model-catalog.json 元数据完整（白名单 raw 变体原
   );
 });
 
-test('IT-14: check-docs.mjs 校验 README_EN.md 受支持版本范围并已清理死代码 buildInfo', async (t) => {
+test('IT-14: check-docs.mjs 校验 README_ZH.md 与 README_EN.md 受支持版本范围及双语切换互指', async (t) => {
   const src = await readFile(join(repoRoot, 'tools/check-docs.mjs'), 'utf8');
   assert.equal(src.includes('const buildInfo ='), false, 'check-docs.mjs 应已移除未使用的 buildInfo 死代码');
 
@@ -659,17 +660,21 @@ test('IT-14: check-docs.mjs 校验 README_EN.md 受支持版本范围并已清�
     join(dir, 'src/bundle.ts'),
     `export const SUPPORTED_BUNDLES = new Map([\n  ['2.23.0', '${'a'.repeat(64)}'],\n  ['2.34.0', '${'b'.repeat(64)}'],\n]);\n`
   );
-  await writeFile(join(dir, 'README.md'), '# GravityBox 1.3.0\n范围 2.23.0–2.34.0\n');
-  await writeFile(join(dir, 'README_EN.md'), '# GravityBox 1.3.0\nSupported: `2.23.0`–`2.33.0`\n');
+  await writeFile(join(dir, 'README.md'), '# GravityBox 1.3.0\n<a href="./README_ZH.md">简体中文</a>\nSupported: `2.23.0`–`2.34.0`\n');
+  await writeFile(join(dir, 'README_ZH.md'), '# GravityBox 1.3.0\n范围 `2.23.0`–`2.33.0`\n');
 
   const staleRes = await checkDocs({ root: dir, sourceOnly: true });
   assert.equal(staleRes.ok, false);
   assert.ok(
-    staleRes.issues.some((i) => i.code === 'DOC_SUPPORTED_BUNDLE_STALE' && i.file === 'README_EN.md'),
-    `应检出 README_EN.md 过期版本上限，实际 issues=${JSON.stringify(staleRes.issues)}`
+    staleRes.issues.some((i) => i.code === 'DOC_SUPPORTED_BUNDLE_STALE' && i.file === 'README_ZH.md'),
+    `应检出 README_ZH.md 过期版本上限，实际 issues=${JSON.stringify(staleRes.issues)}`
+  );
+  assert.ok(
+    staleRes.issues.some((i) => i.code === 'DOC_BILINGUAL_SWITCH_MISSING' && i.file === 'README_ZH.md'),
+    `应检出 README_ZH.md 缺少返回 README.md 的切换链接，实际 issues=${JSON.stringify(staleRes.issues)}`
   );
 
-  await writeFile(join(dir, 'README_EN.md'), '# GravityBox 1.3.0\nSupported: `2.23.0`–`2.34.0`\n');
+  await writeFile(join(dir, 'README_ZH.md'), '# GravityBox 1.3.0\n<a href="./README.md">English</a>\n范围 `2.23.0`–`2.34.0`\n');
   const okRes = await checkDocs({ root: dir, sourceOnly: true });
   assert.equal(okRes.ok, true);
 });

@@ -1049,8 +1049,9 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     const aliasMatchSet = new Set<string>();
     const exactModelEffortPairs: Array<{ modelLower: string; effortLower: string }> = [];
     const exactPairSeen = new Set<string>();
+    const requiresExactEffortPairs = Boolean(explicitEffort || standaloneEffort);
     if (qLower) {
-        if (!explicitEffort) {
+        if (!requiresExactEffortPairs) {
             for (const candidate of [...getEffectiveModelAliasKeys(), ...Object.keys(DEFAULT_API_PRICES)]) {
                 if (modelMatchesQuery(candidate)) {
                     aliasMatchSet.add(candidate.toLowerCase());
@@ -1068,7 +1069,7 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             if (typeof row.m !== 'string' || !row.m) continue;
             const rawEff = typeof row.eff === 'string' ? row.eff : '';
             if (!modelMatchesQuery(row.m, rawEff || undefined)) continue;
-            if (explicitEffort) {
+            if (requiresExactEffortPairs) {
                 const pairKey = `${row.m.toLowerCase()}\0${rawEff.toLowerCase()}`;
                 if (!exactPairSeen.has(pairKey) && exactModelEffortPairs.length < 500) {
                     exactPairSeen.add(pairKey);
@@ -1081,13 +1082,13 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     }
     const aliasMatches = [...aliasMatchSet];
     const likePatterns = ['%' + rawQuery.replace(/[\\%_]/g, '\\$&') + '%'];
-    if (!explicitEffort && qCleanNorm && qCleanNorm !== qLower) {
+    if (!requiresExactEffortPairs && qCleanNorm && qCleanNorm !== qLower) {
         likePatterns.push('%' + qCleanNorm.replace(/[\\%_]/g, '\\$&') + '%');
     }
     const likeClauses = likePatterns.map(() => "json_extract(r.payload,'$.model') LIKE ? ESCAPE '\\'").join(' OR ');
     let modelClause: string;
     const modelClauseParams: Array<string | number> = [];
-    if (explicitEffort) {
+    if (requiresExactEffortPairs) {
         if (exactModelEffortPairs.length === 0) {
             modelClause = '1=0';
         } else {
@@ -1102,10 +1103,6 @@ export function ledgerEventPage(db: DatabaseSync, options: {
         if (aliasMatches.length > 0) {
             parts.push(`lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')})`);
             modelClauseParams.push(...aliasMatches);
-        }
-        if (standaloneEffort) {
-            parts.push("lower(COALESCE(json_extract(r.payload,'$.thinking_effort'),''))=?");
-            modelClauseParams.push(standaloneEffort);
         }
         modelClause = `(${parts.join(' OR ')})`;
     }
@@ -1133,7 +1130,7 @@ export function ledgerEventPage(db: DatabaseSync, options: {
         params.push(...effectiveLiveFiles);
     }
     if (options.period === 'custom' && effectiveCustomRange) {
-        conditions.push('r.timestamp>=? AND r.timestamp<?');
+        conditions.push('r.timestamp>0 AND r.timestamp>=? AND r.timestamp<?');
         params.push(effectiveCustomRange.startSec, effectiveCustomRange.endExclusiveSec);
     } else if (options.period !== 'all') {
         conditions.push('r.timestamp>=? AND r.timestamp<?');

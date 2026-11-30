@@ -1091,6 +1091,9 @@ import Cocoa
         fixtureStatus["liveAccountEmail"] = savedLiveStatus.liveAccountEmail
         assistant.statusValue = savedLiveStatus
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1221,6 +1224,9 @@ import Cocoa
 
         let ov = assistant.overview!
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1288,6 +1294,9 @@ import Cocoa
 
         // Restore fixture data
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1721,6 +1730,9 @@ import Cocoa
             try capture(window.contentView!, output.appendingPathComponent("\(theme)-overview-idle-pills.png"))
         }
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1933,6 +1945,15 @@ import Cocoa
         enPanelHost.orderOut(nil)
 
         // Capture Light/Dark 1100x760 English full-layout main pages & Maintenance sheet for README
+        if let enUsagePage = assistant.usagePage {
+            enUsagePage.periodSegment.selectedSegment = 0
+            enUsagePage.periodChanged(enUsagePage.periodSegment)
+            enUsagePage.fetch(force: true, interruptInFlight: true)
+            pump()
+            waitUntil(step: 0.01, description: "en UsagePage today trend points to populate") {
+                !enUsagePage.loading && enUsagePage.trendChart.points.contains(where: { $0.tokens > 0 })
+            }
+        }
         let enFullWindowSize = NSSize(width: 1100, height: 760)
         window.setFrame(NSRect(origin: window.frame.origin, size: enFullWindowSize), display: true)
         for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {

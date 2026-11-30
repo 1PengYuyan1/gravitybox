@@ -179,6 +179,8 @@ async function main() {
   /* 先做参数格式/重复校验，避免跑完构建才发现 CLI 写错。 */
   const earlyTarget = parseTargetAppVersionArg(argv);
   const dictOnly = argv.includes('--dict-only');
+  const skipBuild = dictOnly && argv.includes('--skip-build');
+  const skipPrivacy = dictOnly && argv.includes('--skip-privacy');
   if (argv.includes('--auto-extract')) throw Error('验证不修改适配输入；请先显式运行 i18n:extract -- --register-bundle，审阅后再验证');
   const initialDigest = await sourceDigest(root);
   const initialWinDigest = isWin ? await windowsSourceDigest(root) : null;
@@ -219,7 +221,9 @@ async function main() {
     }
   }
 
-  const privacyPromise = step('隐私门禁', process.execPath, [join(root, 'tools/check-privacy.mjs')]);
+  const privacyPromise = skipPrivacy
+    ? Promise.resolve()
+    : step('隐私门禁', process.execPath, [join(root, 'tools/check-privacy.mjs')]);
 
   let swiftPromise = null;
   if (!dictOnly && isMac) {
@@ -254,9 +258,15 @@ async function main() {
     }
   }
 
-  await step('清理孤儿构建产物', process.execPath, [join(root, 'tools/clean-dist.mjs')]);
-  await step('构建', process.execPath, [join(root, 'node_modules/typescript/bin/tsc')]);
-  await step('运行时', process.execPath, [join(root, 'tools/copy-runtime.mjs')]);
+  if (skipBuild) {
+    if (!existsSync(join(root, 'dist', 'bundle.js'))) {
+      throw new Error('--skip-build 要求先完成 npm run build，未找到 dist/bundle.js');
+    }
+  } else {
+    await step('清理孤儿构建产物', process.execPath, [join(root, 'tools/clean-dist.mjs')]);
+    await step('构建', process.execPath, [join(root, 'node_modules/typescript/bin/tsc')]);
+    await step('运行时', process.execPath, [join(root, 'tools/copy-runtime.mjs')]);
+  }
   await step('价格资产', process.execPath, [join(root, 'tools/sync-pricing-feed.mjs')]);
 
   const { SUPPORTED_BUNDLES } = await import(pathToFileURL(join(root, 'dist', 'bundle.js')).href);

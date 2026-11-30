@@ -1937,22 +1937,29 @@ export class UsageStatsManager {
     if (period === 'custom' && !snapshotId && !customRange) {
       throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
     }
+    const inheritedCustomRange = period === 'custom' && !customRange && snapshotId
+      ? (this.snapshots.get(snapshotId)?.ledger?.customRange ?? this.snapshots.get(snapshotId)?.summary.custom_range)
+      : undefined;
+    const resolvedCustomRange = period === 'custom' ? (customRange ?? inheritedCustomRange) : undefined;
+    if (period === 'custom' && force && !resolvedCustomRange) {
+      throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
+    }
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
-    const cacheKey = this.getSummaryCacheKey(accKey, envKey, period === 'custom' ? customRange : undefined);
-    if (!snapshotId || force) await this.getUsageSummary(force, accountId, environmentId, period === 'custom' ? customRange : undefined);
+    const cacheKey = this.getSummaryCacheKey(accKey, envKey, resolvedCustomRange);
+    if (!snapshotId || force) await this.getUsageSummary(force, accountId, environmentId, resolvedCustomRange);
     let snapshot = (!force && snapshotId)
       ? this.snapshots.get(snapshotId)
       : this.snapshots.get(this.cachedSummariesByAccount.get(cacheKey)?.data.snapshot_id ?? '');
     if (!snapshotId && (!snapshot || snapshot.expires < Date.now())) {
-      const refreshed = await this.getUsageSummary(true, accountId, environmentId, period === 'custom' ? customRange : undefined);
+      const refreshed = await this.getUsageSummary(true, accountId, environmentId, resolvedCustomRange);
       snapshot = this.snapshots.get(refreshed.snapshot_id ?? '');
     }
     if (!snapshot || snapshot.expires<Date.now()) throw Error(bt('usage.err.snapshot_expired'));
     if (pin) snapshot.pins++;
     if (snapshot.pins > 0) snapshot.expires = Date.now()+600000;
     const effectiveCustomRange = period === 'custom'
-      ? (customRange ?? snapshot.ledger?.customRange ?? snapshot.summary.custom_range)
+      ? (resolvedCustomRange ?? snapshot.ledger?.customRange ?? snapshot.summary.custom_range)
       : undefined;
     if (period === 'custom' && !effectiveCustomRange) {
       throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
@@ -2002,7 +2009,13 @@ export class UsageStatsManager {
     const end = new Date(summary.generated_at*1000); end.setHours(24,0,0,0);
     const upper = period === 'custom' && effectiveCustomRange ? effectiveCustomRange.endExclusiveSec : (end.getTime()/1000);
     const matcher = createModelQueryMatcher(query);
-    let events = snapshot.events.filter(e => (period === 'all' || (e.timestamp_seconds >= cutoff && e.timestamp_seconds < upper)) && matcher(e.model, e.thinking_effort));
+    let events = snapshot.events.filter(e => {
+      if (period !== 'all') {
+        if (period === 'custom' && e.timestamp_seconds <= 0) return false;
+        if (e.timestamp_seconds < cutoff || e.timestamp_seconds >= upper) return false;
+      }
+      return matcher(e.model, e.thinking_effort);
+    });
     if (effectiveAccountId === 'unattributed') {
       events = events.filter(e => !e.account_id && !e.account_email);
     } else if (effectiveAccountId && effectiveAccountId !== 'all') {

@@ -309,6 +309,11 @@ fn resolve_full_path_for_shell(raw: &str) -> Result<(String, String), HelperErro
                     "only local drive paths are supported for Recycle Bin move",
                 ));
             }
+            if norm.len() > 2 && norm[2..].contains(':') {
+                return Err(HelperError::invalid_input(
+                    "resolved path in trash-move must not contain NTFS alternate data stream ':'",
+                ));
+            }
             break norm;
         }
         cap = (written as usize) + 1;
@@ -336,6 +341,27 @@ fn resolve_full_path_for_shell(raw: &str) -> Result<(String, String), HelperErro
         return Err(HelperError::invalid_input(
             "refusing to move symlink, junction, or reparse point to Recycle Bin",
         ));
+    }
+
+    // Walk every intermediate ancestor directory above the leaf down to (excluding) the drive root
+    // so a Junction or directory symlink on an intermediate parent cannot redirect Recycle Bin deletion.
+    let mut ancestor_cursor: &str = &normalized;
+    while let Some(pos) = ancestor_cursor.rfind('\\') {
+        if pos <= 2 {
+            break;
+        }
+        ancestor_cursor = &ancestor_cursor[..pos];
+        let parent_w = to_wide_null(ancestor_cursor);
+        let parent_attrs = unsafe { GetFileAttributesW(parent_w.as_ptr()) };
+        if parent_attrs == INVALID_FILE_ATTRIBUTES {
+            let err = unsafe { GetLastError() };
+            return Err(HelperError::win32("GetFileAttributesW(parent)", err));
+        }
+        if (parent_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(HelperError::invalid_input(
+                "refusing to traverse symlink, junction, or reparse point ancestor for Recycle Bin",
+            ));
+        }
     }
 
     let mut vol_buf = vec![0u16; norm_w.len().max(512)];

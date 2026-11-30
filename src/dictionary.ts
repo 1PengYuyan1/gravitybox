@@ -701,8 +701,14 @@ export class DictionaryStore extends EventEmitter {
     this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
   }
   async setRemoteLayer(entries: Record<string, string> | null | undefined): Promise<void> {
+    const prevRemoteLayer = this.remoteLayer;
     this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
-    await this.reload();
+    try {
+      await this.reloadStrict();
+    } catch (error) {
+      this.remoteLayer = prevRemoteLayer;
+      throw error;
+    }
   }
   private setupWatchers(): void {
     for (const watcher of this.watchers) {

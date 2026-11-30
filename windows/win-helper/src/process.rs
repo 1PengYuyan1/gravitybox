@@ -1351,10 +1351,8 @@ pub fn app_graceful_close(
     let initial_windows = collect_windows_for_pids(&pid_set(&initial))?;
     let mut sent_visible_close_at: Option<Instant> = None;
     let mut retried_visible_close = false;
-    let mut uipi_blocked = false;
     let mut zero_visible_since: Option<Instant> = if initial_windows.has_visible() {
         if post_wm_close_all(initial_windows.visible_close_targets()).is_err() {
-            uipi_blocked = true;
             return Ok(GracefulCloseResponse {
                 ok: true,
                 closed: false,
@@ -1388,7 +1386,12 @@ pub fn app_graceful_close(
 
             if sent_visible_close_at.is_none() {
                 if post_wm_close_all(windows.visible_close_targets()).is_err() {
-                    uipi_blocked = true;
+                    return Ok(GracefulCloseResponse {
+                        ok: true,
+                        closed: false,
+                        remaining_pids: sorted_pids(&matched),
+                        reason: Some("uipi_access_denied".to_string()),
+                    });
                 }
                 sent_visible_close_at = Some(now);
             } else if !retried_visible_close
@@ -1398,7 +1401,12 @@ pub fn app_graceful_close(
                 // Only retry on unowned main windows when no owned modal dialog (e.g. Save prompt) is visible.
                 if !windows.visible_unowned.is_empty() && windows.visible_owned.is_empty() {
                     if post_wm_close_all(&windows.visible_unowned).is_err() {
-                        uipi_blocked = true;
+                        return Ok(GracefulCloseResponse {
+                            ok: true,
+                            closed: false,
+                            remaining_pids: sorted_pids(&matched),
+                            reason: Some("uipi_access_denied".to_string()),
+                        });
                     }
                 }
             }
@@ -1408,12 +1416,7 @@ pub fn app_graceful_close(
                     ok: true,
                     closed: false,
                     remaining_pids: sorted_pids(&matched),
-                    reason: Some(if uipi_blocked {
-                        "uipi_access_denied"
-                    } else {
-                        "visible_window_open"
-                    }
-                    .to_string()),
+                    reason: Some("visible_window_open".to_string()),
                 });
             }
 
@@ -1430,8 +1433,9 @@ pub fn app_graceful_close(
             if now >= stage1_deadline {
                 let reason = if opts.confirm_background_exit {
                     "timeout"
+                } else if post_wm_close_all(windows.hidden_close_targets()).is_err() {
+                    "uipi_access_denied"
                 } else {
-                    let _ = post_wm_close_all(windows.hidden_close_targets());
                     "background_resident"
                 };
                 return Ok(GracefulCloseResponse {
@@ -1470,7 +1474,14 @@ pub fn app_graceful_close(
         };
         return wait_without_force_kill(&validated_prefixes, self_sid, stage1_deadline, non_visible);
     }
-    let _ = post_wm_close_all(stage2_windows.hidden_close_targets());
+    if post_wm_close_all(stage2_windows.hidden_close_targets()).is_err() {
+        return Ok(GracefulCloseResponse {
+            ok: true,
+            closed: false,
+            remaining_pids: sorted_pids(&stage2_matched),
+            reason: Some("uipi_access_denied".to_string()),
+        });
+    }
 
     let raw_stage2_deadline = Instant::now() + stage2_grace;
     let stage2_deadline = if opts.confirm_background_exit {

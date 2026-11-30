@@ -889,3 +889,74 @@ test('weighted throughput varies across today, 7d, 30d, and all_time even when t
     }
   });
 });
+
+test('大账本 SQL 路径按独立思考档词检索不污染同基座其他档位，且自定义区间明细 force 刷新正确继承快照日期', async t => {
+  await withTempDir(t, async stateDir => {
+    const prices = {
+      'claude-opus-4-6': { model: 'claude-opus-4-6', input: 5, output: 25, cached: 0.5 },
+    };
+    const ts = Math.floor(new Date(2026, 10, 15, 10, 0, 0, 0).getTime() / 1000);
+    const mkKey = label => createHash('sha256').update(label).digest('hex');
+    const events = [
+      {
+        event_key: mkKey('effort-high'),
+        source_id: 'src-eff',
+        model: 'claude-opus-4-6',
+        thinking_effort: 'high',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+        timestamp_seconds: ts,
+      },
+      {
+        event_key: mkKey('effort-low'),
+        source_id: 'src-eff',
+        model: 'claude-opus-4-6',
+        thinking_effort: 'low',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+        timestamp_seconds: ts + 60,
+      },
+      {
+        event_key: mkKey('effort-none'),
+        source_id: 'src-eff',
+        model: 'claude-opus-4-6',
+        input_tokens: 100,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 150,
+        timestamp_seconds: ts + 120,
+      },
+    ];
+    const ledger = new UsageLedger(stateDir);
+    await ledger.save(events, { billingPrices: prices });
+    const agg = await ledger.aggregate({ prices, accounts: [], now: ts + 300 });
+    const dbRead = new DatabaseSync(ledger.path, { readOnly: false });
+    try {
+      const pageHigh = ledgerEventPage(dbRead, {
+        snapshot: agg.ledger_snapshot,
+        period: 'all',
+        query: 'High',
+        offset: 0,
+        limit: 50,
+      });
+      assert.equal(pageHigh.total, 1, '搜独立思考档 High 时仅应返回 high 记录，不得混入同基座 low/无档位记录');
+      assert.equal(pageHigh.rows[0].thinking_effort, 'high');
+    } finally {
+      dbRead.close();
+    }
+
+    // 验证 UsageStatsManager.getUsageEvents 在 custom + snapshotId + force: true 时自动继承快照日期范围
+    const mgr = new UsageStatsManager({ stateDir, geminiDir: join(stateDir, 'empty-gemini') });
+    const customRange = parseLocalDateRange('2026-11-15', '2026-11-15');
+    const sum = await mgr.getUsageSummary(true, 'all', 'all', customRange);
+    const forcedPage = await mgr.getUsageEvents('custom', '', 0, 50, sum.snapshot_id, false, true, 'all', 'all', undefined);
+    assert.equal(forcedPage.total, 3);
+    assert.equal(forcedPage.rows.length, 3);
+    assert.ok(forcedPage.snapshot_id);
+    await mgr.shutdown();
+  });
+});

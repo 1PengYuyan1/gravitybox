@@ -543,69 +543,6 @@ export function SettingsPage() {
 
           <div className="gb-divider" />
 
-          {/* Auto-Sync Localization Dictionary */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div
-              className="gb-icon-badge"
-              style={{
-                background: 'var(--blue-soft)',
-                border: '0.5px solid var(--blue-border)',
-                color: 'var(--blue)',
-              }}
-            >
-              <BookOpen size={14} />
-            </div>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.dictionary_sync.title')}</div>
-              <div
-                style={{
-                  fontSize: 11,
-                  color:
-                    dictSyncStatusSummary.tone === 'warning'
-                      ? 'var(--warning)'
-                      : dictSyncStatusSummary.tone === 'active'
-                      ? 'var(--blue)'
-                      : 'var(--text-secondary)',
-                  marginTop: 2,
-                  lineHeight: 1.45,
-                }}
-              >
-                {dictSyncStatusSummary.text}
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-              {dictSyncStatus?.active && (
-                <button
-                  type="button"
-                  className="gb-btn gb-btn-sm"
-                  aria-label={t('settings.dictionary_sync.restore_a11y')}
-                  disabled={!reachable || dictRestoring || dictChecking}
-                  onClick={() => void handleRestoreBuiltinDictionary()}
-                >
-                  <span>{t('settings.dictionary_sync.restore_builtin')}</span>
-                </button>
-              )}
-              <button
-                type="button"
-                className="gb-btn gb-btn-sm"
-                aria-label={t('settings.dictionary_sync.check_a11y')}
-                disabled={!reachable || dictChecking || dictRestoring}
-                onClick={() => void handleCheckDictionaryNow()}
-              >
-                <RotateCw size={12} className={dictChecking ? 'gb-spin' : undefined} />
-                <span>{t('settings.dictionary_sync.check_now')}</span>
-              </button>
-              <ToggleSwitch
-                checked={dictAutoSyncOn}
-                disabled={!reachable || dictSyncBusy}
-                onChange={(next) => void handleToggleDictionarySync(next)}
-                ariaLabel={t('settings.dictionary_sync.title')}
-              />
-            </div>
-          </div>
-
-          <div className="gb-divider" />
-
           {/* Session HUD */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <div
@@ -752,10 +689,10 @@ export function SettingsPage() {
         </div>
       </div>
 
-      {/* Section 2: Quota, Pricing & SSH Remote Sync */}
+      {/* Section 2: Refresh & Sync */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
-          {t('settings.section.quota_pricing')}
+          {t('settings.section.refresh_sync')}
         </div>
         <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 13 }}>
           {/* Quota Refresh Interval */}
@@ -776,8 +713,14 @@ export function SettingsPage() {
               className="gb-select"
               style={{ minWidth: 128 }}
               aria-label={t('settings.refresh.title')}
-              value={config.quotaRefreshMinutes}
-              onChange={(e) => void updateConfig({ quotaRefreshMinutes: Number(e.target.value) })}
+              value={[0, 5, 10, 15, 30, 60].includes(config.quotaRefreshMinutes) ? config.quotaRefreshMinutes : 0}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                const next = [0, 5, 10, 15, 30, 60].includes(parsed) ? parsed : 0;
+                void updateConfig({ quotaRefreshMinutes: next }).then(() => {
+                  void refreshAll(false);
+                });
+              }}
             >
               {REFRESH_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -818,6 +761,69 @@ export function SettingsPage() {
                 disabled={!reachable || pricingBusy}
                 onChange={(next) => void handleTogglePricingSync(next)}
                 ariaLabel={t('settings.pricing_sync.title')}
+              />
+            </div>
+          </div>
+
+          <div className="gb-divider" />
+
+          {/* Auto-Sync Localization Dictionary */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div
+              className="gb-icon-badge"
+              style={{
+                background: 'var(--blue-soft)',
+                border: '0.5px solid var(--blue-border)',
+                color: 'var(--blue)',
+              }}
+            >
+              <BookOpen size={14} />
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.dictionary_sync.title')}</div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color:
+                    dictSyncStatusSummary.tone === 'warning'
+                      ? 'var(--warning)'
+                      : dictSyncStatusSummary.tone === 'active'
+                      ? 'var(--blue)'
+                      : 'var(--text-secondary)',
+                  marginTop: 2,
+                  lineHeight: 1.45,
+                }}
+              >
+                {dictSyncStatusSummary.text}
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              {dictSyncStatus?.active && (
+                <button
+                  type="button"
+                  className="gb-btn gb-btn-sm"
+                  aria-label={t('settings.dictionary_sync.restore_a11y')}
+                  disabled={!reachable || dictRestoring || dictChecking}
+                  onClick={() => void handleRestoreBuiltinDictionary()}
+                >
+                  <span>{t('settings.dictionary_sync.restore_builtin')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                aria-label={t('settings.dictionary_sync.check_a11y')}
+                disabled={!reachable || dictChecking || dictRestoring}
+                onClick={() => void handleCheckDictionaryNow()}
+              >
+                <RotateCw size={12} className={dictChecking ? 'gb-spin' : undefined} />
+                <span>{t('settings.dictionary_sync.check_now')}</span>
+              </button>
+              <ToggleSwitch
+                checked={dictAutoSyncOn}
+                disabled={!reachable || dictSyncBusy}
+                onChange={(next) => void handleToggleDictionarySync(next)}
+                ariaLabel={t('settings.dictionary_sync.title')}
               />
             </div>
           </div>

@@ -19,7 +19,7 @@ use crate::process::{
 };
 use crate::util::{
     TokenUserBuffer, exe_matches_filter, path_file_name_lower, process_has_same_user_sid,
-    query_process_creation_time,
+    query_process_creation_time, zeroize_bytes,
 };
 
 #[derive(Serialize, Debug)]
@@ -30,6 +30,17 @@ pub struct LanguageServerProcess {
     pub cmd_line: String,
     pub ports: Vec<u16>,
     pub csrf_token: Option<String>,
+}
+
+impl Drop for LanguageServerProcess {
+    fn drop(&mut self) {
+        let mut cmd_bytes = std::mem::take(&mut self.cmd_line).into_bytes();
+        zeroize_bytes(&mut cmd_bytes);
+        if let Some(tok) = self.csrf_token.take() {
+            let mut tok_bytes = tok.into_bytes();
+            zeroize_bytes(&mut tok_bytes);
+        }
+    }
 }
 
 #[derive(Serialize, Debug)]

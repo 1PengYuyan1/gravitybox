@@ -143,7 +143,7 @@ export interface RemoteStepRecord {
 }
 
 export interface RemoteRpcClientLike {
-  probeUserAndQuota(): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>>;
+  probeUserAndQuota(options?: { includeQuota?: boolean }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>>;
   getAllCascadeTrajectories(): Promise<RemoteRpcCallResult<RemoteTrajectorySummary[]>>;
   getGeneratorMetadata(cascadeId: string, offset?: number): Promise<RemoteRpcCallResult<RemoteGenMetadataRecord[]>>;
   getTrajectorySteps(cascadeId: string, stepOffset?: number, expectedTotal?: number): Promise<RemoteRpcCallResult<RemoteStepRecord[]>>;
@@ -1062,16 +1062,20 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
     }
   }
 
-  async probeUserAndQuota(): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>> {
+  async probeUserAndQuota(options?: { includeQuota?: boolean }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>> {
+    const includeQuota = options?.includeQuota !== false;
     const script = `
-      const [userRes, quotaRes] = await Promise.all([
-        invoke('GetUserStatus', {}),
-        invoke('RetrieveUserQuotaSummary', {}),
-      ]);
+      const includeQuota = ${includeQuota ? 'true' : 'false'};
+      const [userRes, quotaRes] = includeQuota
+        ? await Promise.all([
+            invoke('GetUserStatus', {}),
+            invoke('RetrieveUserQuotaSummary', {}),
+          ])
+        : [await invoke('GetUserStatus', {}), { ok: false, skipped: true }];
       if (!userRes.ok) {
         return { ok: false, reason: userRes.reason, authExpired: Boolean(userRes.authExpired), status: userRes.status, latencyMs: Date.now() - startedAt };
       }
-      if (!quotaRes.ok && quotaRes.authExpired) {
+      if (includeQuota && !quotaRes.ok && quotaRes.authExpired) {
         return { ok: false, reason: 'auth_expired', authExpired: true, status: quotaRes.status, latencyMs: Date.now() - startedAt };
       }
       const us = (userRes.data && (userRes.data.userStatus || userRes.data)) || {};
@@ -1081,14 +1085,14 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
         userTier: us.userTier,
         paidTier: us.paidTier,
         planStatus: us.planStatus,
-        cascadeModelConfigData: us.cascadeModelConfigData,
+        cascadeModelConfigData: includeQuota ? us.cascadeModelConfigData : undefined,
         g1Tier: us.g1Tier,
         g1_tier: us.g1_tier,
         cloudaicompanionProject: us.cloudaicompanionProject,
         projectId: us.projectId,
       };
-      const quotaPayload = quotaRes.ok && quotaRes.data ? (quotaRes.data.response || quotaRes.data) : null;
-      const quotaSummaryError = !quotaRes.ok ? (quotaRes.reason || (quotaRes.status ? 'HTTP ' + quotaRes.status : 'rpc_error')) : undefined;
+      const quotaPayload = includeQuota && quotaRes.ok && quotaRes.data ? (quotaRes.data.response || quotaRes.data) : null;
+      const quotaSummaryError = includeQuota && !quotaRes.ok ? (quotaRes.reason || (quotaRes.status ? 'HTTP ' + quotaRes.status : 'rpc_error')) : undefined;
       return {
         ok: true,
         latencyMs: Date.now() - startedAt,

@@ -24,6 +24,27 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export function parseCargoPackageVersion(tomlText) {
+  if (typeof tomlText !== 'string') return null;
+  let inPackage = false;
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const stripped = rawLine.replace(/#.*$/, '').trim();
+    if (!stripped) continue;
+    const section = /^\[([^\]]+)\]$/.exec(stripped);
+    if (section) {
+      inPackage = section[1].trim() === 'package';
+      continue;
+    }
+    if (!inPackage) continue;
+    const match = /^version\s*=\s*(?:"([^"]+)"|'([^']+)')$/.exec(stripped);
+    if (match) {
+      const ver = (match[1] ?? match[2] ?? '').trim();
+      return ver || null;
+    }
+  }
+  return null;
+}
+
 function lastAccountExampleEmail(text) {
   let last = null;
   for (const match of text.matchAll(/[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}/g)) {
@@ -89,7 +110,8 @@ export async function checkDocs({
   summaryPath = join(root, '文档', '当前版本验收摘要.json'),
   agentsPath = join(root, 'AGENTS.md'),
   readmePath = join(root, 'README.md'),
-  readmeZhPath = join(root, 'README.zh-CN.md'),
+  readmeZhPath = join(root, 'README_ZH.md'),
+  readmeZhLegacyPath = join(root, 'README.zh-CN.md'),
   readmeEnPath = join(root, 'README_EN.md'),
   changelogPath = join(root, 'CHANGELOG.md'),
   projectPath = join(root, 'PROJECT.md'),
@@ -225,12 +247,39 @@ export async function checkDocs({
     }
   };
 
-  if (existsSync(agentsPath)) await checkDocFile('AGENTS.md', agentsPath);
+  if (existsSync(agentsPath)) {
+    await checkDocFile('AGENTS.md', agentsPath);
+    checkSupportedBundleRange('AGENTS.md', await readText(agentsPath));
+  }
   await checkDocFile('README.md', readmePath);
-  checkSupportedBundleRange('README.md', await readText(readmePath));
+  const readmeMainText = await readText(readmePath);
+  checkSupportedBundleRange('README.md', readmeMainText);
   if (existsSync(readmeZhPath)) {
-    await checkDocFile('README.zh-CN.md', readmeZhPath);
-    checkSupportedBundleRange('README.zh-CN.md', await readText(readmeZhPath));
+    await checkDocFile('README_ZH.md', readmeZhPath);
+    const readmeZhText = await readText(readmeZhPath);
+    checkSupportedBundleRange('README_ZH.md', readmeZhText);
+    if (readmeMainText && readmeZhText && !existsSync(readmeEnPath)) {
+      verify(
+        'error',
+        'DOC_BILINGUAL_SWITCH_MISSING',
+        'README.md',
+        null,
+        'README.md 缺少指向 ./README_ZH.md 的简体中文切换链接',
+        /href=["'](?:\.\/)?README_ZH\.md["']|\]\((?:\.\/)?README_ZH\.md\)/.test(readmeMainText),
+      );
+      verify(
+        'error',
+        'DOC_BILINGUAL_SWITCH_MISSING',
+        'README_ZH.md',
+        null,
+        'README_ZH.md 缺少指向 ./README.md 的英文切换链接',
+        /href=["'](?:\.\/)?README\.md["']|\]\((?:\.\/)?README\.md\)/.test(readmeZhText),
+      );
+    }
+  }
+  if (existsSync(readmeZhLegacyPath)) {
+    await checkDocFile('README.zh-CN.md', readmeZhLegacyPath);
+    checkSupportedBundleRange('README.zh-CN.md', await readText(readmeZhLegacyPath));
   }
   if (existsSync(readmeEnPath)) {
     await checkDocFile('README_EN.md', readmeEnPath);
@@ -298,6 +347,56 @@ export async function checkDocs({
       if (aboutClaim) {
         verify('error', 'DOC_VERSION_MISMATCH', 'assets/screenshots/README.md', aboutClaim.line, `about.png 说明版本 ${aboutClaim.groups[0]} ≠ 实际 ${facts.version}`, aboutClaim.groups[0] === facts.version);
       }
+    }
+  }
+
+  if (facts.version) {
+    const winJsonChecks = [
+      { rel: 'windows/app/package.json', readVersion: (json) => json?.version ?? null },
+      {
+        rel: 'windows/app/package-lock.json',
+        readVersion: (json) => {
+          const top = json?.version ?? null;
+          const rootPkg = json?.packages?.['']?.version ?? null;
+          if (!top || !rootPkg || top !== rootPkg) {
+            return top && rootPkg ? `${top} (packages[""]=${rootPkg})` : (top ?? rootPkg);
+          }
+          return top;
+        },
+      },
+      { rel: 'windows/app/src-tauri/tauri.conf.json', readVersion: (json) => json?.version ?? null },
+    ];
+    for (const spec of winJsonChecks) {
+      const fullPath = join(root, ...spec.rel.split('/'));
+      if (!existsSync(fullPath)) continue;
+      const parsed = await readJson(fullPath);
+      const actual = parsed ? spec.readVersion(parsed) : null;
+      verify(
+        'error',
+        'WIN_MANIFEST_VERSION_MISMATCH',
+        spec.rel,
+        null,
+        actual ? `版本 ${actual} ≠ 实际 ${facts.version}` : `无法解析版本号（期望 ${facts.version}）`,
+        actual === facts.version,
+      );
+    }
+
+    const winCargoChecks = [
+      'windows/app/src-tauri/Cargo.toml',
+      'windows/win-helper/Cargo.toml',
+    ];
+    for (const rel of winCargoChecks) {
+      const fullPath = join(root, ...rel.split('/'));
+      if (!existsSync(fullPath)) continue;
+      const actual = parseCargoPackageVersion(await readText(fullPath));
+      verify(
+        'error',
+        'WIN_MANIFEST_VERSION_MISMATCH',
+        rel,
+        null,
+        actual ? `版本 ${actual} ≠ 实际 ${facts.version}` : `无法解析 [package].version（期望 ${facts.version}）`,
+        actual === facts.version,
+      );
     }
   }
 

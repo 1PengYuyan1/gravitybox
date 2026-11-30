@@ -404,6 +404,8 @@ test('Gemini 4 Neon 定价、全档位/Orchestrator 别名映射、2027-01-12 �
     assert.equal(matchPricingKeys(variant), 'gemini-4-neon', `${variant} 应归并至 gemini-4-neon`);
   }
   assert.equal(resolveDatabaseModelFullName('gemini-pro-orchestrator-neon', 'Orchestrator (Neon)'), 'gemini-4-neon');
+  assert.equal(resolveDatabaseModelFullName('gemini-pro-orchestrator', 'Orchestrator (Carbon)'), 'gemini-4-carbon');
+  assert.equal(resolveDatabaseModelFullName('gemini-pro-orchestrator'), 'gemini-4-argon');
 
   const neon = MODEL_PRICES['gemini-4-neon'];
   assert.ok(neon && !Array.isArray(neon), 'gemini-4-neon 必须存在内置单价');

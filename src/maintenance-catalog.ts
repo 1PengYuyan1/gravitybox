@@ -30,6 +30,7 @@ export const CACHE_NAMES = ['Cache', 'Code Cache', 'GPUCache'] as const;
 
 // 扩展无损加速与废弃垃圾缓存（存在时自动发现并纳入，默认勾选，应删尽删）
 export const EXTENDED_CACHE_NAMES = [
+  'GPUPersistentCache',
   'DawnCache',
   'DawnWebGPUCache',
   'DawnGraphiteCache',
@@ -176,6 +177,7 @@ const CACHE_CATALOG_SPECS: Record<string, CacheCatalogSpec> = {
   'Cache': { key: 'cache', icon: 'tray.full', category: 'safe', section: 'runtime', defaultSelected: true },
   'Code Cache': { key: 'code_cache', icon: 'chevron.left.forwardslash.chevron.right', category: 'safe', section: 'runtime', defaultSelected: true },
   'GPUCache': { key: 'gpu_cache', icon: 'display', category: 'safe', section: 'runtime', defaultSelected: true },
+  'GPUPersistentCache': { key: 'gpu_persistent_cache', icon: 'display', category: 'safe', section: 'runtime', defaultSelected: true },
   'DawnCache': { key: 'dawn_cache', icon: 'cube.transparent', category: 'safe', section: 'runtime', defaultSelected: true },
   'DawnWebGPUCache': { key: 'dawn_webgpu_cache', icon: 'cube', category: 'safe', section: 'runtime', defaultSelected: true },
   'DawnGraphiteCache': { key: 'dawn_graphite_cache', icon: 'paintbrush.pointed', category: 'safe', section: 'runtime', defaultSelected: true },

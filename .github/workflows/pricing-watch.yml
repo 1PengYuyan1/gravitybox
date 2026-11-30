@@ -71,7 +71,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Run Official Scrape, Gemini Extraction & Consensus Check
         id: audit

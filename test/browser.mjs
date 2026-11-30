@@ -2921,6 +2921,68 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       await main.evaluate('document.querySelector("#issue38-e2e-test")?.remove()').catch(() => {});
     }
   });
+  await check('Antigravity 2.36.0: /feeds 路由放行、悬浮输入框草稿保护与动态流内容防误译', async () => {
+    let target, cdp;
+    try {
+      ({ target, cdp } = await openIsolatedPage('/'));
+      const tree = await cdp.send('Page.getFrameTree');
+      const ctx = await cdp.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-feeds-236-test' });
+      const [baseDict, engine] = await Promise.all([
+        readFile(join(root, 'dict/base.json'), 'utf8').then((s) => JSON.parse(s)),
+        readFile(join(root, 'dist/engine.js'), 'utf8'),
+      ]);
+      await cdp.evaluate(`document.body.innerHTML = ${JSON.stringify(
+        '<div id="feeds-236-fixture">' +
+          '<nav aria-label="Sidebar"><a href="/feeds" id="f236-nav">Feeds</a></nav>' +
+          '<button id="f236-filter" type="button">Filter feed</button>' +
+          '<div data-testid="feed-card">' +
+            '<div data-testid="feed-card-body">' +
+              '<button id="f236-btn-approve" type="button">Approve &amp; run</button>' +
+              '<button id="f236-btn-done" type="button">Mark done</button>' +
+              '<span id="f236-needs">Needs you</span>' +
+            '</div>' +
+            '<p id="f236-reply" data-testid="feed-card-latest-reply">Continue</p>' +
+            '<span id="f236-now" data-testid="feed-card-now-doing">Settings</span>' +
+            '<div id="f236-blocker" data-testid="feed-card-blocker"><code>Review</code></div>' +
+          '</div>' +
+          '<div data-testid="aux-pane-floating-composer" data-mode="collapsed" class="surface-composer">' +
+            '<button id="f236-float-btn" type="button" data-testid="aux-pane-floating-composer-trigger">' +
+              '<span id="f236-float-draft">Continue</span>' +
+            '</button>' +
+          '</div>' +
+          '<div id="f236-hosts" data-testid="credential-host-chips"><span>Settings</span></div>' +
+          '<span id="f236-mention" data-testid="chat-mention-chip">Review</span>' +
+        '</div>'
+      )}`);
+      await cdp.evaluate(
+        `globalThis.__GRAVITYBOX_BOOT__=${JSON.stringify({ origin, path: '/', dictionary: { schema: 1, version: 'feeds-236', entries: baseDict } })};\n${engine}`,
+        ctx.executionContextId
+      );
+      await until(async () => (await text(cdp, '#f236-nav')) === '动态流', 8000, '2.36.0 root feeds nav translated');
+
+      // SPA 导航至 /feeds 并刷新，引擎必须放行且继续保持中文
+      await cdp.evaluate(`history.pushState({}, '', '/feeds'); globalThis.__GRAVITYBOX_ENGINE_V1__.refresh();`, ctx.executionContextId);
+      await until(async () =>
+        (await cdp.evaluate('location.pathname')) === '/feeds' &&
+        (await text(cdp, '#f236-nav')) === '动态流' &&
+        (await text(cdp, '#f236-filter')) === '筛选动态流' &&
+        (await text(cdp, '#f236-btn-approve')) === '批准并运行' &&
+        (await text(cdp, '#f236-btn-done')) === '标记完成' &&
+        (await text(cdp, '#f236-needs')) === '待处理'
+      , 8000, '2.36.0 /feeds route remains translated');
+
+      assert.equal(await text(cdp, '#f236-float-draft'), 'Continue', 'aux-pane-floating-composer-trigger 未发送草稿不得翻译');
+      assert.equal(await text(cdp, '#f236-reply'), 'Continue', 'feed-card-latest-reply 动态流正文不得翻译');
+      assert.equal(await text(cdp, '#f236-now'), 'Settings', 'feed-card-now-doing 动态流正文不得翻译');
+      assert.equal(await text(cdp, '#f236-blocker'), 'Review', 'feed-card-blocker 不得翻译');
+      assert.equal(await text(cdp, '#f236-hosts'), 'Settings', 'credential-host-chips 不得翻译');
+      assert.equal(await text(cdp, '#f236-mention'), 'Review', 'chat-mention-chip 不得翻译');
+      await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.dispose()', ctx.executionContextId);
+    } finally {
+      cdp?.close();
+      if (target?.targetId) await browserCommand('Target.closeTarget', { targetId: target.targetId }).catch(error => { chromeErrors += '\nTarget cleanup: ' + error.message; });
+    }
+  });
   const resources = (await execute('/bin/ps', ['-p', String(backend.pid), '-o', 'rss=,%cpu=,time='])).stdout.trim();
   const finalStatus = await status();
   const finalHeap = await main.send('Runtime.getHeapUsage');

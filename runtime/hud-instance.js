@@ -1183,6 +1183,13 @@ export class HudInstance {
   }
 
   evaluateNativeThemeSync(isDark) {
+    if (
+      typeof CSS !== 'undefined' &&
+      typeof CSS.supports === 'function' &&
+      !CSS.supports('color', 'color-mix(in srgb, #ffffff 50%, #000000)')
+    ) {
+      return false;
+    }
     const rawBg = this.readRootCssVar('--background');
     const rawCard = this.readRootCssVar('--onyx-raised') || this.readRootCssVar('--card');
     if (isDark ? !rawCard : !rawBg && !rawCard) return false;
@@ -1246,6 +1253,17 @@ export class HudInstance {
     if (computeContrastRatio(cardRgba, resolvedFg) < 4.0) {
       return false;
     }
+
+    const rawSecFg = this.readRootCssVar('--secondary-foreground') || this.readRootCssVar('--muted-foreground');
+    if (rawSecFg) {
+      const secRgba = parseCssColor(rawSecFg);
+      if (secRgba && secRgba.a > 0) {
+        const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
+        if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
+          return false;
+        }
+      }
+    }
     return true;
   }
 
@@ -1265,8 +1283,11 @@ export class HudInstance {
     const rootCard = this.readRootCssVar('--card');
     const rootBg = this.readRootCssVar('--background');
     const rootFg = this.readRootCssVar('--foreground');
-    const rootBorder = this.readRootCssVar('--card-border');
-    return `${bodyCls}|${htmlCls}|${bodyStyle}|${htmlStyle}|${bodyDataTheme}|${htmlDataTheme}|${sysDark}|${rootOnyxRaised}|${rootCard}|${rootBg}|${rootFg}|${rootBorder}`;
+    const rootSecFg = this.readRootCssVar('--secondary-foreground');
+    const rootMutedFg = this.readRootCssVar('--muted-foreground');
+    const rootCardBorder = this.readRootCssVar('--card-border');
+    const rootBorder = this.readRootCssVar('--border');
+    return `${bodyCls}|${htmlCls}|${bodyStyle}|${htmlStyle}|${bodyDataTheme}|${htmlDataTheme}|${sysDark}|${rootOnyxRaised}|${rootCard}|${rootBg}|${rootFg}|${rootSecFg}|${rootMutedFg}|${rootCardBorder}|${rootBorder}`;
   }
 
   syncTheme() {
@@ -1343,13 +1364,19 @@ export class HudInstance {
       }
       if (!resolvedByComputed) {
         const probeCs = this.readThemeProbeStyles();
-        const probeBg = probeCs
-          ? parseCssColor(probeCs.borderTopColor || probeCs.borderColor || probeCs.backgroundColor)
-          : null;
+        let probeBg = null;
+        if (probeCs) {
+          for (const candidate of [probeCs.borderTopColor, probeCs.borderColor, probeCs.backgroundColor]) {
+            const parsed = parseCssColor(candidate);
+            if (parsed && parsed.a >= 0.98) {
+              probeBg = parsed;
+              break;
+            }
+          }
+        }
         const rootTokenColor =
-          probeBg && probeBg.a >= 0.98
-            ? probeBg
-            : parseCssColor(this.readRootCssVar('--background') || this.readRootCssVar('--card'));
+          probeBg ||
+          parseCssColor(this.readRootCssVar('--background') || this.readRootCssVar('--card'));
         if (rootTokenColor && rootTokenColor.a >= 0.98) {
           isDark = perceivedLuminance(rootTokenColor) < 128;
           resolvedByComputed = true;
@@ -3476,7 +3503,7 @@ export class HudInstance {
       try {
         this.resizeObserver.observe(targetComposer);
         const convPane = targetComposer.closest?.(
-          '[data-testid="conversation-view"], [data-media-drop-scope="subpane"]'
+          '[data-testid="conversation-view"], [data-media-drop-scope="subpane"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-content"]'
         );
         if (convPane && convPane !== targetComposer) {
           this.resizeObserver.observe(convPane);

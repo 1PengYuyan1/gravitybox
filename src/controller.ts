@@ -1397,10 +1397,12 @@ export class Controller {
     remoteKey?: string;
     live: LiveLanguageServerStatus;
     observedAtMs?: number;
+    quotaIncluded?: boolean;
     matchAccountId?: (email: string) => string | null;
     getQuotaOverview?: (quota: QuotaData, nowMs: number) => any;
   }): boolean {
     const observedAtMs = params.observedAtMs ?? Date.now();
+    const quotaIncluded = params.quotaIncluded !== false;
     let updated = false;
     for (const entry of this.remoteSessions.values()) {
       if (entry.state === 'disconnected') continue;
@@ -1415,14 +1417,16 @@ export class Controller {
       entry.name = params.live.name ?? null;
       entry.tier = params.live.tier || '';
       entry.accountType = params.live.accountType ?? 'unknown';
-      entry.quota = params.live.quota ?? entry.quota;
-      entry.observedAt = observedAtMs;
+      if (quotaIncluded) {
+        entry.quota = mergeLiveQuotaWithSaved(entry.quota, params.live.quota, observedAtMs) ?? params.live.quota ?? entry.quota;
+        entry.observedAt = observedAtMs;
+      }
       entry.lastIdentityVerifiedAt = observedAtMs;
       entry.needsIdentityVerify = false;
       if (params.matchAccountId) {
         entry.matchedLocalAccountId = params.matchAccountId(entry.email);
       }
-      if (entry.quota && params.getQuotaOverview) {
+      if (quotaIncluded && entry.quota && params.getQuotaOverview) {
         entry.quotaOverview = params.getQuotaOverview(entry.quota, observedAtMs);
       }
       updated = true;

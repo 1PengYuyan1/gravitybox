@@ -801,4 +801,64 @@ describe('词典与指纹纯数据热同步 · dictionary-feed', { concurrency: 
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test('onApplied 失败时不落盘脏缓存且保留先前有效远端指纹，并对错误文本脱敏', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-dict-feed-atomic-'));
+    const baseDir = join(dir, 'dict');
+    const stateDir = join(dir, 'state');
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    const builtinEntries = {};
+    for (let i = 0; i < 100; i += 1) builtinEntries[`Key ${i}`] = `键值 ${i}`;
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(builtinEntries, null, 2));
+
+    const remoteEntries = { ...builtinEntries, 'New Remote Key': '远端新词条' };
+    const remoteHash = sha256Hex('atomic-rollback-bundle');
+    const server = createServer((req, res) => {
+      if (req.url === '/assets/ui-extraction-manifest.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            schema: 1,
+            versions: {
+              '99.8.0': { bundleSha256: remoteHash, verifiedAt: '2026-11-30T00:00:00Z' },
+            },
+          })
+        );
+        return;
+      }
+      if (req.url === '/dict/base.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(remoteEntries));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    try {
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        testBaseUrl: `http://127.0.0.1:${port}`,
+        onApplied: async () => {
+          throw new Error('simulated apply failure with proxy http://user:secretpass@127.0.0.1:7890');
+        },
+      });
+      await mgr.hydrateOnStartup(false);
+      const res = await mgr.syncNow({ force: true });
+      assert.equal(res.synced, false);
+      assert.equal(res.active, false);
+      assert.equal(isSupportedBundleHash('99.8.0', remoteHash), false, '应用失败必须回滚远端指纹');
+      await assert.rejects(() => readFile(mgr.cachePath, 'utf8'), '应用失败不得在磁盘留下未生效缓存');
+      assert.equal(String(res.error ?? '').includes('secretpass'), false, 'lastSyncError 必须经过凭据脱敏');
+    } finally {
+      clearRemoteBundleFingerprints();
+      await new Promise(resolve => server.close(resolve));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -26,6 +26,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      unit_dict: ${{ steps.filter.outputs.unit_dict }}
+      browser_e2e: ${{ steps.filter.outputs.browser_e2e }}
+      native_swift: ${{ steps.filter.outputs.native_swift }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -35,34 +38,66 @@ jobs:
         id: filter
         shell: bash
         run: |
+          emit_all() {
+            echo "code=$1" >> "$GITHUB_OUTPUT"
+            echo "unit_dict=$2" >> "$GITHUB_OUTPUT"
+            echo "browser_e2e=$3" >> "$GITHUB_OUTPUT"
+            echo "native_swift=$4" >> "$GITHUB_OUTPUT"
+          }
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            emit_all true true true true
             exit 0
           fi
           BASE="${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}"
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            emit_all true true true true
             exit 0
           fi
-          CHANGED=$(git diff --name-only "$BASE" HEAD)
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "${BASE}...HEAD")
+          else
+            CHANGED=$(git diff --name-only "$BASE" HEAD)
+          fi
           if [ -z "$CHANGED" ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            emit_all true true true true
             exit 0
           fi
+
+          CODE=false
+          UNIT_DICT=false
+          BROWSER_E2E=false
+          NATIVE_SWIFT=false
+
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              README.md|README.zh-CN.md|README_EN.md|CHANGELOG.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|docs/*|assets/screenshots/*|assets/model-icons/sources.json|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md)
+              README.md|README_ZH.md|README.zh-CN.md|README_EN.md|CHANGELOG.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|PROJECT.md|SECURITY.md|docs/*|assets/screenshots/*|assets/model-icons/sources.json|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|windows/*|tools/package-win.mjs|tools/gravitybox-win.nsi|tools/dev-win.mjs|tools/smoke-test-win-package.mjs|tools/install-win.ps1|tools/scoop/*|tools/update-scoop-manifest.mjs|test/windows-platform.test.mjs|.github/workflows/ci-windows.yml|.github/workflows/package-windows.yml|.github/workflows/dictionary-cdn-purge.yml|.github/workflows/pricing-watch.yml)
+                continue
+                ;;
+            esac
+
+            CODE=true
+            UNIT_DICT=true
+
+            case "$file" in
+              native/*|test/native-*.test.mjs|test/native-ui.*|tools/native-build.mjs|tools/generate-screenshots.swift|tools/package-mac.mjs|tools/smoke-test-mac-package.mjs|tools/release-control.mjs|.github/workflows/release.yml|.github/workflows/publish-release.yml)
                 ;;
               *)
-                echo "Code-affecting change detected: $file"
-                echo "code=true" >> "$GITHUB_OUTPUT"
-                exit 0
+                BROWSER_E2E=true
+                ;;
+            esac
+
+            case "$file" in
+              dict/*|ui-strings/*|assets/ui-extraction-manifest.json|runtime/*|tools/coverage-report.mjs|tools/extract-*|tools/merge-translations.mjs|tools/scan-ui.mjs|tools/setup-test-browser.mjs|test/browser.mjs|test/hud-*.test.mjs|test/dictionary-*.test.mjs|test/l10n-*.test.mjs)
+                ;;
+              *)
+                NATIVE_SWIFT=true
                 ;;
             esac
           done <<< "$CHANGED"
-          echo "Docs/assets-only change detected; skipping code & E2E jobs."
-          echo "code=false" >> "$GITHUB_OUTPUT"
+
+          echo "Scope classification -> code=$CODE unit_dict=$UNIT_DICT browser_e2e=$BROWSER_E2E native_swift=$NATIVE_SWIFT"
+          emit_all "$CODE" "$UNIT_DICT" "$BROWSER_E2E" "$NATIVE_SWIFT"
 
   docs-check:
     name: Docs & Markdown Links
@@ -77,7 +112,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Source Docs Consistency Check
         run: node tools/check-docs.mjs --source-only
@@ -85,12 +120,15 @@ jobs:
       - name: Privacy Gate
         run: node tools/check-privacy.mjs
 
+      - name: Release & Workflow Security Contracts
+        run: node --test test/release-contracts.test.mjs
+
       - name: Verify Markdown Local Media Links
         run: |
           node -e "
             const fs = require('node:fs');
             const path = require('node:path');
-            for (const doc of ['README.md', 'README.zh-CN.md', 'README_EN.md']) {
+            for (const doc of ['README.md', 'README_ZH.md', 'README.zh-CN.md', 'README_EN.md']) {
               if (!fs.existsSync(doc)) continue;
               const text = fs.readFileSync(doc, 'utf8');
               for (const m of text.matchAll(/(?:src=|srcset=|!\[[^\]]*\]\()([\"']?)(?:\.\/)?(assets\/[^\"')\s>#]+)/g)) {
@@ -107,7 +145,7 @@ jobs:
   unit-and-dict:
     name: Unit Tests & Dictionary Gates
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.unit_dict == 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -119,7 +157,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Check Development Environment (Node & Dictionaries)
         run: node tools/doctor.mjs --skip-native
@@ -128,10 +166,12 @@ jobs:
         run: npm run build
 
       - name: Fast Unit & Integration Tests
+        env:
+          GRAVITYBOX_SKIP_REPO_PRIVACY_TEST: '1'
         run: node tools/run-tests.mjs --fast
 
       - name: Supported Dictionary Gates
-        run: node tools/verify.mjs --dict-only --no-vendor
+        run: node tools/verify.mjs --dict-only --no-vendor --skip-build --skip-privacy
 
       - name: Upload Dictionary Gate Reports on Failure
         if: failure()
@@ -144,7 +184,7 @@ jobs:
   browser-e2e:
     name: Browser CDP E2E
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.browser_e2e == 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -156,7 +196,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Build TypeScript & Runtime
         run: npm run build
@@ -184,7 +224,7 @@ jobs:
   native-swift:
     name: Native Swift Compile & Tests
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.native_swift == 'true'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -196,7 +236,7 @@ jobs:
           cache: 'npm'
 
       - name: Install Dependencies
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Check Development Environment
         run: node tools/doctor.mjs
@@ -204,10 +244,45 @@ jobs:
       - name: Native UI Harness Typecheck
         run: node tools/native-build.mjs --typecheck --ui-test
 
+      - name: Cache Verified Native Swift Binary
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            .cache/GravityBox-native-verified
+            .cache/GravityBox-native-verified.meta.json
+          key: ${{ runner.os }}-${{ runner.arch }}-swift-verified-${{ hashFiles('native/*.swift', 'tools/native-build.mjs', 'tools/native-target.mjs') }}
+
       - name: Release-Mode Swift (-O) Build Check
         run: |
           mkdir -p .cache
-          node -e "import('./tools/native-build.mjs').then(async m => { const { execFileSync } = await import('node:child_process'); execFileSync('/usr/bin/swiftc', await m.nativeBuildArgs(process.cwd(), '.cache/GravityBox-native-verified'), { stdio: 'inherit', maxBuffer: 4e6 }); })"
+          node --input-type=module -e "
+            import { createHash } from 'node:crypto';
+            import { existsSync } from 'node:fs';
+            import { readFile, writeFile } from 'node:fs/promises';
+            import { execFileSync } from 'node:child_process';
+            import { computeSwiftInputsDigest, nativeBuildArgs } from './tools/native-build.mjs';
+
+            const binPath = '.cache/GravityBox-native-verified';
+            const metaPath = '.cache/GravityBox-native-verified.meta.json';
+            const digest = await computeSwiftInputsDigest(process.cwd());
+            let hit = false;
+            if (existsSync(binPath) && existsSync(metaPath)) {
+              try {
+                const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+                if (meta?.swiftInputsDigest === digest && typeof meta?.binarySha256 === 'string') {
+                  const actualSha = createHash('sha256').update(await readFile(binPath)).digest('hex');
+                  hit = actualSha === meta.binarySha256;
+                }
+              } catch { hit = false; }
+            }
+            if (hit) {
+              console.log('Release Swift (-O) cache hit (digest ' + digest.slice(0, 12) + '...), skipping full recompile.');
+            } else {
+              execFileSync('/usr/bin/swiftc', await nativeBuildArgs(process.cwd(), binPath), { stdio: 'inherit', maxBuffer: 4e6 });
+              const binarySha256 = createHash('sha256').update(await readFile(binPath)).digest('hex');
+              await writeFile(metaPath, JSON.stringify({ swiftInputsDigest: digest, binarySha256, at: new Date().toISOString() }, null, 2) + '\n');
+            }
+          "
 
       - name: Native Swift Unit Tests
         run: node tools/run-tests.mjs --native
@@ -225,12 +300,14 @@ jobs:
             echo "Changes/Docs check did not succeed: changes=${{ needs.changes.result }}, docs-check=${{ needs.docs-check.result }}"
             exit 1
           fi
-          if [ "${{ needs.changes.outputs.code }}" = "true" ]; then
-            for res in "${{ needs.unit-and-dict.result }}" "${{ needs.browser-e2e.result }}" "${{ needs.native-swift.result }}"; do
-              if [ "$res" != "success" ]; then
-                echo "Code verification job failed or skipped: $res"
-                exit 1
-              fi
-            done
-          fi
-          echo "All CI gates passed (code=${{ needs.changes.outputs.code }})."
+          check_required() {
+            local name="$1" enabled="$2" res="$3"
+            if [ "$enabled" = "true" ] && [ "$res" != "success" ]; then
+              echo "Required job '$name' did not succeed (result=$res)"
+              exit 1
+            fi
+          }
+          check_required "unit-and-dict" "${{ needs.changes.outputs.unit_dict }}" "${{ needs.unit-and-dict.result }}"
+          check_required "browser-e2e" "${{ needs.changes.outputs.browser_e2e }}" "${{ needs.browser-e2e.result }}"
+          check_required "native-swift" "${{ needs.changes.outputs.native_swift }}" "${{ needs.native-swift.result }}"
+          echo "All CI gates passed (unit_dict=${{ needs.changes.outputs.unit_dict }}, browser_e2e=${{ needs.changes.outputs.browser_e2e }}, native_swift=${{ needs.changes.outputs.native_swift }})."

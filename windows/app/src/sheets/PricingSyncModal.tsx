@@ -7,7 +7,7 @@ import type { PricingPayload } from '../lib/types';
 
 function fmtRate(val: number | undefined): string {
   if (val === undefined || !Number.isFinite(val)) return '$0.00';
-  const s = val.toFixed(4).replace(/0+$/, '');
+  const s = val.toFixed(4).replace(/\.?0+$/, '');
   const parts = s.split('.');
   if (parts.length === 1) return `$${parts[0]}.00`;
   if (parts[1].length === 1) return `$${parts[0]}.${parts[1]}0`;

@@ -6,16 +6,26 @@
 
 ## [Unreleased]
 
-## [1.3.0] - 2026-11-26
+## [1.3.0] - 2026-11-30
 
 ### Added
 - **用量分析深度增强（Issue `#35`，致谢 `@Agonie0v0` 提议并贡献后端参考实现，macOS / Windows 双端同步上线）**：
-  - **流式输出速率（`tok/s`）**：在用量页「请求与缓存」卡片底部展示近 10 条有效流式响应的中位数输出速度（保留 1 位小数，历史无耗时样本时优雅显示 `--`），并在模型列表与请求明细中对有样本记录附带速率标注。
-  - **思考强度分档拆解与环图联动**：保留总览页、菜单栏与托盘按基座模型折叠的清爽视图；用量页默认保持合并变体，并在模型分布标题旁新增轻量「合并变体 / 按思考档细分」分段切换（当前周期无思考档变体时自动隐藏）。切换后同步重绘费用环图与模型列表，思考强度胶囊徽章及请求明细统一保留原样英文级别标识（`Minimal` / `Extra Low` / `Low` / `Medium` / `High` / `XHigh` / `Max` / `Thinking`）。
-  - **自定义日期区间与明细只读继承**：时间范围栏新增「自定义」，仅在选中时于筛选栏下方展开起止日期控件并默认预填最近 7 天（非法逆序区间拦截请求并内联提示）；单日查询展示 24 小时柱状图，跨日查询展示完整按日趋势图（上限 3660 天，带 8 组 LRU 缓存）；打开请求明细弹窗时自动以只读徽章继承外层自定义日期区间。
+  - **区间加权输出速率（`tok/s`）**：基于所选时间区间内全部有效流式样本（`output_tokens >= 10` 且 `streaming_duration_seconds >= 0.1s`）计算 `总输出 Token / 总流式耗时` 加权吞吐（保留 1 位小数，历史无耗时样本时优雅显示 `--`；高量级请求/样本/环图中心金额支持紧凑单位展示，悬停与辅助功能保留精确值），随时间范围动态更新并在模型列表与请求明细中附带速率标注（`src/usage-speed.ts`）。
+  - **「按模型｜按思考档」吸顶切换与环图联动**：总览、菜单栏与托盘保持按基座模型折叠；用量页吸顶上下文栏新增「按模型｜按思考档」分段切换（当前周期无思考档变体时自动隐藏），同步重绘「API 费用估算」环图与「模型用量」列表，思考档位原样保留英文徽章（`Minimal` / `Extra Low` / `Low` / `Medium` / `High` / `XHigh` / `Max` / `Thinking`），思考强度后缀正则统一收敛至 `src/model-identity.ts` 单一事实源。
+  - **自定义日期区间与长周期自适应分桶**：新增「自定义」时间范围与双端 Apple 风格日历选择器（macOS `DesignDatePicker` / Windows `DatePicker`，默认预填最近 7 天，非法逆序区间内联拦截，上限 3660 天，带 8 组 LRU 缓存）；打开请求明细弹窗时自动以只读徽章继承外层自定义日期区间；趋势图按跨度自适应分桶（单日 24h、2–60 天按日、61–270 天按 ISO 周、>270 天按月）。
+- **纯数据词典与版本指纹热同步（默认关闭）**：新增 `src/dictionary-feed.ts` 与设置页「刷新与同步」分组下「自动同步汉化词典」开关，仅从官方仓公开只读路径（`raw.githubusercontent.com` / `cdn.jsdelivr.net` / `api.github.com`）拉取纯数据词典与清单，严禁下发可执行代码，内置 `ETag`、体积/条数/保留率/脚本与 Bidi 字符安全校验及 `dictionary-cdn-purge.yml` 缓存自动刷新。
+- **自适应主题 Telemetry HUD**：HUD 卡片动态跟随 Antigravity 原生浅色/深色主题 Token；浅色卡片采用 `90% --background + 10% --onyx-raised` 混合以保留 Solarized / Everforest / Gruvbox / Catppuccin 等原生浅色画布色相，防范深浅切换瞬态污染。
+- **Antigravity `2.35.2` / `2.36.0` 官方词典适配与扩展缓存**：登记并验证 `2.35.2`、`2.36.0` 官方指纹与词典（覆盖 `2.23.0`～`2.36.0`），新增 `/feeds` 路由与动态模板、`2.36.0` 浮动输入宿主（`aux-pane-floating-composer`）隔离及 Issue `#38` 全局实体/用户内容防误译保护；无损缓存清理白名单新增 `GPUPersistentCache`。
+- **跨平台便捷安装与分发模板**：新增 macOS Apple Silicon Homebrew Cask 模板、自动更新校验脚本与同步工作流草案（`tools/homebrew/`、`tools/update-homebrew-cask.mjs`），以及 Windows x64 强制校验官方来源与 `.sha256` 的 PowerShell 一键安全安装命令/脚本（`tools/install-win.ps1`）与 Scoop manifest 模板/生成器（`tools/scoop/`、`tools/update-scoop-manifest.mjs`，严格隔离于 macOS `sourceDigest` 之外）。
 
 ### Changed
-- **双端验证范围**：macOS 端已完成全量自动化与离屏 UI 回归验证；Windows x64 桌面端已完成 TypeScript 与 Vite 打包校验，待云端 CI 构建与社区真机验收。
+- **彻底退役云端直连配额接口与「仅手动」零后台刷新**：移除 `src/account-cloud.ts` 对 `cloudcode-pa.googleapis.com` / `v1internal:*` 的直连配额调用与备用账号临期补刷，配额完全收敛为仅从运行中的本机或 SSH 官方 `language_server` 进程实时读取；保留 6 档刷新间隔（仅手动 / 5 / 10 / 15 / 30 / 60 分钟），选择「仅手动」时后端定时器、SSH 重探测及双端过期待刷钩子全部静音，实现真正零后台定时刷新。
+- **CI 分域路由、打包后实运行冒烟与门禁加固**：优化 `.github/workflows/ci.yml` 按变更范围路由并缓存 Swift `-O` 产物，补齐 `ci-windows.yml` 路径隔离；在 `release.yml` 与 `package-windows.yml` 接入打包后实运行冒烟测试（`tools/smoke-test-mac-package.mjs` / `tools/smoke-test-win-package.mjs`）并在 `package.json` 暴露 `smoke:mac` / `smoke:win`；扩展 `tools/check-docs.mjs` 同步校验 `AGENTS.md` 版本上限与 Windows 5 处清单版本一致性。
+- **双端验证范围**：macOS 端已完成全量自动化、离屏 UI 与打包冒烟验证；Windows x64 桌面端已完成 TypeScript/Vite 构建、云端 CI 契约与冒烟测试集成，待云端打包与社区真机验收。
+
+### Fixed
+- **后端生命周期、隐私与双端一致性加固**：加固后端优雅退出、SQLite 池/账本清理、UTF-8 CLI 解码、`.rel-*` 锁清理、付费订阅等级防瞬态降级 `FREE` 及跨端 `assets/i18n/` 键引用门禁；修复 macOS 单行模型折叠、图标匹配、同步/代理副标题隐私脱敏与自定义导出文件名，以及 Windows 自动刷新静音模式、在线 SSH 配额融合、日历跨月步进与 Win32 原生语言探测。
+- **运行时与 HUD 深度加固（`HR-01`–`HR-14`）**：强化实体名嵌套节点与用户内容链接保护、开放 ShadowRoot 穿透限宽、捕获阶段宿主滚动重定位、`performance.now()` 单调计时、隐藏子标签隔离、`swarm_wait` 排除、部分远端 RPC 失败/截断子轨迹防缓存投毒与 `metricsSequence` 单调提交。
 
 ## [1.2.2] - 2026-11-25
 

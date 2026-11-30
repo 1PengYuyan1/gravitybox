@@ -9,7 +9,7 @@ import {
   setRemoteBundleFingerprints,
 } from './bundle.js';
 import { validateEntries } from './dictionary.js';
-import { atomicJson, readOptionalJson } from './files.js';
+import { atomicJson, readOptionalJson, sanitizeError } from './files.js';
 import { bt } from './i18n.js';
 import { isOwnedByCurrentUser, safeOpenFlagsNoFollow } from './platform/index.js';
 import { resolveOutboundFetch } from './proxy.js';
@@ -483,6 +483,7 @@ export class DictionaryFeedManager {
   private builtinEntryCount = 0;
   private builtinLatestVersion = getLatestSupportedBundleVersion();
   private syncInFlight: Promise<DictionarySyncCheckResult> | null = null;
+  private opChain: Promise<void> = Promise.resolve();
 
   constructor(options: {
     stateDir: string;
@@ -753,9 +754,18 @@ export class DictionaryFeedManager {
     };
   }
 
+  private enqueueOperation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.opChain.catch(() => {}).then(fn);
+    this.opChain = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
   async syncNow(options: { force?: boolean } = {}): Promise<DictionarySyncCheckResult> {
     if (this.syncInFlight) return this.syncInFlight;
-    const run = this.executeSyncNow(options).finally(() => {
+    const run = this.enqueueOperation(() => this.executeSyncNow(options)).finally(() => {
       if (this.syncInFlight === run) {
         this.syncInFlight = null;
       }
@@ -941,14 +951,21 @@ export class DictionaryFeedManager {
                 bundles: manifestMeta.remoteOnlyBundles,
                 entries,
               };
-              await atomicJson(this.cachePath, cacheDoc);
+              const prevRemoteBundles = this.sanitizeCachedRemoteBundles(
+                existingCache?.bundles ?? (this.active ? this.lastSyncedBundles : null),
+              );
               setRemoteBundleFingerprints(manifestMeta.remoteOnlyBundles);
               try {
                 await this.onApplied(entries);
               } catch (error) {
-                clearRemoteBundleFingerprints();
+                if (Object.keys(prevRemoteBundles).length > 0) {
+                  setRemoteBundleFingerprints(prevRemoteBundles);
+                } else {
+                  clearRemoteBundleFingerprints();
+                }
                 throw error;
               }
+              await atomicJson(this.cachePath, cacheDoc);
             }
             this.active = true;
             this.lastSyncedBundles = manifestMeta.remoteOnlyBundles;
@@ -1046,7 +1063,7 @@ export class DictionaryFeedManager {
     this.lastCheckAt = now;
     this.lastSyncSuccess = false;
     this.lastCheckSuccess = false;
-    this.lastSyncError = (lastError as Error)?.message ?? String(lastError);
+    this.lastSyncError = sanitizeError((lastError as Error)?.message ?? String(lastError));
     await this.persistSyncState();
 
     const status = this.getStatus();
@@ -1062,25 +1079,24 @@ export class DictionaryFeedManager {
   }
 
   async clearRemoteCache(): Promise<DictionarySyncStatus> {
-    if (this.syncInFlight) {
-      await this.syncInFlight.catch(() => {});
-    }
-    const baseline = await this.readBuiltinBaseline();
-    await unlink(this.cachePath).catch(err => {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return this.enqueueOperation(async () => {
+      const baseline = await this.readBuiltinBaseline();
+      await unlink(this.cachePath).catch(err => {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      });
+      clearRemoteBundleFingerprints();
+      this.active = false;
+      this.lastSyncedBundles = Object.create(null);
+      this.lastSyncedManifestVersion = baseline.latestVersion;
+      this.lastSyncedManifestSha256 = '';
+      this.lastSyncedManifestEtag = '';
+      this.lastSyncedBaseSha256 = baseline.sha256;
+      this.lastSyncedBaseEtag = '';
+      this.lastSyncedEntryCount = baseline.entryCount;
+      this.lastSyncError = null;
+      await this.onApplied(null);
+      await this.persistSyncState();
+      return this.getStatus();
     });
-    clearRemoteBundleFingerprints();
-    this.active = false;
-    this.lastSyncedBundles = Object.create(null);
-    this.lastSyncedManifestVersion = baseline.latestVersion;
-    this.lastSyncedManifestSha256 = '';
-    this.lastSyncedManifestEtag = '';
-    this.lastSyncedBaseSha256 = baseline.sha256;
-    this.lastSyncedBaseEtag = '';
-    this.lastSyncedEntryCount = baseline.entryCount;
-    this.lastSyncError = null;
-    await this.onApplied(null);
-    await this.persistSyncState();
-    return this.getStatus();
   }
 }

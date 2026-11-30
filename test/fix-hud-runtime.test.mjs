@@ -800,6 +800,140 @@ describe('HR-04 & HR-12 & HR-14: 多标签子分栏隔离、热升级签名、HU
     }
   });
 
+  it('2.36.0: 辅助分栏悬浮输入框隔离与 subagent-tab-content 子分栏识别', () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const doc = makeFakeDom();
+    const fakeWin = {
+      innerWidth: 1200,
+      innerHeight: 800,
+      location: { pathname: '/c/99999999-9999-9999-9999-999999999999', search: '' },
+      getComputedStyle: (el) => ({
+        display: el.style?.display || 'block',
+        visibility: el.style?.visibility || 'visible',
+        opacity: '1',
+      }),
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    globalThis.document = doc;
+    globalThis.window = fakeWin;
+    try {
+      // 1. 仅存在 aux-pane-floating-composer（折叠胶囊与展开态），无 conversation-view：绝不挂载 HUD
+      const floatingHost = doc.createElement('div');
+      floatingHost.setAttribute('data-testid', 'aux-pane-floating-composer-host');
+      const collapsedFloating = doc.createElement('div');
+      collapsedFloating.setAttribute('data-testid', 'aux-pane-floating-composer');
+      collapsedFloating.setAttribute('data-mode', 'collapsed');
+      collapsedFloating.className = 'agy-floating-composer-pill surface-composer';
+      const expandedFloating = doc.createElement('div');
+      expandedFloating.setAttribute('data-testid', 'aux-pane-floating-composer');
+      expandedFloating.setAttribute('data-mode', 'expanded');
+      const expandedBox = doc.createElement('div');
+      expandedBox.setAttribute('data-testid', 'agent-input-box');
+      const expandedSurface = doc.createElement('div');
+      expandedSurface.className = 'surface-composer';
+      expandedBox.appendChild(expandedSurface);
+      expandedFloating.appendChild(expandedBox);
+      floatingHost.appendChild(collapsedFloating);
+      floatingHost.appendChild(expandedFloating);
+      doc.body.appendChild(floatingHost);
+
+      const manager = new AntigravityHudManager();
+      manager.reconcileMounts();
+      assert.equal(manager.instances.size, 0, '独立悬浮输入框绝不得触发 standaloneBoxes 挂载 HUD');
+      assert.equal(manager.resolveComposerElement(collapsedFloating), null);
+      assert.equal(manager.resolveComposerElement(expandedFloating), null);
+      floatingHost.remove();
+
+      // 2. conversation-view 前置嵌套 subagent-tab-content 与 floating-composer 时，主栏须跳过它们准确命中主输入框
+      const convView = doc.createElement('div');
+      convView.setAttribute('data-testid', 'conversation-view');
+      convView.setAttribute('data-cascade-id', '11111111-1111-1111-1111-111111111111');
+
+      const nestedSubContent = doc.createElement('div');
+      nestedSubContent.setAttribute('data-testid', 'subagent-tab-content');
+      const nestedSubComposer = doc.createElement('div');
+      nestedSubComposer.className = 'surface-composer';
+      nestedSubContent.appendChild(nestedSubComposer);
+      convView.appendChild(nestedSubContent);
+
+      const nestedFloatHost = doc.createElement('div');
+      nestedFloatHost.setAttribute('data-testid', 'aux-pane-floating-composer-host');
+      const nestedFloatComposer = doc.createElement('div');
+      nestedFloatComposer.setAttribute('data-testid', 'aux-pane-floating-composer');
+      nestedFloatComposer.setAttribute('data-mode', 'collapsed');
+      nestedFloatComposer.className = 'surface-composer';
+      nestedFloatHost.appendChild(nestedFloatComposer);
+      convView.appendChild(nestedFloatHost);
+
+      const mainBox = doc.createElement('div');
+      mainBox.setAttribute('data-testid', 'agent-input-box');
+      const mainComposer = doc.createElement('div');
+      mainComposer.className = 'surface-composer';
+      mainBox.appendChild(mainComposer);
+      convView.appendChild(mainBox);
+      doc.body.appendChild(convView);
+
+      assert.equal(
+        manager.resolveComposerElement(convView),
+        mainComposer,
+        '主栏 resolveComposerElement 必须跳过 subagent-tab-content 与 floating-composer 命中主输入框'
+      );
+
+      // 2b. 悬浮输入框内的模型触发按钮与流式停止按钮不得污染主栏 pickNonNested / resolveActiveModel / resolveActivityPhase
+      const floatModelBtn = doc.createElement('button');
+      floatModelBtn.setAttribute('data-testid', 'model-selector-trigger');
+      floatModelBtn.setAttribute('data-model-id', 'gemini-floating-wrong');
+      floatModelBtn.textContent = 'Gemini Floating Wrong';
+      const floatCancelBtn = doc.createElement('button');
+      floatCancelBtn.setAttribute('data-testid', 'input-cancel-button');
+      nestedFloatComposer.appendChild(floatModelBtn);
+      nestedFloatComposer.appendChild(floatCancelBtn);
+
+      const mainModelBtn = doc.createElement('button');
+      mainModelBtn.setAttribute('data-testid', 'model-selector-trigger');
+      mainModelBtn.setAttribute('data-model-id', 'claude-opus-4-6');
+      mainModelBtn.textContent = 'Claude Opus 4.6';
+      mainComposer.appendChild(mainModelBtn);
+
+      assert.equal(
+        manager.pickNonNested(convView, '[data-testid="model-selector-trigger"]'),
+        mainModelBtn,
+        'pickNonNested 必须跳过 aux-pane-floating-composer 内的节点'
+      );
+      assert.equal(
+        manager.resolveActiveModel(convView, 1),
+        'claude-opus-4-6',
+        'resolveActiveModel 必须忽略悬浮输入框内的模型按钮'
+      );
+      assert.equal(
+        manager.resolveActivityPhase(convView, { composer: mainComposer }),
+        'idle',
+        'resolveActivityPhase 必须忽略悬浮输入框内的 input-cancel-button 流式信号'
+      );
+
+      // 3. subagent-tab-content 作为子分栏时须正确识别为 subagent 且隔离 URL 主会话 UUID
+      const standaloneSubContent = doc.createElement('div');
+      standaloneSubContent.setAttribute('data-testid', 'subagent-tab-content');
+      const ctx = manager.inferPaneContext(standaloneSubContent);
+      assert.equal(ctx.paneKind, 'subagent');
+      assert.equal(ctx.isSubpane, true);
+      assert.equal(ctx.isSubagentPane, true);
+      assert.equal(
+        manager.resolveConversationId(standaloneSubContent, null, 1),
+        'default',
+        'subagent-tab-content 不得回退读取 URL 中的主会话 UUID'
+      );
+
+      manager.dispose();
+    } finally {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
+
   it('HR-12: buildSig 纳入 boot.runtimeId 触发热升级替换；HUD-only 桩标记 hudOnly 并在 translationEnabled=true 重注入时被替换', () => {
     const engineCode = readFileSync(new URL('../dist/engine.js', import.meta.url), 'utf8');
     const doc = makeFakeDom();

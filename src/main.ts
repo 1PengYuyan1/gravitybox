@@ -1154,8 +1154,11 @@ async function run() {
     },
     resolveMatchedLocalAccountId: matchCachedAccountId,
     getBillingPrices: () => usageManager.getBillingPricingTable(),
+    // 远端配额刷新统一交由首次探测、按配置周期的 maybeScheduleAutoQuotaRefresh 及手动刷新负责，
+    // 避免每 45 秒一次的用量同步身份复核绕过刷新周期或在「仅手动」模式下后台拉取配额。
+    includeQuotaInIdentityProbe: false,
     onIdentityObserved: info => {
-      if (info.live.quota?.models?.length) {
+      if (info.quotaIncluded !== false && info.live.quota?.models?.length) {
         registerObservedModelsFromSource(info.live.quota.models);
       }
       controller.applyObservedRemoteIdentity({
@@ -1163,6 +1166,7 @@ async function run() {
         remoteKey: info.remoteKey,
         live: info.live,
         observedAtMs: info.observedAtMs,
+        quotaIncluded: info.quotaIncluded,
         matchAccountId: matchCachedAccountId,
         getQuotaOverview: (quota, nowMs) => accountsManager.getAccountQuotaOverview({ quota }, { nowMs }),
       });
@@ -2788,6 +2792,8 @@ async function run() {
     await tasksHandle?.stop().catch(() => {});
     try { storeHandle?.close(); } catch {}
     await controllerHandle?.stop().catch(() => {});
+    await usageManager.shutdown().catch(() => {});
+    await closeSqliteReadPool().catch(() => {});
     await liveSnapshotWriteChain.catch(() => {});
     if (cleanupIpcHandle) {
       await cleanupIpcHandle().catch(() => {});

@@ -28,7 +28,10 @@ const NON_RUNNING_AGENT_DOT_STATE_RE =
   /^(?:idle|done|completed|paused|stopped|error|failed|canceled|cancelled|killed|inactive|none|false|0|waiting|standing[\s_-]*by|blocked|needs[\s_-]*(?:you|attention|approval|input))$/i;
 
 const NESTED_SUBPANE_SELECTOR =
-  '[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]';
+  '[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]';
+
+const FLOATING_COMPOSER_SELECTOR =
+  '[data-testid="aux-pane-floating-composer"], [data-testid="aux-pane-floating-composer-host"]';
 
 const SIDE_QUESTION_HEADER_BUTTON_TESTIDS = new Set([
   'side-question-tab-stop',
@@ -37,7 +40,7 @@ const SIDE_QUESTION_HEADER_BUTTON_TESTIDS = new Set([
 ]);
 
 const URGENT_CHILD_MUTATION_SELECTOR =
-  'button, [role="button"], .surface-composer, .model-selector, [data-testid="agent-input-box"], [data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-media-drop-scope="subpane"], [data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-testid="ephemeral-tool-status"], [data-testid="idle-status-text"], [data-testid="model-selector-trigger"], [data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"], [data-testid="browser-subagent-thinking"], [data-cascade-id], [data-conversation-id], [data-subagent-id]';
+  'button, [role="button"], .surface-composer, .model-selector, [data-testid="agent-input-box"], [data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"], [data-media-drop-scope="subpane"], [data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-testid="ephemeral-tool-status"], [data-testid="idle-status-text"], [data-testid="model-selector-trigger"], [data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"], [data-testid="browser-subagent-thinking"], [data-cascade-id], [data-conversation-id], [data-subagent-id]';
 
 const URGENT_TARGET_ANCESTOR_SELECTOR =
   '.surface-composer, .model-selector, [data-testid="agent-input-box"], [data-testid="model-selector-trigger"], [data-testid="idle-status-text"], [data-testid="ephemeral-tool-status"], [data-testid="agent-loading"]';
@@ -475,7 +478,9 @@ export class AntigravityHudManager {
       if (found.length > 0) {
         views = found;
       } else {
-        const standaloneBoxes = [...document.querySelectorAll('[data-testid="agent-input-box"]')];
+        const standaloneBoxes = [...document.querySelectorAll('[data-testid="agent-input-box"]')].filter(
+          (box) => !this.isInsideFloatingComposer(box)
+        );
         if (standaloneBoxes.length > 0) {
           views = standaloneBoxes.map((box) => box.parentElement || box);
         }
@@ -520,6 +525,8 @@ export class AntigravityHudManager {
           ? 'subagent'
           : viewTestId === 'side-question-tab-content'
           ? 'btw'
+          : viewTestId === 'subagent-tab-content'
+          ? 'subagent'
           : view?.getAttribute?.('data-media-drop-scope') === 'subpane'
           ? 'subagent'
           : 'main';
@@ -730,6 +737,11 @@ export class AntigravityHudManager {
     return Boolean(nested && nested !== view);
   }
 
+  isInsideFloatingComposer(node) {
+    if (!node || typeof node.closest !== 'function') return false;
+    return Boolean(node.closest(FLOATING_COMPOSER_SELECTOR));
+  }
+
   inferPaneContext(view, options = {}) {
     const viewTestId = view?.getAttribute?.('data-testid');
     const needsSubTabProbe =
@@ -768,6 +780,8 @@ export class AntigravityHudManager {
         ? activeSubTabKind
         : viewTestId === 'side-question-tab-content'
         ? 'btw'
+        : viewTestId === 'subagent-tab-content'
+        ? 'subagent'
         : view?.getAttribute?.('data-media-drop-scope') === 'subpane'
         ? 'subagent'
         : options?.isSubpane
@@ -784,16 +798,33 @@ export class AntigravityHudManager {
     if (!view || typeof view.querySelector !== 'function') return null;
     const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
     if (!isMainConv) {
-      return this.findVisibleOrFirst(view, selector);
+      if (typeof view.querySelectorAll !== 'function') {
+        const single = view.querySelector(selector);
+        return single && !this.isInsideFloatingComposer(single) ? single : null;
+      }
+      const matches = view.querySelectorAll(selector);
+      if (!matches) return null;
+      const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
+      let firstEligible = null;
+      for (const el of list) {
+        if (!el || this.isInsideFloatingComposer(el)) continue;
+        if (!firstEligible) firstEligible = el;
+        if (this.isNodeVisibleInDom(el, view)) return el;
+      }
+      return firstEligible;
     }
     if (typeof view.querySelectorAll !== 'function') {
-      return view.querySelector(selector);
+      const single = view.querySelector(selector);
+      return single && !this.isInsideFloatingComposer(single) ? single : null;
     }
     const matches = view.querySelectorAll(selector);
     if (!matches) return null;
-    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : [];
+    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
     for (const el of list) {
-      if (!this.isInsideNestedSubpane(view, el)) return el;
+      if (!el) continue;
+      if (this.isInsideNestedSubpane(view, el)) continue;
+      if (this.isInsideFloatingComposer(el)) continue;
+      return el;
     }
     return null;
   }
@@ -845,14 +876,37 @@ export class AntigravityHudManager {
     return [...ids];
   }
 
+  pickComposerCandidate(view, selector) {
+    if (!view || typeof view.querySelector !== 'function') return null;
+    const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
+    if (typeof view.querySelectorAll !== 'function') {
+      const el = view.querySelector(selector);
+      if (!el || this.isInsideFloatingComposer(el)) return null;
+      if (isMainConv && this.isInsideNestedSubpane(view, el)) return null;
+      return el;
+    }
+    const matches = view.querySelectorAll(selector);
+    if (!matches) return null;
+    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
+    let firstAllowed = null;
+    for (const el of list) {
+      if (!el || this.isInsideFloatingComposer(el)) continue;
+      if (isMainConv && this.isInsideNestedSubpane(view, el)) continue;
+      if (isMainConv) return el;
+      if (!firstAllowed) firstAllowed = el;
+      if (this.isNodeVisibleInDom(el, view)) return el;
+    }
+    return firstAllowed;
+  }
+
   resolveComposerElement(view) {
     if (!view || typeof view.querySelector !== 'function') return null;
     return (
-      this.pickNonNested(view, '[data-testid="agent-input-box"] > .surface-composer') ||
-      this.pickNonNested(view, '[data-testid="agent-input-box"] .surface-composer') ||
-      this.pickNonNested(view, '.surface-composer') ||
-      this.pickNonNested(view, '[data-testid="agent-input-box"]') ||
-      (view.matches?.('[data-testid="agent-input-box"]') ? view : null)
+      this.pickComposerCandidate(view, '[data-testid="agent-input-box"] > .surface-composer') ||
+      this.pickComposerCandidate(view, '[data-testid="agent-input-box"] .surface-composer') ||
+      this.pickComposerCandidate(view, '.surface-composer') ||
+      this.pickComposerCandidate(view, '[data-testid="agent-input-box"]') ||
+      (!this.isInsideFloatingComposer(view) && view.matches?.('[data-testid="agent-input-box"]') ? view : null)
     );
   }
 
@@ -870,6 +924,7 @@ export class AntigravityHudManager {
       : Boolean(
           view?.getAttribute?.('data-media-drop-scope') === 'subpane' ||
           viewTestId === 'subagent-tab-conversation' ||
+          viewTestId === 'subagent-tab-content' ||
           viewTestId === 'side-question-tab-conversation' ||
           viewTestId === 'side-question-tab-content' ||
           (viewTestId !== 'conversation-view' &&
@@ -964,7 +1019,7 @@ export class AntigravityHudManager {
           typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
         for (const el of list) {
           if (!el) continue;
-          if (typeof el.closest === 'function' && el.closest(NESTED_SUBPANE_SELECTOR)) continue;
+          if (typeof el.closest === 'function' && (el.closest(NESTED_SUBPANE_SELECTOR) || el.closest(FLOATING_COMPOSER_SELECTOR))) continue;
           return el;
         }
         return null;
@@ -974,7 +1029,7 @@ export class AntigravityHudManager {
       typeof document.querySelector === 'function'
         ? document.querySelector(GLOBAL_MODEL_TRIGGER_SELECTOR)
         : null;
-    if (fallback && typeof fallback.closest === 'function' && fallback.closest(NESTED_SUBPANE_SELECTOR)) {
+    if (fallback && typeof fallback.closest === 'function' && (fallback.closest(NESTED_SUBPANE_SELECTOR) || fallback.closest(FLOATING_COMPOSER_SELECTOR))) {
       return null;
     }
     return fallback;
@@ -1042,6 +1097,7 @@ export class AntigravityHudManager {
         buttons.forEach((btn) => {
           if (matchedModel) return;
           if (isMainConv && this.isInsideNestedSubpane(view, btn)) return;
+          if (this.isInsideFloatingComposer(btn)) return;
           if (
             typeof btn?.closest === 'function' &&
             btn.closest('[data-testid*="attachment"], [data-testid*="file-chip"], [data-testid*="context-chip"]')
@@ -1317,6 +1373,7 @@ export class AntigravityHudManager {
     if (foregroundTurnNodes.length > 0) {
       foregroundTurnNodes.forEach((node) => {
         if (hasForegroundTurn) return;
+        if (this.isInsideFloatingComposer(node)) return;
         const nodeTestId = node.getAttribute?.('data-testid') || '';
         if (!isSubpane) {
           if (this.isInsideNestedSubpane(view, node)) return;

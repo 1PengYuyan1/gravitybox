@@ -88,6 +88,18 @@ test('Issue #38 DOM 保护契约：核心数据域锚点在最新官方 bundle �
     'side-question-row',
     'overview-decorator-row',
     'browser-subagent-row',
+    'aux-pane-floating-composer-trigger',
+    'feed-card-latest-reply',
+    'feed-card-now-doing',
+    'feed-card-blocker',
+    'feed-details-plan-content',
+    'agent-remote-session-search-result',
+    'session-ref-snippet',
+    'session-ref-title',
+    'session-speaker-label',
+    'credential-host-chips',
+    'chat-mention-chip',
+    'subagent-tab-content',
   ];
   for (const marker of requiredBundleMarkers) {
     assert.ok(
@@ -149,4 +161,20 @@ test('Issue #38 标识符大小写防线：纯小写单英文标识符禁止折�
   // 验证所有 ui-strings 版本在新规则下仍满足全覆盖
   const uiFiles = (await readdir(join(root, 'ui-strings'))).filter((f) => f.endsWith('.json'));
   assert.ok(uiFiles.length > 0);
+
+  // 验证 Issue #38 外层 <button> 包裹实体标题时不被绕过，以及 /feeds 路由与后端候选契约对齐
+  const engineSrc = await readFile(join(root, 'runtime', 'engine.js'), 'utf8');
+  assert.match(
+    engineSrc,
+    /if\s*\(!nearestBtn\s*\|\|\s*nearestBtn\s*===\s*nameHeading\s*\|\|\s*!nameHeading\.contains\(nearestBtn\)\)/,
+    'userNamed 仅放行标题内嵌操作按钮，不得被外层包裹按钮绕过实体名保护'
+  );
+  const { safeRoute, decodeScopedKey, scopedKey } = await import('../dist/candidates.js');
+  assert.equal(safeRoute('/feeds'), '/feeds');
+  assert.equal(safeRoute('/feeds/trending'), '/feeds');
+  assert.deepEqual(decodeScopedKey(scopedKey('Feeds', 'label', '/feeds')), {
+    key: 'Feeds',
+    kind: 'label',
+    route: '/feeds',
+  });
 });

@@ -1517,7 +1517,7 @@ final class DashboardPage: NSObject {
                     self.renderSummary(old, isStaleFallback: true)
                 } else {
                     self.dataTimestampLabel.isHidden = false
-                    self.dataTimestampLabel.stringValue = L10n.t("overview.status.fetch_failed", ["error": error.localizedDescription])
+                    self.dataTimestampLabel.stringValue = L10n.t("overview.status.fetch_failed", ["error": self.app.maskSensitiveText(error.localizedDescription)])
                     self.dataTimestampLabel.textColor = accessibleWarningColor()
                 }
             case .success(let result):

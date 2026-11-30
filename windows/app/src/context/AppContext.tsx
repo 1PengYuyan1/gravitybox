@@ -1336,8 +1336,9 @@ export function AppProvider({
   switchingAccountRef.current = switchingAccount;
 
   useEffect(() => {
+    const allowedIntervals = [5, 10, 15, 30, 60];
     const mins = config.quotaRefreshMinutes;
-    if (!mins || mins <= 0 || windowRole !== 'main' || !reachable) return;
+    if (!allowedIntervals.includes(mins) || windowRole !== 'main' || !reachable) return;
     const intervalMs = mins * 60_000;
     const guardThresholdMs = Math.max(60_000, intervalMs - 60_000);
     const id = window.setInterval(() => {

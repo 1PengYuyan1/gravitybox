@@ -113,6 +113,13 @@
       "extractor": "typescript-ast-v2",
       "trust": "explicit-byte-extraction",
       "byteVerifiedAt": "2026-11-27T03:03:38.265Z"
+    },
+    "2.36.0": {
+      "bundleSha256": "8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55",
+      "snapshotSha256": "7808e4985995e831c4ed6a9aaef4b2f8b371b9a49ad9eccf24935d7ac6d70177",
+      "extractor": "typescript-ast-v2",
+      "trust": "explicit-byte-extraction",
+      "byteVerifiedAt": "2026-11-28T03:51:34.199Z"
     }
   }
 }

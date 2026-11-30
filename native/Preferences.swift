@@ -779,7 +779,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         pricingSyncSwitch.isEnabled = false
         app.bridge.send(["command": "pricing_sync_set", "enabled": enabled]) { [weak self] result in
             guard let self else { return }
-            self.pricingSyncSwitch.isEnabled = true
+            self.pricingSyncSwitch.isEnabled = self.app.reachable
             if case .success = result {
                 self.app.configuration.value.autoPricingSyncEnabled = enabled
                 try? self.app.configuration.save()
@@ -946,7 +946,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         dictionarySyncSwitch.isEnabled = false
         app.bridge.send(["command": "dictionary_sync_set", "enabled": enabled]) { [weak self] result in
             guard let self else { return }
-            self.dictionarySyncSwitch.isEnabled = true
+            self.dictionarySyncSwitch.isEnabled = self.app.reachable
             if case .success(let payload) = result {
                 self.app.configuration.value.autoDictionarySyncEnabled = enabled
                 try? self.app.configuration.save()

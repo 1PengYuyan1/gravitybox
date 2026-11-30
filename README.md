@@ -6,8 +6,8 @@
   <h1>GravityBox</h1>
 
   <p>
-    <strong>面向 Google Antigravity 的跨平台增强伴侣（macOS Apple Silicon 原生主线 · Windows x64 社区共建端）</strong><br />
-    零改包双语适配 · 输入框 Telemetry HUD · 双周期配额账单 · 多账号安全切换 · 可撤回缓存瘦身
+    <strong>Cross-Platform Companion for Google Antigravity (macOS Apple Silicon · Windows x64 Preview)</strong><br />
+    In-IDE Telemetry HUD &amp; KV Cache Hits · Dual-Window 5h/Weekly Quotas · Safe Local Account Switching · Zero-Patch Bilingual UI
   </p>
 
   <p>
@@ -15,23 +15,23 @@
     <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci.yml?branch=main&style=flat-square&logo=github&label=macOS%20CI" alt="macOS CI Status"></a>
     <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon">
-    <img src="https://img.shields.io/badge/Windows-10%2F11%20%C2%B7%20x64%20Community-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64 Community">
+    <img src="https://img.shields.io/badge/Windows-10%2F11%20%C2%B7%20x64%20Preview-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64 Preview">
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
   </p>
 
   <p>
-    <b>简体中文</b> · <a href="./README_EN.md">English</a>
+    <b>English</b> · <a href="./README_ZH.md">简体中文</a>
   </p>
 
   <p>
-    <a href="#概览">概览</a> ·
-    <a href="#平台支持与验收边界">平台支持</a> ·
-    <a href="#快速上手">快速上手</a> ·
-    <a href="#对话状态栏-hud">对话状态栏 HUD</a> ·
-    <a href="#界面与核心机制">界面与机制</a> ·
-    <a href="#安装与升级">安装与升级</a> ·
-    <a href="#安全与隐私边界">安全边界</a> ·
-    <a href="#架构与源码构建">源码构建</a>
+    <a href="#overview">Overview</a> ·
+    <a href="#platform-support">Platforms</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#in-ide-telemetry-hud">Telemetry HUD</a> ·
+    <a href="#console--workflows">Console &amp; Workflows</a> ·
+    <a href="#installation--upgrades">Installation</a> ·
+    <a href="#security--privacy">Security</a> ·
+    <a href="#architecture--build">Build</a>
   </p>
 </div>
 
@@ -39,70 +39,104 @@
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hero-dark.png" />
-    <img src="assets/screenshots/hero.png" alt="GravityBox 主控制台与常驻菜单栏浮窗" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hero-dark.png" />
+    <img src="assets/screenshots/en-hero.png" alt="GravityBox Native Console and Menu Bar Floating Panel" width="100%" />
   </picture>
-  <sub><em>macOS 原生主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64 端提供功能对等的 Tauri 2 / React 控制台与系统托盘浮窗</em></sub>
+  <sub><em>macOS Native Console &amp; Menu Bar Panel (Swift 6 / AppKit, Light &amp; Dark) — Windows x64 ships a feature-parity Tauri 2 / React console &amp; system tray panel</em></sub>
 </div>
 
 ---
 
-## 概览
+## Overview
 
-**GravityBox**（`GravityBox v1.3.0`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入、重隐私伴侣工具箱，覆盖 **macOS**（Apple Silicon 原生预构建主线，同时支持 Intel `x86_64` 本机源码构建）与 **Windows x64**（社区共建端，提供免编译安装与便携包）。各端共享同一套内置 Node 22 核心引擎，全程通过本机回环 CDP 与只读 SQLite 事务工作，绝不解包、篡改或重签名官方应用包。
+> **100% local execution · No API proxy · Never patches `app.asar` · No OAuth hijacking · Zero telemetry**
 
-| 核心能力 | 解决什么问题 |
+**GravityBox** (`GravityBox v1.3.0`) is a lightweight, privacy-first companion for the official stable release of **Google Antigravity**, covering **macOS** (Apple Silicon native prebuilt primary edition, plus local Intel `x86_64` source builds) and **Windows x64 (Preview)** (feature-parity desktop console & tray panel with ready-to-run installers and portable builds, community-maintained). All editions share a self-contained Node 22 engine and communicate exclusively via local loopback CDP and read-only SQLite transactions—never unpacking, modifying, or re-signing the official Antigravity application bundle.
+
+| Capability | What It Solves |
 | :--- | :--- |
-| **零改包双语适配** | 运行时动态切换简体中文与英文界面（词典指纹已覆盖 `2.23.0`–`2.35.2`，更高版本自动进入自适应兼容模式），同时严格保护对话内容、代码块、Diff、CSV 视口、LSP 引用与 Notebook 代码/输出区不被改动。 |
-| **对话状态栏 (HUD)** | 在每个聊天输入框正下方嵌入三联遥测条，实时展示轮次用时、输出速度、Token 消耗、缓存命中率、压缩次数与上下文水位。 |
-| **双周期与多池配额监控** | 将 **5 小时** 滚动限额、**每周** 限额与独立高阶池（如 `Gemini 4 Argon`）拆开展示，清晰反映各模型配额余量与重置倒计时。 |
-| **多维度用量与输出速率** | 按时序官方单价核算等效 API 费用，支持自定义日期范围（单日 24h / 跨日按日）、流式输出速率中位数（`tok/s`）及「合并变体 / 按思考档细分」切换与请求明细检索导出。 |
-| **SSH 远程窗口与统一账本** | 无需调用外部 `ssh` 进程即可适配 Antigravity `2.33.0+` SSH 远程窗口（双语界面、实时 HUD、按主机只读配额），并将本机与 SSH 会话用量统一合账且支持「环境 × 账号」正交筛选。 |
-| **免 TUN HTTP(S) 代理** | 支持 **关闭**、**自动跟随系统代理**（macOS / Windows 系统设置）或 **手动指定** `http://` / `https://` 代理地址，无需开启 TUN 模式即可为 Antigravity 注入代理环境变量、让 GravityBox 后台外联复用同一代理，并检测 Shell 覆盖冲突。 |
-| **多账号、隐私遮挡与 CLI 同步** | 支持保存当前会话、JSON 批量导入与确认后备份导出（macOS 锁定 `0600`）、一键账号隐私遮挡（`⇧⌘M` / `Ctrl+Shift+M`）、删号静默清理切号恢复快照、低配额智能推荐、同源 `agy` CLI 凭据非侵入同步，以及四阶段原子安全切换与异常自动回滚。 |
-| **可撤回缓存瘦身** | 仅清理无状态运行缓存与可选超期后台日志（清理前归档账单），统一移入 macOS 废纸篓或 Windows 回收站（`IFileOperation`）并支持一键原位还原，登录凭据与聊天正文受白名单隔离保护。 |
+| **In-IDE Telemetry HUD & KV Cache Hits** | Mounts a compact 3-capsule toolbar below each chat composer that adapts to Antigravity's native Light/Dark theme canvas, displaying turn time, TPS, token totals, KV cache hit rate, compaction state, and model context usage. |
+| **Dual-Window 5h / Weekly Quotas** | Reads quotas exclusively from running local or SSH official `language_server` processes, separating **5-Hour** rolling limits from **Weekly** caps and standalone high-tier pools (e.g. `Gemini 4 Argon`), with a true zero-background **Manual Only** refresh mode. |
+| **Safe Local Account Switching** | Supports zero-config session capture, batch JSON import/export (`0600` on macOS), one-click account privacy masking (`⇧⌘M` / `Ctrl+Shift+M`), silent recovery snapshot cleanup on account deletion, standby recommendations, non-invasive `agy` CLI token sync, and atomic 4-phase manual switching with rollback. |
+| **Analytics, Output Speed & Effort Split** | Tracks historical API cost, custom calendar date ranges (adaptive 24h / daily / ISO-week / monthly trends), period-weighted streaming throughput (`tok/s`), and a sticky **By Model \| By Effort** toggle synced with the cost donut chart and **Request Log**. |
+| **SSH Remote & Multi-Env Ledger** | Adapts Antigravity `2.33.0+` SSH remote windows over local CDP with zero external `ssh` calls—providing live HUD, read-only per-host quotas, bilingual UI, and a unified Local + SSH usage ledger with `Environment × Account` filtering. |
+| **TUN-Free HTTP(S) Proxy** | Supports **Off**, automatic **System Proxy** (macOS / Windows settings), or **Manual** `http://` / `https://` endpoints without requiring a system TUN interface—injecting proxy variables into Antigravity, routing GravityBox outbound requests through the same proxy, and detecting shell overrides. |
+| **Runtime Localization** | Dynamically toggles Antigravity UI between English and Simplified Chinese (`2.23.0`–`2.36.0` verified built-in dictionaries, optional opt-in pure-data dictionary hot-sync, plus adaptive fallback for newer releases) with zero binary patches. Prompts, chats, code, diffs, CSV viewports, LSP references, and notebook code/output regions remain untouched. |
+| **Reversible Storage Trim** | Moves runtime caches and optional aged task logs (archiving ledgers before cleanup) to macOS Trash or Windows Recycle Bin (`IFileOperation`) with one-click undo, while locking credentials, workspaces, and active chats behind a strict allowlist. |
 
 ---
 
-## 平台支持与验收边界
+## Platform Support
 
-| 目标平台 | 前端与系统助手 | IPC 与凭据机制 | 分发产物与验收状态 |
+| Platform | Frontend & Helper | IPC & Credentials | Feature Parity & Distribution Status |
 | :--- | :--- | :--- | :--- |
-| **macOS 14+ (Apple Silicon `arm64`)** | 原生 **Swift 6 / AppKit** 五页主控制台与 `MenuFloatingPanel`（`native/`） | Unix Domain Socket IPC · macOS 钥匙串与 `0600` 本地文件 | **原生主线（作者已实机验收）**：通过 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 直接下载预构建 `GravityBox-<version>-arm64.dmg` |
-| **macOS 14+ (Intel `x86_64`)** | 同源原生 **Swift 6 / AppKit** 五页主控制台与 `MenuFloatingPanel`（`native/`） | Unix Domain Socket IPC · macOS 钥匙串与 `0600` 本地文件 | **本机源码构建支持**：按宿主架构构建校验并提供防跨架构误装保护，源码目录运行 `npm ci && npm run package:mac` 即可生成本机 `.app` 与 `.dmg` |
-| **Windows 10/11 (x64)** | **Tauri 2 / React 19** 五页控制台与系统托盘面板（`windows/app/`）+ 静态链接 Rust Win32 助手（`windows/win-helper/`） | 每启动随机 Named Pipe（256-bit `authToken`、同用户 SID 与完整性校验）· Windows Credential Manager（2560 字节容量边界与内存清零） | **社区共建端（已实机验收）**：通过 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 提供预构建自包含 `-setup.exe` 与便携 `.zip`（免编译开箱即用） |
+| **macOS 14+ (Apple Silicon `arm64`)** | Native **Swift 6 / AppKit** 5-page console & `MenuFloatingPanel` (`native/`) | Unix Domain Socket IPC · macOS Keychain & `0600` local files | **Primary Edition (Author-verified)**: Full 5-page console, HUD, quotas, usage analytics, proxy, account switching, and cache trim; prebuilt `GravityBox-<version>-arm64.dmg` via [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) |
+| **macOS 14+ (Intel `x86_64`)** | Same native **Swift 6 / AppKit** 5-page console & `MenuFloatingPanel` (`native/`) | Unix Domain Socket IPC · macOS Keychain & `0600` local files | **Local Source Build Support**: Same macOS feature set with host-architecture compilation, Mach-O validation, and architecture-safe updater; run `npm ci && npm run package:mac` to build a local `.app` and `.dmg` |
+| **Windows 10/11 (x64 · Preview)** | **Tauri 2 / React 19** 5-page console & tray panel (`windows/app/`) + static Rust Win32 helper (`windows/win-helper/`) | Per-startup randomized Named Pipe (256-bit `authToken`, SID & integrity verified) · Windows Credential Manager (2560-byte cap & zeroization) | **Preview (Community-maintained & verified per release)**: Feature-parity 5-page console (`Overview · Accounts · Usage · Settings · About`), tray panel, HUD, SSH ledger, proxy, account switching, and Recycle Bin trim; prebuilt self-contained `-setup.exe` & portable `.zip` (**no user compilation required**) attached to [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) upon community verification (see `CHANGELOG.md` for per-release status) |
 
 ---
 
-## 快速上手
+## Quick Start
 
-> GitHub Releases 的 macOS 预构建包目前仅面向 Apple Silicon（`arm64`）。Intel（`x86_64`）用户可[从源码在本机验证并打包](#架构与源码构建)。
+> Prebuilt macOS packages on GitHub Releases are currently Apple Silicon (`arm64`) only. Intel (`x86_64`) users can [verify and package a local build from source](#architecture--build).
 
-### macOS（原生主线 · Apple Silicon / Intel 源码构建）
+### macOS (Primary · Apple Silicon / Intel Source Build)
 
-1. **下载与安装**：Apple Silicon 用户前往 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 获取最新 `GravityBox-<version>-arm64.dmg`（Intel 用户见下方[源码构建](#架构与源码构建)），将 **GravityBox.app** 拖入 **Applications**。因开源版本未经过 Apple 付费公证，首次运行前在终端执行一次放行命令即可（也可在「系统设置 → 隐私与安全性」点击仍要打开）：
+1. **Quick Install (Recommended · Apple Silicon)**: Install via Homebrew Cask, then clear Gatekeeper quarantine once (or click **Open Anyway** in **System Settings → Privacy & Security**; open-source builds are ad-hoc signed, not Apple-notarized):
    ```bash
+   brew install --cask enzoo404/tap/gravitybox
    xattr -cr /Applications/GravityBox.app
    ```
-2. **启动并连接**：打开 **GravityBox**，通过侧栏或菜单栏点击 **「打开 Antigravity」**，或在 **设置 → 启动时自动打开 Antigravity** 开启后，打开 GravityBox 自动驻留菜单栏并拉起带调试端口的 Antigravity。若 `2.33.0+` 客户端是从外部直接启动且未开启调试端口，面板会弹出「未开启调试端口」横幅，点击 **「安全重启以连接」** 即可直接优雅重启并挂载（不在后台强杀进程）。
-3. **日常协作**：写代码时直接看输入框下方 **HUD**；查额度/快速切号直接唤起 **菜单栏浮窗**（支持 `⌘1/2/3` 快捷键与全屏跨空间展示）；深度分析与整理打开 **主控制台**（总览 · 账号 · 用量 · 设置 · 关于）。
+   - **Upgrade / Uninstall**: Upgrade with `brew upgrade --cask gravitybox` (preserves accounts & usage ledger); uninstall while keeping data via `brew uninstall --cask gravitybox`, or remove all local data with `brew uninstall --cask --zap gravitybox`.
+   - **Alternative (Manual DMG)**: Download `GravityBox-<version>-arm64.dmg` from [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) (Intel users can build locally via [Architecture & Build](#architecture--build)), drag **GravityBox.app** into **Applications**, and run `xattr -cr /Applications/GravityBox.app`.
+2. **Launch & Connect**: Open **GravityBox** and start official `/Applications/Antigravity.app` from the sidebar/menu bar (`Open Antigravity`), or enable **Settings → Auto-Open Antigravity on Launch** so GravityBox stays in the menu bar and launches Antigravity with debugging enabled. If Antigravity `2.33.0+` was opened externally without a debugging port, click **Safe Relaunch to Connect** in the banner for a clean restart without force-killing active work.
+3. **Use Across Three Surfaces**: Glance at the **HUD** below the composer while coding, click the **Menu Bar Panel** (`⌘1` / `⌘2` / `⌘3`) for instant checks across full-screen Spaces, or open the **Main Console** (`Overview · Accounts · Usage · Settings · About`).
 
-### Windows x64（社区共建端）
+### Windows x64 (Preview)
 
-1. **直接下载（无需自行打包构建）**：前往 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 直接下载开箱即用的自包含产物——`GravityBox-<version>-win-x64-setup.exe`（用户级安装程序，默认安装到 `%LOCALAPPDATA%\Programs\GravityBox`，无需管理员权限）或 `GravityBox-<version>-win-x64.zip`（便携包，解压即用），已内置 Node 22 与 Win32 助手，**普通用户无需自己运行编译或打包命令**。
-2. **启动并连接**：运行 `GravityBox.exe`（需 Windows 10/11 x64 及系统 WebView2 运行时）。通过侧栏或系统托盘菜单点击 **「打开 Antigravity」**，或开启 **设置 → 启动时自动打开 Antigravity**。若外部启动的 Antigravity 未开启调试端口，点击横幅 **「安全重启以连接」** 即可优雅重启（严格遵守 Windows UIPI 与同用户 SID 边界，绝不静默调用 `TerminateProcess` 强杀官方编辑器）。
-3. **日常协作**：在 Antigravity 内直接查看 **HUD**；点击 **系统托盘浮窗** 快速浏览额度、用量与切换账号；打开 **主控制台**（总览 · 账号 · 用量 · 设置 · 关于）进行多账号与账单管理。
+1. **Quick Verified Install (Recommended · PowerShell One-Liner)**: Run the self-contained snippet below in Windows PowerShell to query the latest official Release, verify the official download origin, **enforce local SHA-256 sidecar verification**, and launch the user-level installer (`%LOCALAPPDATA%\Programs\GravityBox`, no admin elevation needed):
+   ```powershell
+   & {
+     $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+     if (-not [Environment]::Is64BitOperatingSystem) { throw 'GravityBox Windows requires 64-bit (x64) Windows.' }
+     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+     $rel = Invoke-RestMethod 'https://api.github.com/repos/Enzoo404/gravitybox/releases/latest' -Headers @{ 'User-Agent' = 'GravityBox-Installer' }
+     $exe = $rel.assets | Where-Object { $_.name -match '^GravityBox-\d+\.\d+\.\d+-win-x64-setup\.exe$' } | Select-Object -First 1
+     if (-not $exe) { throw "Latest release $($rel.tag_name) does not have a Windows installer attached yet. Check GitHub Releases or try again later." }
+     $sha = $rel.assets | Where-Object { $_.name -eq "$($exe.name).sha256" } | Select-Object -First 1
+     if (-not $sha) { throw "Missing checksum sidecar $($exe.name).sha256; installation aborted." }
+     $prefix = 'https://github.com/Enzoo404/gravitybox/releases/download/'
+     if (-not $exe.browser_download_url.StartsWith($prefix) -or -not $sha.browser_download_url.StartsWith($prefix)) { throw 'Untrusted download URL detected; installation aborted.' }
+     $dir = Join-Path $env:TEMP ('gravitybox-install-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+     New-Item -ItemType Directory -Path $dir -Force | Out-Null
+     try {
+       $exePath = Join-Path $dir $exe.name; $shaPath = Join-Path $dir $sha.name
+       Write-Host "Downloading $($exe.name)..."
+       Invoke-WebRequest $exe.browser_download_url -OutFile $exePath -UseBasicParsing
+       Invoke-WebRequest $sha.browser_download_url -OutFile $shaPath -UseBasicParsing
+       $line = (Get-Content $shaPath -Raw).Trim()
+       if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$' -or $Matches[2].Trim() -ne $exe.name) { throw 'Invalid SHA-256 sidecar format or filename mismatch; installation aborted.' }
+       $actual = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+       if ($actual -ne $Matches[1].ToLowerInvariant()) { Remove-Item $exePath -Force -ErrorAction SilentlyContinue; throw "SHA-256 mismatch (expected $($Matches[1]), got $actual); downloaded installer removed." }
+       Write-Host "SHA-256 verified ($($actual.Substring(0,12))...); launching installer..."
+       Start-Process -FilePath $exePath -Wait
+     } finally { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+   }
+   ```
+   - **Alternative (Manual Download · No Building Required)**: Download the ready-to-use self-contained artifacts from [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest)—`GravityBox-<version>-win-x64-setup.exe` (user-level installer) or `GravityBox-<version>-win-x64.zip` (portable, extract and run). Both embed Node 22 and the Win32 helper (**no user compilation required**; [`tools/install-win.ps1`](tools/install-win.ps1) also supports `-Version` and `-Silent`).
+2. **Launch & Connect**: Run `GravityBox.exe` (requires Windows 10/11 x64 and the system WebView2 runtime). Launch official stable **Antigravity** from the sidebar or system tray (`Open Antigravity`), or enable **Settings → Auto-Open Antigravity on Launch**. If Antigravity was started externally without a remote debugging port, use **Safe Relaunch to Connect** (GravityBox respects Windows UIPI / same-user SID boundaries and never silently `TerminateProcess`-kills the editor).
+3. **Use Across Three Surfaces**: Inspect the **HUD** inside Antigravity, click the **System Tray Panel** for quick quota/usage/account checks, or open the **Main Console** (`Overview · Accounts · Usage · Settings · About`).
 
 ---
 
-## 对话状态栏 (HUD)
+## In-IDE Telemetry HUD
 
-HUD 挂载于每个 Antigravity 对话输入框下方（含 `2.34.0+` 的 BTW 侧边提问独立分栏，且自动去重克隆前缀用量），支持分栏独立状态且不抢占输入焦点。
+The HUD embeds cleanly beneath every Antigravity composer—including isolated **BTW** side-question panes on `2.34.0+` (with cloned-prefix usage deduplicated)—without overlapping controls or taking keyboard focus.
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud-dark.png" />
-    <img src="assets/screenshots/hud.png" alt="IDE 对话状态栏与向上展开卡片" width="94%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hud-dark.png" />
+    <img src="assets/screenshots/en-hud.png" alt="In-IDE Telemetry HUD and Token Usage Popover" width="94%" />
   </picture>
 </div>
 
@@ -110,274 +144,265 @@ HUD 挂载于每个 Antigravity 对话输入框下方（含 `2.34.0+` 的 BTW �
 
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud-capsules-dark.png" />
-    <img src="assets/screenshots/hud-capsules.png" alt="IDE 输入框下方三枚常驻 HUD 胶囊特写" width="82%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hud-capsules-dark.png" />
+    <img src="assets/screenshots/en-hud-capsules.png" alt="Close-up of the three always-on HUD capsules" width="82%" />
   </picture>
 </div>
 
-| 位置 | 示例读数 | 说明 |
+| Segment | Readout & Indicators | Meaning |
 | :--- | :--- | :--- |
-| **1. 对话与速度** | 灰 / 实心蓝 / 呼吸蓝圆点 + `3 轮 · 本轮 18s · 90 tok/s · 2` | 状态灯指示当前前台活动（**灰** 空闲或仅后台子智能体运行，**实心蓝** 模型思考/输出，**呼吸蓝** 工具调用）；右侧依次为轮次、当前轮用时、平均吐字速度及并行子智能体数量。 |
-| **2. Token 与缓存** | `58.6M tok · 缓存命中 97%` | 本会话（含关联子智能体）累计消耗总 Token 及输入缓存复用比例。 |
-| **3. 上下文水位** | 压缩徽章 (`1` / `2` / `3+`) + 模型短标 + 进度条 (`66%`) | 发生自动压缩后才显现对应颜色角标；多模型或编排场景显示当前模型简称；未返回精确容量时带 `~` 按参考上限估算。 |
+| **1. Session & Speed** | `Gray` / `Solid Blue` / `Breathing Blue` dot + `3T · Turn 18s · 90 tok/s · 2` | Dot reflects foreground state (**Gray** idle/waiting or background-only subagents, **Solid Blue** streaming/thinking, **Breathing Blue** tool execution). Shows user turns, live turn elapsed time, output speed, and active subagent count. |
+| **2. Tokens & Cache** | `58.6M tok · Cache Hit 97%` | Cumulative session + subagent token volume and prompt cache reuse share. |
+| **3. Context Meter** | Badge (`1` / `2` / `3+`) + Model tag + Meter (`66%`) | Compaction count badge (hidden until compacted), short active model tag when switching or orchestrating, and context fill (`~` denotes reference estimate when upstream capacity is omitted). |
 
-### 向上展开详情卡片
+### Upward Detail Popovers
 
-悬停或点击任意胶囊可弹出明细卡片（`Esc` 或点击空白处收起）：
+Hover over or click any capsule to inspect its breakdown (`Esc` or click outside to dismiss):
 
 <table>
   <tr>
     <td width="33.3%" align="center">
-      <b>对话统计</b><br /><br />
+      <b>Session Stats</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud-card-session-dark.png" />
-        <img src="assets/screenshots/hud-card-session.png" alt="对话统计明细卡片" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hud-card-session-dark.png" />
+        <img src="assets/screenshots/en-hud-card-session.png" alt="Session Stats Popover" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
-      <b>Token 用量</b><br /><br />
+      <b>Token Usage</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud-card-tokens-dark.png" />
-        <img src="assets/screenshots/hud-card-tokens.png" alt="Token 用量明细卡片" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hud-card-tokens-dark.png" />
+        <img src="assets/screenshots/en-hud-card-tokens.png" alt="Token Usage Popover" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
-      <b>当前上下文</b><br /><br />
+      <b>Current Context</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hud-card-context-dark.png" />
-        <img src="assets/screenshots/hud-card-context.png" alt="当前上下文与曾用模型上下文卡片" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hud-card-context-dark.png" />
+        <img src="assets/screenshots/en-hud-card-context.png" alt="Current Context Popover with Prior Model Context" width="100%" />
       </picture>
     </td>
   </tr>
 </table>
 
 <details>
-<summary>卡片指标补充与编排器上下文追踪</summary>
+<summary>Popover field highlights &amp; Orchestrator context tracking</summary>
 
-- **对话统计**：拆分模型与工具累计耗时（自动合并并行工具重叠时间），展示全局平均与最近一步的 TTFT / TPS，以及子智能体运行步数。
-- **Token 用量**：细分为未缓存输入、缓存读取、缓存写入与输出（模型支持时自动拆分 `思维链 / 回复`），并按当时生效费率折算等效 API 费用与缓存节省金额（含未公开定价模型时显示 `≥ $X`）。
-- **当前上下文**：单行标题融合当前模型名与角色徽章（`规划` / `执行`），配合双色进度条（缓存复用 vs. 本步新增输入）、本步输出与模型历史峰值，并以统一磨砂中性灰胶囊在 **曾用模型上下文** 列表展示切换过的模型水位与压缩次数（通过 `executor_metadata` 增量扫描在对话回退/截断场景下保留历史编排器角色）。
+- **Session Stats**: Splits cumulative Model vs. Tool duration (with parallel tool intervals deduplicated), overall Avg TTFT/TPS, and latest foreground step TTFT/TPS plus subagent step totals.
+- **Token Usage**: Breaks down Uncached Input, Cached Read, Cache Write, and Output (with `Reasoning / Reply` split when provided), plus step-locked equivalent API dollar spend (`≥ $X` when an unpriced model is present) and Cache Saved.
+- **Current Context**: Single-line header with active role pill (`Exec` / `Plan`), two-color fill bar (Cached Context vs. New Uncached Input), latest step output, model peak context, and a unified **Prior Model Context** list with neutral frosted role pills and compaction counts—preserving historical Orchestrator planner/executor roles across conversation truncation via incremental `executor_metadata` scanning.
 
 </details>
 
 ---
 
-## 界面与核心机制
+## Console & Workflows
 
-> *以下截图摄于已实机验收的 macOS 原生端（Swift 6 / AppKit）。Windows x64 端（Tauri 2 / React）已同步实现功能对等的五页主控制台（总览 · 账号 · 用量 · 设置 · 关于）与系统托盘面板（已由社区完成真机验收，Windows 实机截图后续补充）。*
+> *Screenshots below showcase the verified macOS Swift 6 / AppKit edition. On Windows x64, the Tauri 2 / React desktop app implements a feature-parity 5-page console (`Overview · Accounts · Usage · Settings · About`) and system tray panel (real-machine verification and Windows screenshots are maintained with community contributors; see `CHANGELOG.md` for per-release acceptance status).*
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <b>总览</b><br /><br />
+      <b>Overview</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-overview.png" />
-        <img src="assets/screenshots/overview.png" alt="GravityBox 总览看板" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-overview.png" />
+        <img src="assets/screenshots/en-overview.png" alt="GravityBox Overview" width="100%" />
       </picture>
     </td>
     <td width="50%" align="center">
-      <b>账号</b><br /><br />
+      <b>Accounts</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-accounts.png" />
-        <img src="assets/screenshots/accounts.png" alt="GravityBox 账号管理" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-accounts.png" />
+        <img src="assets/screenshots/en-accounts.png" alt="GravityBox Accounts" width="100%" />
       </picture>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <b>用量与费用</b><br /><br />
+      <b>Usage &amp; API Cost</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-usage.png" />
-        <img src="assets/screenshots/usage.png" alt="GravityBox 用量明细" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-usage.png" />
+        <img src="assets/screenshots/en-usage.png" alt="GravityBox Usage" width="100%" />
       </picture>
     </td>
     <td width="50%" align="center">
-      <b>设置</b><br /><br />
+      <b>Settings</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-settings.png" />
-        <img src="assets/screenshots/settings.png" alt="GravityBox 偏好设置" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-settings.png" />
+        <img src="assets/screenshots/en-settings.png" alt="GravityBox Settings" width="100%" />
       </picture>
     </td>
   </tr>
 </table>
 
 <details>
-<summary>展开更多截图：常驻菜单栏浮窗、存储与维护、关于页面</summary>
+<summary>More previews: Menu Bar Floating Panel, Storage Maintenance, and About</summary>
 <br />
 <table>
   <tr>
     <td width="33.3%" align="center">
-      <b>菜单栏 · 用量</b><br /><br />
+      <b>Menu Bar · Usage</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-menubar.png" />
-        <img src="assets/screenshots/menubar.png" alt="菜单栏用量浮窗" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-menubar.png" />
+        <img src="assets/screenshots/en-menubar.png" alt="Menu Bar Usage" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
-      <b>菜单栏 · 配额</b><br /><br />
+      <b>Menu Bar · Quota</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-menubar-quota.png" />
-        <img src="assets/screenshots/menubar-quota.png" alt="菜单栏配额浮窗" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-menubar-quota.png" />
+        <img src="assets/screenshots/en-menubar-quota.png" alt="Menu Bar Quota" width="100%" />
       </picture>
     </td>
     <td width="33.3%" align="center">
-      <b>菜单栏 · 账号</b><br /><br />
+      <b>Menu Bar · Accounts</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-menubar-accounts.png" />
-        <img src="assets/screenshots/menubar-accounts.png" alt="菜单栏账号浮窗" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-menubar-accounts.png" />
+        <img src="assets/screenshots/en-menubar-accounts.png" alt="Menu Bar Accounts" width="100%" />
       </picture>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center">
-      <b>存储与维护（废纸篓清理与原位还原）</b><br /><br />
+      <b>Storage &amp; Maintenance (Trash + Undo)</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-maintenance.png" />
-        <img src="assets/screenshots/maintenance.png" alt="存储与维护弹窗" width="90%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-maintenance.png" />
+        <img src="assets/screenshots/en-maintenance.png" alt="Storage Maintenance" width="90%" />
       </picture>
     </td>
     <td align="center">
-      <b>关于与更新</b><br /><br />
+      <b>About &amp; Updates</b><br /><br />
       <picture>
-        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dark-about.png" />
-        <img src="assets/screenshots/about.png" alt="关于与更新" width="100%" />
+        <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-dark-about.png" />
+        <img src="assets/screenshots/en-about.png" alt="About GravityBox" width="100%" />
       </picture>
     </td>
   </tr>
 </table>
 </details>
 
-### v1.3.0 核心机制说明
+### Key Behaviors in v1.3.0
 
-- **流式输出速率（`tok/s`）、思考强度分档与自定义日期范围（`#35`，致谢 `@Agonie0v0`）**：依托本地/SSH 会话投影的流式首字延时与耗时字段，在用量页展示近 10 次有效流式输出的中位数速率（历史缺失记录显示 `--`）并附带至模型与请求明细；总览与托盘保持基座模型合并，用量页支持轻量「合并变体 / 按思考档细分」分段开关并联动费用环图，同时以原样英文徽章标记 `Minimal`～`Max` 档位；新增「自定义」时间范围与明细弹窗只读继承（单日小时柱 / 跨日按日柱，8 组 LRU 缓存）。
-- **账号信息隐私遮挡与删号快照静默清理**：在 **总览**、**账号** 与菜单栏 / 托盘浮窗旁提供纯图标小眼睛一键切换与眨眼/淡入动效（遵守系统减少动态效果设置），支持全局快捷键（macOS `⇧⌘M` 与「显示」菜单项，Windows `Ctrl+Shift+M`）；同步脱敏昵称（`首字 + •••`）与邮箱，覆盖账号卡片、推荐横幅、SSH 伴随行、用量筛选下拉框、请求明细、切号/删号确认弹窗、辅助功能标签、弹窗内联报错及全局 Toast 提示（总览页右键仍可复制完整原邮箱，重命名输入框保留原昵称）。删除账号时后台自动清空 `account-switch-journal-stable.json` 中命中该账号的切号凭据与文件快照（含 `go-keyring-base64:` 与双层 Base64 Protobuf `userStatus`，中断待恢复事务跳过保护），停止写入 `accounts-removed/` 并清理对应历史留档。
-- **macOS Intel (`x86_64`) 本地源码构建与更新架构保护**：按宿主架构统一解析 Swift 编译目标，支持 `lipo` 单架构一致性校验（主程序与内置 Node）、按架构下载无头测试浏览器及关于页右键复制环境架构标签；应用内更新仅接受当前编译架构安装包防止跨架构误装（GitHub Releases 仅自动分发 `arm64` 成品，Intel 端由本机源码验证打包）。
-- **启动自动连接、进程隔离与无强杀安全重启**：开启 **设置 → 启动时自动打开 Antigravity** 后，打开 GravityBox 自动静默驻留菜单栏 / 系统托盘并拉起带 `--remote-debugging-port=0` 的 Antigravity；外部直接启动未开调试端口时通过 **「安全重启以连接」** 优雅退出重连（Windows 端严格遵循 UIPI / 同用户 SID 边界，不后台强杀），并在切号、回滚与维护期间隔离 `chrome_crashpad_handler` 及已脱离主进程树的后台守护进程（`language_server` / `sidecar`）。
-- **SSH 远程窗口零外部 `ssh` 适配与本机 + SSH 统一账本**：经本机 CDP 通道直接适配 Antigravity `2.33.0+` SSH 远程窗口（不拉起外部 `ssh` 进程），提供双语热适配、实时 HUD、与本机隔离的 `本机 / SSH: <host>` 只读配额查看及活跃 SSH 保护提醒；增量同步远端会话至本地只读 SQLite 账本（按轨迹 ID 去重、按时间线归属账号），提供合并总览、`本机 % · SSH %` 占比条与「环境 × 账号」正交筛选。
-- **BTW 侧边提问分栏、`2.35.2` 词典与视图防误译保护**：独立观测 `2.34.0+` BTW 侧边提问分栏 HUD 并在用量核算中自动去重克隆前缀生成记录，完整覆盖 `2.35.2` 词典与 `gemini-2.5-pro` `>200K` 阶梯定价（更高版本自适应兼容），同时对代码查看、Diff、CSV 视口、LSP 引用与 Notebook 代码/输出区提供防误译保护。
-- **免 TUN HTTP / HTTPS 网络代理**：在 **设置** 中选择 **关闭**、**跟随系统代理** 或 **手动配置** `http://` / `https://` 代理（不支持 PAC 与 SOCKS5），无需开启 TUN 模式即可在启动 Antigravity 时自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`、让受控外联复用同一代理，并实时检测代理不匹配或 Shell 覆盖冲突。
-- **JSON 批量管理、`agy` CLI 同步与 `2.34.0+` 备用账号配额追踪**：集成保存当前账号、JSON 批量导入（按邮箱去重）与确认后备份导出（macOS 锁定 `0600`），切号与回滚时非侵入同步同源 `antigravity-oauth-token` 与 `jetski-standalone-oauth-token`（不干扰 `@google/gemini-cli`）。针对 `2.34.0+` 单一活跃会话限制，当前账号保持免密实时刷新；未激活备用账号在过期前自动补刷、过期后静默跳过并按重置时间标示 **「预计已重置」** 供智能推荐参考，切回时自动同步最新余额。
-- **思考档位折叠、价格表热同步与独立双语/HUD 开关**：汇总视图自动合并同一基座模型的 `-low`～`-max` / `-tiered` 变体（请求明细保留原始标识）；支持通过 GitHub Raw / jsDelivr 在线热同步公开定价表（带 `ETag` 与 SHA-256 校验）；在设置或浮窗随时热切换 **跟随系统 / 简体中文 / English**，切回官方英文时仍可独立保持英文 HUD。
-
----
-
-## 安装与升级
-
-- **macOS（原生主线）**：macOS 14 (Sonoma) 或更高版本、官方正式版 `/Applications/Antigravity.app`（不支持也不干扰 Insiders 预览版），内置运行环境、零外部依赖。
-  - SHA-256 校验（可选）：`shasum -a 256 -c GravityBox-<version>-arm64.dmg.sha256`
-  - 无损升级：退出旧版 GravityBox 后将新版拖入 `/Applications` 替换，或在 **关于** 页检查更新（默认关闭后台检查）。
-  - GitHub Releases 提供 Apple Silicon（`arm64`）DMG；Intel（`x86_64`）用户在源码目录运行 `npm ci && npm run verify && npm run package:mac`，再安装本地产出的 DMG（升级时拉取新版源码重新构建）。
-- **Windows x64（社区共建端）**：Windows 10/11 x64（需系统 WebView2 运行时）及官方正式版 Antigravity；通过 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 直接提供开箱即用的自包含安装版（`GravityBox-<version>-win-x64-setup.exe`）与便携版（`GravityBox-<version>-win-x64.zip`，均附 `.sha256` 校验文件），**普通用户无需自行编译打包**。
-  - PowerShell 校验（可选）：`Get-FileHash GravityBox-<version>-win-x64.zip -Algorithm SHA256`
-- **本地数据与缓存路径**：
-  - macOS：状态库 `~/Library/Application Support/GravityBox`（缓存位于 `~/Library/Caches/GravityBox`）
-  - Windows：状态库 `%APPDATA%\GravityBox`（缓存位于 `%LOCALAPPDATA%\GravityBox\Cache`，日志位于 `%LOCALAPPDATA%\GravityBox\Logs`）
-
-<details>
-<summary>进阶可选：为过期备用账号配置后台云端刷新凭据</summary>
-
-日常使用（多账号切号、当前账号实时配额、HUD 状态栏、用量账单与汉化）无需此配置。仅当需要未激活备用账号在过期后继续自动拉取云端配额时，才需在 `~/Library/Application Support/GravityBox/.env`（macOS）或 `%APPDATA%\GravityBox\.env`（Windows）中写入兼容的 OAuth 客户端凭据：
-
-```bash
-GRAVITYBOX_GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
-GRAVITYBOX_GOOGLE_CLIENT_SECRET="your-client-secret"
-```
-
-</details>
+- **Period-Weighted Output Speed (`tok/s`), Sticky By Model / By Effort Toggle & Custom Calendar Ranges (`#35`, thanks to `@Agonie0v0`)**: Computes period-weighted streaming throughput (`total output tokens / total streaming duration`) across all valid streaming samples in the active range (showing `--` on legacy records without duration, compactly formatting high-scale counts/spend while preserving exact values on hover/a11y), adds a sticky **By Model \| By Effort** control on **Usage** synced with both the cost donut chart and model rows (preserving untranslated English effort pills), and adds a conditional **Custom** date range bar with cross-platform calendar pickers (7-day default, up to 3660 days, adaptive 24h / daily / ISO-week / monthly trend buckets, 8-entry LRU cache, and read-only badge inheritance in **Request Log**).
+- **Account Privacy Masking & Silent Delete Snapshot Cleanup**: Adds an inline pure-glyph eye toggle with subtle blink/fade motion (respecting Reduce Motion) next to account/section headers in **Overview**, **Accounts**, and the menu bar / tray panel, plus global shortcuts (`⇧⌘M` and the **View** menu on macOS; `Ctrl+Shift+M` on Windows). Masks nicknames (`first char + •••`) and emails across account cards, advisor banners, SSH companions, usage filters, request logs, switch/delete confirmations, accessibility labels, inline modal errors, and toasts—while keeping right-click raw email copy on macOS Overview and raw nicknames inside Rename inputs. Deleting an account automatically purges matching recovery credentials and snapshots in `account-switch-journal-stable.json` (including `go-keyring-base64:` payloads and double-Base64 Protobuf `userStatus` rows while protecting interrupted transactions) and stops writing `accounts-removed/` archives while clearing legacy entries for that account.
+- **macOS Intel (`x86_64`) Source Build & Architecture-Safe Updater**: Derives Swift target triples, Mach-O single-architecture `lipo` assertions (main app + embedded Node), pinned headless test browser downloads (`mac-arm64` / `mac-x64`), and copyable About environment architecture labels from host architecture; in-app updates only accept packages matching the running build architecture. *(GitHub Releases distributes Apple Silicon `arm64` DMGs; Intel users build locally from source.)*
+- **Auto-Open, Process Isolation & Safe Relaunch**: Enabling **Settings → Auto-Open Antigravity on Launch** keeps GravityBox in the menu bar / system tray and launches Antigravity with `--remote-debugging-port=0`; when Antigravity was opened without a debugging port, **Safe Relaunch to Connect** performs a graceful exit and reconnect (respecting Windows UIPI / same-user SID boundaries without force-killing), while isolating `chrome_crashpad_handler` and detached daemons (`language_server` / `sidecar`) during switching and maintenance.
+- **Zero-SSH Remote Windows & Unified Local + SSH Ledger**: Adapts Antigravity `2.33.0+` SSH remote windows over local CDP without spawning external `ssh` processes—delivering bilingual UI, live HUD, isolated read-only `Local / SSH: <host>` quota views, and active-SSH safety reminders. Incrementally syncs remote usage into the local read-only SQLite ledger (deduplicated by trajectory ID with timeline attribution), surfacing `Local % · SSH %` splits and `Environment × Account` filters.
+- **Pure-Data Dictionary Hot-Sync, Adaptive-Theme HUD, `2.36.0` Parity & View Guards**: Adds an opt-in **Auto-Sync UI Dictionary** toggle under **Settings → Refresh & Sync** (fetches pure-data dictionary and bundle manifests exclusively from official read-only repo endpoints—never executable code); adapts Telemetry HUD cards to Antigravity's native Light/Dark theme hues, tracks `2.34.0+` BTW side-question panes with cloned-prefix deduplication, isolates hidden sub-tabs and `2.36.0` floating composers, supports `2.36.0` dictionaries and `/feeds` routes (with adaptive fallback for newer releases), strengthens entity/user-content guards across code/diffs/CSV/LSP/notebooks, and adds `GPUPersistentCache` to safe cache cleanup.
+- **TUN-Free HTTP / HTTPS Proxy Support**: Choose **Off**, **Follow System Proxy**, or **Manual** `http://` / `https://` proxy in **Settings** (PAC and SOCKS5 are not supported). Injects `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` into Antigravity without needing a TUN mode, reuses the configured proxy for GravityBox outbound requests, and detects proxy mismatches or shell overrides.
+- **JSON Account Management, `agy` CLI Sync & Local-Only / Manual-Only Quotas**: Save the live account, batch-import JSON files/directories (deduplicated by email), or export confirmed backups (`0600` on macOS); switching and rollback sync existing `antigravity-oauth-token` and `jetski-standalone-oauth-token` CLI credentials without touching `@google/gemini-cli`. Direct cloud quota API calls have been completely retired: quotas are observed solely from running local or SSH official `language_server` processes across 6 refresh intervals (`Manual Only` / `5` / `10` / `15` / `30` / `60 min`), with **Manual Only** enforcing true zero background polling; standby accounts refresh upon switching back and mark passed resets as **Est. Reset** for **Standby Advisor**.
+- **Thinking-Variant Folding, Live Pricing Feed & Independent Language/HUD Control**: Overview and tray summaries fold `-low` through `-max` and `-tiered` variants under each base model (preserving raw names in **Request Log**); supports live catalog updates via GitHub Raw / jsDelivr with `ETag` and SHA-256 verification, and hot-switches `Follow System` / `English` / `简体中文` while allowing Antigravity to stay in English with the English HUD enabled.
 
 ---
 
-## 安全与隐私边界
+## Installation & Upgrades
 
-| 安全原则 | 工程实现 |
+- **macOS (Primary)**: Requires macOS 14 (Sonoma) or later and official stable `/Applications/Antigravity.app` (Insiders is neither supported nor altered). Zero external runtime dependencies.
+  - **Homebrew Cask (Recommended · Apple Silicon)**: Install with `brew install --cask enzoo404/tap/gravitybox` and upgrade with `brew upgrade --cask gravitybox` (preserves user data); run `xattr -cr /Applications/GravityBox.app` if Gatekeeper blocks first launch.
+  - **Manual DMG & Checksum**: Quit GravityBox and drag the new app over `/Applications/GravityBox.app` (or enable **Auto-Check Updates** in **About**, off by default); optional checksum check: `shasum -a 256 -c GravityBox-<version>-arm64.dmg.sha256`.
+  - GitHub Releases provides the Apple Silicon (`arm64`) DMG. On Intel (`x86_64`), run `npm ci && npm run package:mac` from source, then install the resulting local DMG; to upgrade on Intel, rebuild from the newer source.
+- **Windows x64 (Preview)**: Requires Windows 10/11 x64, system WebView2 runtime, and official stable Antigravity.
+  - **Verified PowerShell Install (Recommended)**: Use the snippet in [Quick Start](#windows-x64-preview) or [`tools/install-win.ps1`](tools/install-win.ps1) to fetch the official installer and enforce `.sha256` verification before launch; re-running upgrades in place while preserving user data.
+  - **Manual Download & Checksum**: Prebuilt self-contained artifacts (`GravityBox-<version>-win-x64-setup.exe` and portable `GravityBox-<version>-win-x64.zip` with `.sha256` sidecars) are distributed via [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest)—**end users do not need to build from source**; optional check: `Get-FileHash GravityBox-<version>-win-x64.zip -Algorithm SHA256`.
+- **Persistent User Data**:
+  - macOS: `~/Library/Application Support/GravityBox` (caches in `~/Library/Caches/GravityBox`)
+  - Windows: `%APPDATA%\GravityBox` (caches in `%LOCALAPPDATA%\GravityBox\Cache`, logs in `%LOCALAPPDATA%\GravityBox\Logs`)
+
+---
+
+## Security & Privacy
+
+| Guarantee | Mechanism |
 | :--- | :--- |
-| **零遥测零上报** | 无第三方统计或崩溃上报 SDK，无后台静默外联请求；更新检查与价格同步默认均关闭。 |
-| **不改动官方包** | 仅通过本机回环（`127.0.0.1`）CDP 隔离世界运行，不解包、不改写、不重签名官方 Antigravity 安装包或可执行文件。 |
-| **用户内容隔离** | 输入框草稿、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 代码/输出区、终端输出、文件名与项目名由 DOM 选择器与白名单严格隔离。 |
-| **本机隔离存储与 IPC 鉴权** | **macOS**：`~/Library/Application Support/GravityBox`（`0700`/`0600`）、Keychain 与 Unix Domain Socket IPC。<br/>**Windows**：`%APPDATA%\GravityBox`、Windows Credential Manager（2560 字节守卫与内存清零）、带 256-bit `authToken` 及同用户 SID/完整性校验的随机 Named Pipe、最小权限 Tauri CSP/URL 白名单、`IFileOperation` 回收站路径守卫及 UIPI 优雅退出边界。 |
-| **隐私遮挡与删号清理** | 支持一键脱敏界面昵称、邮箱、确认框、报错/Toast 与辅助功能标签；删除账号时自动清理关联切号恢复凭据/快照及历史 `accounts-removed/` 留档，且不再写入新留档副本。 |
+| **Zero Telemetry & Opt-In Outbound Only** | No analytics SDKs, crash reporting, direct cloud quota polling, or protocol bridges. All three controlled read-only outbound features (**update checks**, **pricing feed sync**, and **pure-data dictionary hot-sync**) default to Off and never download executable code; **Manual Only** quota mode performs zero background polling. |
+| **Untouched Official App** | Runs via local loopback (`127.0.0.1`) CDP isolated worlds; never unpacks or alters the official Antigravity bundle or executable. |
+| **Protected User Content** | Composers, drafts, chat history, code blocks, diffs, CSV viewports, LSP references, notebook code/outputs, terminal logs, and workspace names are excluded by DOM allowlists/guards. |
+| **Scoped Local Storage & IPC** | **macOS**: `~/Library/Application Support/GravityBox` (`0700`/`0600`), Keychain, and Unix Domain Socket IPC.<br/>**Windows**: `%APPDATA%\GravityBox`, Credential Manager (2560-byte guard & buffer zeroization), randomized Named Pipe with 256-bit `authToken` + same-user SID / integrity verification, strict Tauri CSP / URL allowlist, `IFileOperation` Recycle Bin guards, and UIPI-compliant graceful close. |
+| **UI Masking & Delete Cleanup** | One-click privacy masking hides nicknames, emails, alerts/toasts, confirmations, and accessibility labels across surfaces. Deleting an account purges matching switch recovery credentials/snapshots and legacy `accounts-removed/` archives while never writing new deletion copies. |
 
 ---
 
-## 架构与源码构建
+## Architecture & Build
 
 ```mermaid
 flowchart LR
-  UI["桌面前端<br/>macOS: Swift 6 / AppKit · Win: Tauri 2 / React"] <-->|"macOS: UDS · Win: SID 鉴权 Named Pipe"| Core["核心引擎 (Node 22 / TypeScript)<br/>四阶段切号 · 只读 SQLite 账本 · 配额融合"]
-  Core -->|"本机回环 CDP (零改包)"| IDE["官方正式版 Antigravity<br/>界面热汉化 · 对话状态栏 HUD"]
-  Core -->|"只读快照 + 废纸篓 / 回收站还原"| Local["本机数据与凭据<br/>macOS App Support / Keychain · Win %APPDATA% / 凭据管理器"]
+  UI["Desktop UI<br/>macOS: Swift 6 / AppKit · Win: Tauri 2 / React"] <-->|"macOS: UDS · Win: SID-Verified Named Pipe"| Core["Core Engine (Node 22 / TypeScript)<br/>4-Phase Switch · SQLite Ledger · Quota Fusion"]
+  Core -->|"Loopback CDP (Zero Binary Mod)"| IDE["Official Antigravity Stable<br/>Runtime i18n · Telemetry HUD"]
+  Core -->|"Read-Only SQLite + Trash / Recycle Bin"| Local["Local App Data & Credentials<br/>macOS App Support / Keychain · Win %APPDATA% / CredMan"]
 ```
 
-- **macOS 构建依赖**：Xcode Command Line Tools 与匹配构建架构（`arm64` 或 `x64`）的 Node.js `>=22.15.0 <23`。运行 `node tools/setup-test-browser.mjs` 准备固定版本的无头浏览器，也可指定 `CHROME_BIN`。
-- **Windows 构建依赖**：Windows 10/11 x64、Node.js `>=22.15.0 <23`、Rust（`cargo` / `rustc`）、MSVC 与 WebView2 构建工具（构建 `.exe` 安装包另需 NSIS）。维护者与 CI 亦可通过手动运行 `Package Windows (Artifact Only)` 工作流直接产出预构建 Windows 测试包。
+- **macOS Build**: Requires Xcode Command Line Tools and Node.js `>=22.15.0 <23` matching the build architecture (`arm64` or `x64`). Run `node tools/setup-test-browser.mjs` to prepare the pinned headless browser, or provide `CHROME_BIN`.
+- **Windows Build**: Requires Windows 10/11 x64, Node.js `>=22.15.0 <23`, Rust (`cargo` / `rustc`), MSVC & WebView2 build tools (plus NSIS for `-setup.exe`). Maintainers/CI also produce prebuilt Windows artifacts via the manual `Package Windows (Artifact Only)` workflow.
 
 ```bash
 git clone https://github.com/Enzoo404/gravitybox.git
 cd gravitybox
 npm ci
 
-npm test                # 编译 TS、校验价格资产并运行单元/集成测试
-npm run check:swift     # Swift 6 AppKit 编译与布局检查（macOS）
-npm run verify          # 全量发布门禁（TS + 单测 + 无头浏览器 E2E + Swift -O + 词典门禁）
-npm run package:mac     # 按本机 macOS 架构（arm64 / x86_64）构建 .app 与 .dmg
-npm run test:win        # 运行后端快测 + Win32 助手与 Tauri Rust 测试（Windows）
-npm run package:win     # 构建 Windows 自包含 .zip（附加 --installer 生成 NSIS .exe）
+npm test                # Build TS, verify pricing parity, and run unit/integration suites
+npm run check:swift     # Typecheck Swift 6 AppKit UI and test harness (macOS)
+npm run verify          # Full gate: TS, tests, headless browser CDP E2E, Swift -O (macOS), dict gates
+npm run package:mac     # Build .app and .dmg for the local macOS architecture (arm64 / x86_64)
+npm run smoke:mac       # Smoke-test packaged macOS DMG checksum, app layout/signing & UDS IPC
+npm run test:win        # Run backend fast tests + Win32 helper & Tauri Rust tests (Windows)
+npm run package:win     # Build self-contained Windows .zip (pass --installer for NSIS .exe)
+npm run smoke:win       # Smoke-test Windows portable/installer package & Named Pipe IPC (Windows)
 ```
 
 <details>
-<summary>仓库目录结构</summary>
+<summary>Repository layout</summary>
 
 ```text
 gravitybox/
-├── native/       # Swift 6 / AppKit 主控制台、MenuFloatingPanel、双语运行时与更新器（macOS）
-├── src/          # TypeScript 核心引擎（IPC、双语控制、四阶段切号、配额融合、SQLite 账本、HUD、platform/）
-├── windows/      # 同仓隔离的 Windows x64 客户端（win-helper Rust Win32 助手 + Tauri 2 / React 桌面端）
-├── runtime/      # CDP 注入脚本（DOM 增量翻译、保护守卫与双语 Telemetry HUD）
-├── dict/         # 分层词典与本地覆盖配置
-├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.35.2）
-├── assets/       # 图标、i18n 语言包、模型目录、时序价格表与 macOS Retina 实机截图
-├── test/         # 单元/集成、无头 Chromium 浏览器回归、跨平台隔离及原生 Swift UI 测试套件
-└── tools/        # 发布完整性校验、隐私扫描、文档检查、截图生成、DMG 与 Windows 打包脚本
+├── native/       # Swift 6 / AppKit console, MenuFloatingPanel, L10n runtime, updater (macOS)
+├── src/          # Node 22 / TypeScript backend (IPC, i18n, atomic switch, quota, SQLite ledger, HUD, platform/)
+├── windows/      # Co-located Windows x64 client (win-helper Rust Win32 helper + Tauri 2 / React app)
+├── runtime/      # CDP isolated-world scripts (DOM localization engine, guards, Telemetry HUD)
+├── dict/         # Layered bilingual dictionaries and custom overrides
+├── ui-strings/   # Versioned official bundle extraction snapshots (2.23.0 – 2.36.0)
+├── assets/       # Icons, i18n JSON packs, model catalog, pricing feed, macOS Retina screenshots
+├── test/         # Unit, integration, headless Chromium E2E, cross-platform & Swift UI layout suites
+└── tools/        # Release integrity, privacy check, docs parity, screenshot, DMG & Windows packaging scripts
 ```
 
 </details>
 
 ---
 
-## 常见问题
+## FAQ
 
 <details>
-<summary><b>为什么切号前需要先退出 Antigravity？</b></summary>
+<summary><b>Why must Antigravity be closed before switching accounts?</b></summary>
 
-Antigravity 运行时会持续持有本地 SQLite（`state.vscdb`）与认证文件锁，后台强杀或覆写运行中的数据库文件存在损库与草稿丢失风险。GravityBox 先确认安全退出（仅使用优雅关闭），再执行四阶段快照切换并在异常时原位回滚，切号动作始终由你确认。
+Antigravity holds live SQLite (`state.vscdb`) and credential locks while running. Force-killing or overwriting files underneath an active instance risks database corruption or lost drafts. GravityBox checks for a clean exit first (using graceful close only), writes via a 4-phase snapshot transaction, and rolls back automatically on failure—requiring user confirmation every time.
 
 </details>
 
 <details>
-<summary><b>只想开启输入框 HUD，不汉化 Antigravity 可以吗？</b></summary>
+<summary><b>Can I use only the Telemetry HUD without translating the IDE?</b></summary>
 
-可以。在 **设置 → 显示语言** 中选择 **English**，同时保持 **对话状态栏** 开关开启，Antigravity 将保持原生英文界面并在输入框下方展示英文 HUD。
+Yes. Set **Settings → Display Language** to **English** and keep **Session HUD** enabled. Both GravityBox and Antigravity stay in English while displaying the English HUD beneath the chat composer.
 
 </details>
 
 <details>
-<summary><b>如何卸载 GravityBox？</b></summary>
+<summary><b>How do I uninstall GravityBox?</b></summary>
 
-退出 GravityBox（官方 Antigravity 从未被修改过，无需额外还原）：
-- **macOS**：将 `/Applications/GravityBox.app` 移入废纸篓即可；如无需保留历史账单与账号配置，再删除 `~/Library/Application Support/GravityBox`。
-- **Windows**：运行卸载程序（或删除便携目录），如无需保留历史账单与账号配置，再删除 `%APPDATA%\GravityBox` 与 `%LOCALAPPDATA%\GravityBox`。
+Quit GravityBox (Antigravity requires no cleanup because its files are never altered):
+- **macOS**: Move `/Applications/GravityBox.app` to Trash, and optionally remove `~/Library/Application Support/GravityBox`.
+- **Windows**: Run the uninstaller (or delete the portable `GravityBox` folder), and optionally remove `%APPDATA%\GravityBox` and `%LOCALAPPDATA%\GravityBox`.
 
 </details>
 
 ---
 
-## 参与贡献、致谢与开源协议
+## Contributing, Acknowledgements & License
 
-提交代码或反馈请先阅读 [CONTRIBUTING.md](./CONTRIBUTING.md)、[CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)、[SECURITY.md](./SECURITY.md) 与 [CHANGELOG.md](./CHANGELOG.md)，欢迎在 [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues) 提交讨论。
+See [CONTRIBUTING.md](./CONTRIBUTING.md), [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md), [SECURITY.md](./SECURITY.md), and [CHANGELOG.md](./CHANGELOG.md). Feedback and bug reports are welcome via [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues).
 
-**致谢**：
-- **贡献者**：`@Agonie0v0`、`@lvyandev`
-- **交流社区**：感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
+**Acknowledgements**:
+- **Contributors**: `@Agonie0v0`, `@lvyandev`
+- **Community**: Thanks to [LINUX DO](https://linux.do/) for providing an open-source sharing and technical discussion platform.
 
 <div align="center">
   <a href="https://star-history.com/#Enzoo404/gravitybox&Date">
@@ -386,5 +411,5 @@ Antigravity 运行时会持续持有本地 SQLite（`state.vscdb`）与认证文
 </div>
 
 <p align="center">
-  <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 第三方许可见 <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · 与 Google、Apple 或 Microsoft 官方无从属或背书关系。</sub>
+  <sub>Released under the <a href="./LICENSE">MIT License</a> · Third-party notices in <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · Not affiliated with or endorsed by Google, Apple, or Microsoft.</sub>
 </p>

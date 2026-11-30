@@ -438,10 +438,10 @@ export function OverviewPage() {
                   type="button"
                   title={`${host.hostLabel} · ${t(sshStateI18nKey(host.state))}`}
                   className={`gb-segmented-btn ${selectedEnvId === host.id ? 'active' : ''}`}
-                  style={{ height: 22, padding: '0 8px', fontSize: 11, maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                  style={{ height: 22, padding: '0 8px', fontSize: 11, maxWidth: 140, minWidth: 0 }}
                   onClick={() => handleSelectEnv(host.id)}
                 >
-                  {host.hostLabel}
+                  <span className="gb-ellipsis-text">{host.hostLabel}</span>
                 </button>
               ))}
             </div>

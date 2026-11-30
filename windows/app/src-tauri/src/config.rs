@@ -106,6 +106,9 @@ const MAX_CONFIG_BYTES: u64 = 1_048_576;
 fn normalize_ui_config(mut cfg: UiConfig) -> UiConfig {
     cfg.schema = 2;
     cfg.application_channel = "stable".to_string();
+    if !matches!(cfg.quota_refresh_minutes, 0 | 5 | 10 | 15 | 30 | 60) {
+        cfg.quota_refresh_minutes = 0;
+    }
     cfg.menu_selected_tab = cfg.menu_selected_tab.min(2);
     cfg.menu_usage_period = cfg.menu_usage_period.min(3);
     if cfg.menu_usage_environment_id.trim().is_empty() {

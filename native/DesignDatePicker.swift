@@ -807,7 +807,7 @@ final class DesignCalendarPopoverViewController: NSViewController {
             self?.handlePickedDate(picked)
         }
         self.gridView.onRequestMonthStep = { [weak self] delta in
-            self?.stepDisplayedMonth(by: delta)
+            self?.stepDisplayedMonth(by: delta, preserveFocusedDate: true)
         }
         self.gridView.onDismissRequested = { [weak self] in
             self?.onDismissRequested?()
@@ -941,7 +941,7 @@ final class DesignCalendarPopoverViewController: NSViewController {
         gridView.updateFirstWeekday(isEn ? 1 : 2)
     }
 
-    func reloadCalendar() {
+    func reloadCalendar(preserveFocusedDate: Bool = false) {
         let isEn = L10n.shared.isEnglish
         let formatter = isEn ? Self.enMonthFormatter : Self.zhMonthFormatter
         formatter.timeZone = calendar.timeZone
@@ -954,7 +954,8 @@ final class DesignCalendarPopoverViewController: NSViewController {
             rangeStartDate: rangeStartDate,
             rangeEndDate: rangeEndDate,
             pickerRole: pickerRole,
-            isInvalid: isInvalid
+            isInvalid: isInvalid,
+            preserveFocusedDate: preserveFocusedDate
         )
     }
 
@@ -974,10 +975,10 @@ final class DesignCalendarPopoverViewController: NSViewController {
         reloadCalendar()
     }
 
-    private func stepDisplayedMonth(by delta: Int) {
+    private func stepDisplayedMonth(by delta: Int, preserveFocusedDate: Bool = false) {
         if let next = calendar.date(byAdding: .month, value: delta, to: displayedMonthStart) {
             displayedMonthStart = Self.startOfMonth(for: next, calendar: calendar)
-            reloadCalendar()
+            reloadCalendar(preserveFocusedDate: preserveFocusedDate)
         }
     }
 
@@ -1082,11 +1083,14 @@ final class DesignCalendarGridView: NSView {
         rangeStartDate: Date?,
         rangeEndDate: Date?,
         pickerRole: DesignDatePicker.PickerRole,
-        isInvalid: Bool
+        isInvalid: Bool,
+        preserveFocusedDate: Bool = false
     ) {
         self.monthStart = monthStart
         self.selectedDate = selectedDate
-        self.focusedDate = selectedDate
+        if !preserveFocusedDate {
+            self.focusedDate = selectedDate
+        }
         self.minDate = minDate
         self.maxDate = maxDate
         self.rangeStartDate = rangeStartDate

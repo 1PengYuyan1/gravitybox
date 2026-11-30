@@ -108,6 +108,7 @@ export interface RemoteIdentityObservedInfo {
   remoteKey: string;
   live: LiveLanguageServerStatus;
   observedAtMs: number;
+  quotaIncluded?: boolean;
 }
 
 export interface RemoteUsageSyncLedgerPort {
@@ -135,6 +136,7 @@ export interface SyncRemoteSessionUsageOptions {
   concurrency?: number;
   budgetMs?: number;
   identityVerifyCooldownMs?: number;
+  includeQuotaInIdentityProbe?: boolean;
   force?: boolean;
   signal?: AbortSignal;
 }
@@ -167,6 +169,7 @@ export interface RemoteUsageSyncCoordinatorOptions {
   perTargetBudgetMs?: number;
   targetConcurrency?: number;
   identityVerifyCooldownMs?: number;
+  includeQuotaInIdentityProbe?: boolean | (() => boolean);
   onIdentityObserved?: (info: RemoteIdentityObservedInfo) => void;
   onCommitted?: (info: { revision: number; eventsSaved: number; receiptsUpdated: number }) => void;
 }
@@ -1043,7 +1046,11 @@ export async function syncRemoteSessionUsage(
     (!effectiveEmail && Boolean(observationStore));
 
   if (shouldVerifyIdentity && typeof target.rpcClient.probeUserAndQuota === 'function') {
-    const probeRaced = await raceWithRemainingBudget(target.rpcClient.probeUserAndQuota());
+    const includeQuota = options.includeQuotaInIdentityProbe !== false;
+    const probeCall = includeQuota
+      ? target.rpcClient.probeUserAndQuota()
+      : target.rpcClient.probeUserAndQuota({ includeQuota: false });
+    const probeRaced = await raceWithRemainingBudget(probeCall);
     if (probeRaced.timedOut) {
       return emptyFailure(false, true, 'aborted_by_budget');
     }
@@ -1062,6 +1069,7 @@ export async function syncRemoteSessionUsage(
         remoteKey: target.remoteKey,
         live: probeRes.data,
         observedAtMs: nowMs,
+        quotaIncluded: includeQuota,
       });
     }
   } else if (effectiveEmail && !effectiveLocalAccountId && options.resolveMatchedLocalAccountId) {
@@ -1669,6 +1677,7 @@ export class RemoteUsageSyncCoordinator {
   private readonly perTargetBudgetMs: number;
   private readonly targetConcurrency: number;
   private readonly identityVerifyCooldownMs: number;
+  private readonly includeQuotaInIdentityProbe: boolean | (() => boolean);
   private readonly onIdentityObserved?: (info: RemoteIdentityObservedInfo) => void;
   private readonly onCommitted?: (info: { revision: number; eventsSaved: number; receiptsUpdated: number }) => void;
   private readonly lastIdentityVerifiedAtByEnv = new Map<string, number>();
@@ -1690,6 +1699,7 @@ export class RemoteUsageSyncCoordinator {
     this.perTargetBudgetMs = Math.max(50, options.perTargetBudgetMs ?? options.budgetMs ?? DEFAULT_PER_TARGET_BUDGET_MS);
     this.targetConcurrency = Math.max(1, Math.min(4, Math.floor(options.targetConcurrency ?? DEFAULT_TARGET_CONCURRENCY)));
     this.identityVerifyCooldownMs = Math.max(0, options.identityVerifyCooldownMs ?? DEFAULT_IDENTITY_VERIFY_COOLDOWN_MS);
+    this.includeQuotaInIdentityProbe = options.includeQuotaInIdentityProbe ?? true;
     this.onIdentityObserved = options.onIdentityObserved;
     this.onCommitted = options.onCommitted;
   }
@@ -1867,12 +1877,18 @@ export class RemoteUsageSyncCoordinator {
             orphanCounts.clear();
           }
 
+          const includeQuota =
+            typeof this.includeQuotaInIdentityProbe === 'function'
+              ? Boolean(this.includeQuotaInIdentityProbe())
+              : this.includeQuotaInIdentityProbe;
+
           results[idx] = await syncRemoteSessionUsage({
             target: targetForSync,
             receipts: receiptsSnapshot,
             observationStore: this.observationStore,
             resolveMatchedLocalAccountId: this.resolveMatchedLocalAccountId,
             identityVerifyCooldownMs: this.identityVerifyCooldownMs,
+            includeQuotaInIdentityProbe: includeQuota,
             knownParentExecutionIds: this.knownExecutionIdsByEnv.get(envId),
             orphanParentNotFoundCounts: orphanCounts,
             onParentExecutionIdsObserved: ids => {
