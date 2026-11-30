@@ -578,7 +578,8 @@ test('IT-10: package-mac copyExecutableFile 复制 0o555 只读二进制后显�
   await chmod(src, 0o555);
   await copyExecutableFile(src, dest);
   const st = await stat(dest);
-  assert.equal(st.mode & 0o777, 0o755);
+  // Windows NTFS ignores POSIX +x bits; clearing read-only from 0o555 yields 0o666 instead of 0o755.
+  assert.equal(st.mode & 0o777, process.platform === 'win32' ? 0o666 : 0o755);
 });
 
 test('IT-11: assets/model-catalog.json 元数据完整（白名单 raw 变体原样自映射、非白名单 0 原始 ID 名称、0 缺名、0 缺容量、无 1M/2M 虚假容量）', async () => {

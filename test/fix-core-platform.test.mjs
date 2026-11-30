@@ -69,7 +69,7 @@ import { IdempotencyStore } from '../dist/ipc-idempotency.js';
 import { recoverAccountCommit, recoverFileSet } from '../dist/files.js';
 import { readPluginCatalog } from '../dist/plugin-catalog.js';
 import { resolveLocale, translate } from '../dist/i18n.js';
-import { computeWindowsStateHash16 } from '../dist/platform/ipc.js';
+import { computeWindowsStateHash16, resolveIpcEndpoint } from '../dist/platform/ipc.js';
 import { isPathUnder } from '../dist/platform/paths.js';
 import { CDP } from '../dist/cdp.js';
 import { parseVerifiedLoopbackIpv4Ports } from '../dist/discovery.js';
@@ -672,15 +672,18 @@ test('1A-08: asar.ts 校验 headerSize/pickle 边界、fstatSync 截断、安全
 
 test('1A-09: sendIpcRequestToEndpoint 在对端未发换行即关闭连接时立刻 reject，绝不挂起', async t => {
   const dir = await makeTempDir(t, 'gb-ipc-eof-');
-  const sockPath = join(dir, 'eof.sock');
+  const endpoint = resolveIpcEndpoint(dir);
   const srv = createServer(sock => {
     sock.once('data', () => sock.end());
   });
-  await new Promise(resolve => srv.listen(sockPath, resolve));
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(endpoint, resolve);
+  });
   t.after(() => new Promise(resolve => srv.close(() => resolve())));
 
   const start = Date.now();
-  await assert.rejects(() => sendIpcRequestToEndpoint(sockPath, { command: 'ping' }, 5000));
+  await assert.rejects(() => sendIpcRequestToEndpoint(endpoint, { command: 'ping' }, 5000));
   assert.ok(Date.now() - start < 2000, '对端干净关连时必须毫秒级 reject');
 });
 
