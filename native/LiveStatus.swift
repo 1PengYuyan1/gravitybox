@@ -23,7 +23,7 @@ struct LiveStatus {
     var pending = 0
     var activeAccountEmail = ""
     var activeFiveHourQuota: Int? = nil
-    var activeSubscriptionTier = "FREE"
+    var activeSubscriptionTier = ""
     var accountsRevision = ""
     var pricingRevision = ""
     var liveAccountEmail = ""
@@ -57,7 +57,7 @@ struct LiveStatus {
         pending = raw["newStringsCount"] as? Int ?? 0
         activeAccountEmail = raw["activeAccountEmail"] as? String ?? ""
         activeFiveHourQuota = raw["activeFiveHourQuota"] as? Int
-        activeSubscriptionTier = raw["activeSubscriptionTier"] as? String ?? "FREE"
+        activeSubscriptionTier = raw["activeSubscriptionTier"] as? String ?? ""
         accountsRevision = (raw["accountsRevision"] as? String) ?? "\(raw["accountsRevision"] ?? "")"
         pricingRevision = raw["pricingRevision"] as? String ?? ""
         liveAccountEmail = raw["liveAccountEmail"] as? String ?? ""

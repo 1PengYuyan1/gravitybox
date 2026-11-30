@@ -20,15 +20,29 @@ final class L10n {
     private static let defaultLegacyCode = "zh-Hans"
     private static let preferredOrder = ["zh-Hans", "zh-Hant", "en", "ja", "fr"]
 
+    private static let placeholderRegex = try! NSRegularExpression(pattern: "\\{(\\w+)\\}", options: [])
+
     private let lock = NSRecursiveLock()
     private var packs: [String: AppLocalePack] = [:]
-    private(set) var configuredLanguage: String = "system"
-    private(set) var currentLocale: String = "zh-Hans"
+    private var _configuredLanguage: String = "system"
+    private var _currentLocale: String = "en"
+
+    var configuredLanguage: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return _configuredLanguage
+    }
+
+    var currentLocale: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return _currentLocale
+    }
 
     private init() {
         reloadPacks()
         lock.lock()
-        currentLocale = resolveLocaleLocked(configuredLanguage)
+        _currentLocale = resolveLocaleLocked(_configuredLanguage)
         lock.unlock()
     }
 
@@ -62,8 +76,8 @@ final class L10n {
         }
         lock.lock()
         packs = loaded
-        if !loaded.isEmpty, packs[currentLocale] == nil {
-            currentLocale = resolveLocaleLocked(configuredLanguage)
+        if !loaded.isEmpty, packs[_currentLocale] == nil {
+            _currentLocale = resolveLocaleLocked(_configuredLanguage)
         }
         lock.unlock()
     }
@@ -106,19 +120,19 @@ final class L10n {
     var currentMeta: AppLocaleMeta? {
         lock.lock()
         defer { lock.unlock() }
-        return packs[currentLocale]?.meta
+        return packs[_currentLocale]?.meta
     }
 
     var foundationLocale: Locale {
         lock.lock()
-        let code = currentLocale
+        let code = _currentLocale
         lock.unlock()
         return Locale(identifier: code)
     }
 
     var isEnglish: Bool {
         lock.lock()
-        let code = currentLocale
+        let code = _currentLocale
         lock.unlock()
         return code == "en"
     }
@@ -187,9 +201,9 @@ final class L10n {
             normalizedConfigured = normalizeLocaleLocked(trimmed) ?? "system"
         }
         let nextResolved = resolveLocaleLocked(normalizedConfigured, systemLanguages: systemLanguages)
-        let changed = (configuredLanguage != normalizedConfigured) || (currentLocale != nextResolved)
-        configuredLanguage = normalizedConfigured
-        currentLocale = nextResolved
+        let changed = (_configuredLanguage != normalizedConfigured) || (_currentLocale != nextResolved)
+        _configuredLanguage = normalizedConfigured
+        _currentLocale = nextResolved
         lock.unlock()
         if changed && notify {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
@@ -200,7 +214,7 @@ final class L10n {
     func text(_ key: String, params: [String: CustomStringConvertible] = [:], fallback: String? = nil) -> String {
         lock.lock()
         var visited = Set<String>()
-        var cursor: String? = currentLocale
+        var cursor: String? = _currentLocale
         var resolved: String?
 
         while let code = cursor, !visited.contains(code) {
@@ -217,11 +231,29 @@ final class L10n {
             resolved = packs[Self.defaultFallbackCode]?.strings[key]
         }
         lock.unlock()
-        var output = resolved ?? fallback ?? key
-        if !params.isEmpty {
-            for (name, val) in params {
-                output = output.replacingOccurrences(of: "{\(name)}", with: String(describing: val))
+        let template = resolved ?? fallback ?? key
+        guard !params.isEmpty else { return template }
+        let nsTemplate = template as NSString
+        let matches = Self.placeholderRegex.matches(in: template, options: [], range: NSRange(location: 0, length: nsTemplate.length))
+        guard !matches.isEmpty else { return template }
+        var output = ""
+        var lastLocation = 0
+        for match in matches {
+            let fullRange = match.range
+            let keyRange = match.range(at: 1)
+            if fullRange.location > lastLocation {
+                output += nsTemplate.substring(with: NSRange(location: lastLocation, length: fullRange.location - lastLocation))
             }
+            let name = nsTemplate.substring(with: keyRange)
+            if let val = params[name] {
+                output += String(describing: val)
+            } else {
+                output += nsTemplate.substring(with: fullRange)
+            }
+            lastLocation = fullRange.location + fullRange.length
+        }
+        if lastLocation < nsTemplate.length {
+            output += nsTemplate.substring(from: lastLocation)
         }
         return output
     }

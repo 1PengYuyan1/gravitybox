@@ -59,10 +59,10 @@ final class QuotaBarView: NSView {
             trackPath.lineWidth = 0.5
             trackPath.stroke()
 
-            // 填充长度对应剩余配额，低配额联动警示色/危急色，最小宽度不小于轨道高度以避免 1% 裁切变形
-            if percentageKnown && percentage > 0 {
-                let effectivePct = displayedPercentage > 0 ? displayedPercentage : CGFloat(percentage)
-                let fillW = max(trackRect.height, min(bounds.width, bounds.width * effectivePct / 100.0))
+            // 填充长度对应剩余配额，低配额联动警示色/危急色；允许归零时由 DesignMotion 平滑过渡至空轨
+            if percentageKnown && displayedPercentage > 0.001 {
+                let rawFillW = min(bounds.width, bounds.width * displayedPercentage / 100.0)
+                let fillW = percentage > 0 ? max(trackRect.height, rawFillW) : rawFillW
                 if fillW > 0 {
                     let fillRect = NSRect(x: 0, y: 0, width: fillW, height: bounds.height)
                     NSGraphicsContext.current?.saveGraphicsState()
@@ -187,6 +187,7 @@ final class QuotaBarView: NSView {
         topRow.alignment = .centerY
 
         containerStack = vertical([topRow, trackView], spacing: 4.5)
+        containerStack.detachesHiddenViews = true
         containerStack.alignment = .leading
 
         super.init(frame: .zero)
@@ -373,11 +374,22 @@ func designHairline(lightAlpha: CGFloat, darkAlpha: CGFloat) -> NSColor {
 // MARK: - UsageTrendChartView (CoreGraphics Bar Chart for Hourly/Daily Token Usage)
 final class UsageTrendChartView: NSView {
     static func todayPoints(_ hourly: [[String: Any]]) -> [Point] {
+        hourlyPoints(hourly, isToday: true, datePrefix: nil)
+    }
+
+    static func hourlyPoints(_ hourly: [[String: Any]], isToday: Bool, datePrefix: String? = nil) -> [Point] {
         var hourMap: [String: Int] = [:]
+        var resolvedDate = (datePrefix ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         for h in hourly {
-            if let hourStr = h["hour"] as? String, let suffix = hourStr.split(separator: " ").last {
-                let t = (h["total_tokens"] as? Int) ?? (h["totalTokens"] as? Int) ?? 0
-                hourMap[String(suffix), default: 0] += t
+            if let hourStr = h["hour"] as? String {
+                let parts = hourStr.split(separator: " ")
+                if resolvedDate.isEmpty, parts.count >= 2 {
+                    resolvedDate = String(parts[0])
+                }
+                if let suffix = parts.last {
+                    let t = (h["total_tokens"] as? Int) ?? (h["totalTokens"] as? Int) ?? 0
+                    hourMap[String(suffix), default: 0] += t
+                }
             }
         }
         let currentHour = Calendar.current.component(.hour, from: Date())
@@ -385,12 +397,87 @@ final class UsageTrendChartView: NSView {
         for hr in 0..<24 {
             let lbl = String(format: "%02d:00", locale: Locale(identifier: "en_US_POSIX"), hr)
             let val = hourMap[lbl] ?? 0
-            let isFuture = (val == 0 && hr > currentHour)
+            let isFuture = isToday && (val == 0 && hr > currentHour)
             let hourText = L10n.t("menu_panel.trend.hour_label", ["hour": String(format: "%02d", locale: Locale(identifier: "en_US_POSIX"), hr)], fallback: String(format: "%02d时", locale: Locale(identifier: "en_US_POSIX"), hr))
-            let tipText = L10n.t("menu_panel.trend.today_key", ["time": lbl], fallback: "今日 \(lbl)")
+            let tipText = isToday
+                ? L10n.t("menu_panel.trend.today_key", ["time": lbl], fallback: "Today \(lbl)")
+                : (resolvedDate.isEmpty ? lbl : "\(resolvedDate) \(lbl)")
             pts.append(.init(label: hourText, tokens: val, tooltipLabel: tipText, isFuture: isFuture))
         }
         return pts
+    }
+
+    private static let dailyIsoParser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let isoWeekCalendar: Calendar = {
+        var cal = Calendar(identifier: .iso8601)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        return cal
+    }()
+
+    static func dailyPoints(_ daily: [[String: Any]]) -> [Point] {
+        let parsed: [(date: String, tokens: Int)] = daily.map { d in
+            let dateStr = (d["date"] as? String) ?? ""
+            let tokens = (d["total_tokens"] as? Int) ?? (d["totalTokens"] as? Int) ?? 0
+            return (dateStr, max(0, tokens))
+        }
+        guard !parsed.isEmpty else { return [] }
+
+        if parsed.count > 270 {
+            var monthOrder: [String] = []
+            var monthTotals: [String: Int] = [:]
+            for item in parsed {
+                let key = item.date.count >= 7 ? String(item.date.prefix(7)) : item.date
+                if monthTotals[key] == nil { monthOrder.append(key) }
+                monthTotals[key, default: 0] += item.tokens
+            }
+            return monthOrder.map { monthKey in
+                let label = monthKey.count >= 7 ? String(monthKey.dropFirst(2)) : monthKey
+                return .init(label: label, tokens: monthTotals[monthKey] ?? 0, tooltipLabel: monthKey)
+            }
+        }
+
+        if parsed.count > 60 {
+            var weekOrder: [String] = []
+            var weekBuckets: [String: (firstShort: String, lastShort: String, tokens: Int)] = [:]
+            for item in parsed {
+                let shortDate = item.date.count >= 10 ? String(item.date.suffix(5)) : item.date
+                let weekKey: String
+                if item.date.count == 10, let dt = dailyIsoParser.date(from: item.date) {
+                    let noon = dt.addingTimeInterval(12 * 3600)
+                    let yw = isoWeekCalendar.component(.yearForWeekOfYear, from: noon)
+                    let w = isoWeekCalendar.component(.weekOfYear, from: noon)
+                    weekKey = String(format: "%04d-W%02d", locale: Locale(identifier: "en_US_POSIX"), yw, w)
+                } else {
+                    weekKey = item.date
+                }
+                if var existing = weekBuckets[weekKey] {
+                    existing.lastShort = shortDate
+                    existing.tokens += item.tokens
+                    weekBuckets[weekKey] = existing
+                } else {
+                    weekOrder.append(weekKey)
+                    weekBuckets[weekKey] = (shortDate, shortDate, item.tokens)
+                }
+            }
+            return weekOrder.compactMap { key in
+                guard let b = weekBuckets[key] else { return nil }
+                let tip = b.firstShort == b.lastShort ? b.firstShort : "\(b.firstShort) ~ \(b.lastShort)"
+                return .init(label: b.firstShort, tokens: b.tokens, tooltipLabel: tip)
+            }
+        }
+
+        return parsed.map { item in
+            let shortDate = item.date.count >= 10 ? String(item.date.suffix(5)) : item.date
+            return .init(label: shortDate, tokens: item.tokens, tooltipLabel: item.date)
+        }
     }
 
     struct Point: Equatable {
@@ -446,6 +533,19 @@ final class UsageTrendChartView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel(L10n.t("component.chart.bar_a11y", fallback: "Token 用量趋势柱状图"))
+    }
+
+    func setFixedHeight(_ height: CGFloat) {
+        minHeightConstraint?.isActive = false
+        maxHeightConstraint?.isActive = false
+        if let fixedHeightConstraint {
+            fixedHeightConstraint.constant = height
+            fixedHeightConstraint.isActive = true
+        } else {
+            let fixedH = heightAnchor.constraint(equalToConstant: height)
+            fixedH.isActive = true
+            fixedHeightConstraint = fixedH
+        }
     }
 
     func useFlexibleHeight(minHeight: CGFloat = 92, maxHeight: CGFloat? = nil) {
@@ -638,21 +738,53 @@ final class UsageTrendChartView: NSView {
 
         let count = points.count
         let slotWidth = usableWidth / CGFloat(count)
-        let barWidth = min(22, max(4, slotWidth * 0.62))
+        let barWidth = min(22, max(1.0, min(slotWidth * 0.82, max(slotWidth < 4 ? slotWidth * 0.72 : 4, slotWidth * 0.62))))
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
             .foregroundColor: Design.secondary
         ]
 
-        // U12: 动态根据可用宽度自适应抽稀刻度，并施加严格的包围盒几何防碰撞，杜绝 20时 与 23时 挤压重叠
-        let minLabelGap: CGFloat = 8.0
-        let effectiveStep: Int
+        // U12: 24 小时图沿用整点步长；多日/周/月图按可用宽度采样并锚定首尾日期，彻底避免日期挤堆或末日缺失
+        let minLabelGap: CGFloat = 10.0
+        let isHourlySeries = count == 24 && points.allSatisfy { pt in
+            pt.label.contains("时") || pt.label.hasSuffix("h") || pt.label.contains(":")
+        }
+        let hourlyStep: Int
         if usableWidth < 340 {
-            effectiveStep = count > 16 ? 6 : (count > 8 ? 4 : 2)
+            hourlyStep = 6
         } else if usableWidth < 460 {
-            effectiveStep = count > 16 ? 4 : (count > 8 ? 2 : 1)
+            hourlyStep = 4
         } else {
-            effectiveStep = count > 16 ? 3 : (count > 8 ? 2 : 1)
+            hourlyStep = 3
+        }
+
+        var tickCandidateIndices = Set<Int>()
+        var lastLabelDrawX: CGFloat = 0
+        if isHourlySeries {
+            for idx in 0..<count {
+                let isStepMatch = (idx % hourlyStep == 0)
+                let isLastPoint = (idx == count - 1)
+                let isNearLast = (count - 1 - idx < hourlyStep / 2)
+                if (isStepMatch && !isNearLast) || (isLastPoint && !isStepMatch) {
+                    tickCandidateIndices.insert(idx)
+                }
+            }
+        } else if count > 0 {
+            let maxTicks = usableWidth < 360 ? 5 : (usableWidth < 520 ? 6 : 7)
+            let targetTicks = min(count, maxTicks)
+            if targetTicks <= 1 {
+                tickCandidateIndices.insert(0)
+            } else {
+                for tIdx in 0..<targetTicks {
+                    let mapped = Int(round(Double(tIdx) * Double(count - 1) / Double(targetTicks - 1)))
+                    tickCandidateIndices.insert(max(0, min(count - 1, mapped)))
+                }
+            }
+            let lastIdx = count - 1
+            let lastCx = leftPad + (CGFloat(lastIdx) + 0.5) * slotWidth
+            let lastNs = points[lastIdx].label as NSString
+            let lastSz = lastNs.size(withAttributes: labelAttrs)
+            lastLabelDrawX = max(2, min(bounds.width - lastSz.width - 2, lastCx - lastSz.width / 2))
         }
 
         var lastDrawnRight: CGFloat = -999.0
@@ -678,14 +810,15 @@ final class UsageTrendChartView: NSView {
             // 悬停即时跟随微光光标
             if isHovered && !pt.isFuture {
                 let cursorCenterX = animatedHoverX ?? cx
-                let cursorRect = NSRect(x: cursorCenterX - slotWidth * 0.44, y: chartBottom + 1, width: slotWidth * 0.88, height: chartHeight)
+                let cursorW = min(max(barWidth + 14, 28), max(barWidth + 4, slotWidth * 0.88))
+                let cursorRect = NSRect(x: cursorCenterX - cursorW / 2, y: chartBottom + 1, width: cursorW, height: chartHeight)
                 let cursorPath = NSBezierPath(roundedRect: cursorRect, xRadius: 4, yRadius: 4)
                 cursorFill.setFill()
                 cursorPath.fill()
             }
 
             if !pt.isFuture && pt.tokens > 0 {
-                let ratio = max(0.06, min(1, CGFloat(pt.tokens) / CGFloat(maxVal))) * revealProgress
+                let ratio = max(0.035, min(1, CGFloat(pt.tokens) / CGFloat(maxVal))) * revealProgress
                 let h = chartHeight * ratio
                 let r = min(3.0, barWidth / 2)
                 let bx = cx - barWidth / 2
@@ -704,16 +837,13 @@ final class UsageTrendChartView: NSView {
                 (isHovered ? hoverGrad : normalGrad)?.draw(in: barPath, angle: 90)
             }
 
-            // 刻度文本绘制与防撞逻辑：步长对齐，末尾点仅在空间充裕时绘制
-            let isStepMatch = (idx % effectiveStep == 0)
-            let isLastPoint = (idx == count - 1)
-            let isNearLast = (count - 1 - idx < effectiveStep / 2)
-
-            if isStepMatch && !isNearLast || (isLastPoint && !isStepMatch) {
+            if tickCandidateIndices.contains(idx) {
                 let ns = pt.label as NSString
                 let sz = ns.size(withAttributes: labelAttrs)
                 let drawX = max(2, min(bounds.width - sz.width - 2, cx - sz.width / 2))
-                if drawX >= lastDrawnRight + minLabelGap {
+                let isLastPoint = (idx == count - 1)
+                let fitsBeforeLast = isHourlySeries || isLastPoint || (drawX + sz.width + minLabelGap <= lastLabelDrawX)
+                if drawX >= lastDrawnRight + minLabelGap && fitsBeforeLast {
                     ns.draw(at: NSPoint(x: drawX, y: 3), withAttributes: labelAttrs)
                     lastDrawnRight = drawX + sz.width
                 }
@@ -724,11 +854,17 @@ final class UsageTrendChartView: NSView {
         if let hIdx = hoveredIndex, points.indices.contains(hIdx) {
             let pt = points[hIdx]
             let cx = animatedHoverX ?? (leftPad + (CGFloat(hIdx) + 0.5) * slotWidth)
-            let ratio = maxVal > 0 ? max(0.06, min(1, CGFloat(pt.tokens) / CGFloat(maxVal))) : 0
+            let ratio = maxVal > 0 ? max(0.035, min(1, CGFloat(pt.tokens) / CGFloat(maxVal))) : 0
             let barH = (!pt.isFuture && pt.tokens > 0) ? chartHeight * ratio : 0
+            let labelPrefix = pt.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let capsulePrefix = pt.tooltipLabel.contains("~") ? pt.tooltipLabel.trimmingCharacters(in: .whitespacesAndNewlines) : labelPrefix
             let capStr: NSString = pt.isFuture
-                ? (L10n.t("menu_panel.chart.future", fallback: "未到达") as NSString)
-                : ("\(compactTokens(pt.tokens))" as NSString)
+                ? (labelPrefix.isEmpty
+                    ? (L10n.t("menu_panel.chart.future", fallback: "未到达") as NSString)
+                    : ("\(labelPrefix) · \(L10n.t("menu_panel.chart.future", fallback: "未到达"))" as NSString))
+                : (capsulePrefix.isEmpty
+                    ? ("\(compactTokens(pt.tokens))" as NSString)
+                    : ("\(capsulePrefix) · \(compactTokens(pt.tokens))" as NSString))
             let capAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
                 .foregroundColor: NSColor.white
@@ -976,21 +1112,27 @@ final class ModelDonutChartView: NSView {
             subLabelString = L10n.t("component.donut.equivalent_bill", fallback: "等效账单")
         }
 
-        let usdText: NSString
-        if totalUsd > 0 && totalUsd < 0.001 {
-            usdText = "<$0.001" as NSString
-        } else {
-            usdText = InterfaceText.formatUsd(activeUsd) as NSString
-        }
-        let mainAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .bold),
+        let usdText = InterfaceText.formatCompactUsd(activeUsd) as NSString
+        let maxCenterW = max(40, (radius - lineWidth / 2.0) * 1.46)
+        var mainSize: CGFloat = 15.0
+        var mainAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: mainSize, weight: .bold),
             .foregroundColor: NSColor.labelColor
         ]
+        while mainSize > 10.0 && usdText.size(withAttributes: mainAttrs).width > maxCenterW {
+            mainSize -= 0.5
+            mainAttrs[.font] = NSFont.monospacedDigitSystemFont(ofSize: mainSize, weight: .bold)
+        }
         let subText = subLabelString as NSString
-        let subAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+        var subSize: CGFloat = 10.0
+        var subAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: subSize, weight: .medium),
             .foregroundColor: NSColor.secondaryLabelColor
         ]
+        while subSize > 8.0 && subText.size(withAttributes: subAttrs).width > maxCenterW {
+            subSize -= 0.5
+            subAttrs[.font] = NSFont.systemFont(ofSize: subSize, weight: .medium)
+        }
         let mSz = usdText.size(withAttributes: mainAttrs)
         let sSz = subText.size(withAttributes: subAttrs)
         let gapBetween: CGFloat = 3.0

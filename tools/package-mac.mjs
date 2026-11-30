@@ -1,4 +1,4 @@
-import { mkdir, cp, copyFile, writeFile, rm, readFile, readdir } from 'node:fs/promises';
+import { chmod, mkdir, cp, copyFile, writeFile, rm, readFile, readdir } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,6 +22,12 @@ async function assertMachOArch(file, expected, label) {
   if (archs.length !== 1 || archs[0] !== expected) {
     throw new Error(`${label} 架构为 ${archs.join('+') || '未知'}，与目标 ${expected} 不一致；请使用与主程序同架构的 Node 运行环境`);
   }
+}
+
+/** Copies an executable binary and explicitly marks it 0o755 so strip/codesign succeed even when the source is 0o555/0o444. */
+export async function copyExecutableFile(src, dest) {
+  await copyFile(src, dest);
+  await chmod(dest, 0o755);
 }
 
 /** Filters Finder metadata and asset attribution manifests out of packaged app resources. */
@@ -97,10 +103,11 @@ async function main() {
   const archSuffix = releaseArchSuffix();
   const output = join(root, '成品'), stage = join(root, 'build', 'dmg-stage'), app = join(stage, 'GravityBox.app'), resources = join(app, 'Contents/Resources');
   await rm(stage, { recursive: true, force: true }); await mkdir(join(app, 'Contents/MacOS'), { recursive: true }); await mkdir(join(resources, 'runtime'), { recursive: true }); await mkdir(output, { recursive: true }); await writeFile(join(stage, '.metadata_never_index'), '');
-  await copyFile(process.execPath, join(resources, 'runtime/node'));
-  await assertMachOArch(join(resources, 'runtime/node'), archSuffix, '内置 Node 运行环境');
-  await run('/usr/bin/strip', ['-x', join(resources, 'runtime/node')]);
-  await run('/usr/bin/codesign', ['--force', '--sign', '-', join(resources, 'runtime/node')]);
+  const bundledNode = join(resources, 'runtime/node');
+  await copyExecutableFile(process.execPath, bundledNode);
+  await assertMachOArch(bundledNode, archSuffix, '内置 Node 运行环境');
+  await run('/usr/bin/strip', ['-x', bundledNode]);
+  await run('/usr/bin/codesign', ['--force', '--sign', '-', bundledNode]);
   await copyFile(join(root, 'licenses/NODE-LICENSE'), join(resources, 'runtime/LICENSE'));
   await mkdir(join(resources, 'core/dist'), { recursive: true });
   await mkdir(join(resources, 'icons'), { recursive: true }); await copyFile(join(root, 'assets/icons/menu-connected.png'), join(resources, 'icons/menu-connected.png'));
@@ -134,8 +141,9 @@ async function main() {
 <key>CFBundleExecutable</key><string>GravityBox</string><key>CFBundleIdentifier</key><string>local.gravitybox.app</string><key>CFBundleName</key><string>GravityBox</string><key>CFBundleDisplayName</key><string>GravityBox</string><key>CFBundleIconFile</key><string>AppIcon</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>${escapeXml(version)}</string><key>CFBundleVersion</key><string>${escapeXml(String(build))}</string><key>CFBundleDevelopmentRegion</key><string>en</string><key>CFBundleLocalizations</key><array>${localizationsXml}</array><key>LSMinimumSystemVersion</key><string>14.0</string><key>LSUIElement</key><true/><key>NSHighResolutionCapable</key><true/></dict></plist>`);
   const nativeBinary = join(root, '.cache/GravityBox-native-verified');
   if (!verification.nativeBinarySha256 || createHash('sha256').update(await readFile(nativeBinary)).digest('hex') !== verification.nativeBinarySha256) throw new Error('发行编译产物未通过校验，请先运行完整验证');
-  await copyFile(nativeBinary, join(app, 'Contents/MacOS/GravityBox'));
-  await assertMachOArch(join(app, 'Contents/MacOS/GravityBox'), archSuffix, 'GravityBox 主程序');
+  const destMainBinary = join(app, 'Contents/MacOS/GravityBox');
+  await copyExecutableFile(nativeBinary, destMainBinary);
+  await assertMachOArch(destMainBinary, archSuffix, 'GravityBox 主程序');
   await writeFile(join(resources, 'build-info.json'), JSON.stringify(buildInfoPayload({ version, build, verification, scope, node: process.versions.node }), null, 2));
   const bundlePrivacy = await scanDirectoryForPrivacy(join(app, 'Contents'), {
     excludePrefixes: ['MacOS/', 'Resources/runtime/'],

@@ -1,12 +1,22 @@
 import modelCatalogJson from '@root-assets/model-catalog.json';
-import type { ModelUsageRaw } from './types';
+import type { DailyTrendRaw, ModelUsageRaw, TrendBarPoint } from './types';
 import { translate, type ResolvedLocale } from './i18n';
 
 const CATALOG_NAMES: Record<string, string> =
   ((modelCatalogJson as { names?: Record<string, string> })?.names) ?? {};
 
 const STANDALONE_GEMINI_RE = /^gemini-((?:3\.[5-9]|[4-9](?:\.[0-9]+)?))-([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$/i;
-const THINKING_SUFFIX_RE = /(?:-(?:tiered|extra-high|extra-low|xhigh|extra|high|medium|low|minimal|thinking|max))+$/i;
+const THINKING_SUFFIX_RE =
+  /(?:-(?:tiered|extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|thinking|max))+$/i;
+
+const INT_FORMATTERS: Record<ResolvedLocale, Intl.NumberFormat> = {
+  'zh-Hans': new Intl.NumberFormat('zh-CN'),
+  en: new Intl.NumberFormat('en-US'),
+};
+const USD_LARGE_FORMATTER = new Intl.NumberFormat('en-US', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
 
 const EFFORT_SET = new Set([
   'high', 'medium', 'low', 'extra low', 'extra-low',
@@ -109,7 +119,7 @@ export function inferredBrands(title: string): Array<'gemini' | 'claude' | 'open
 
 export function formatInteger(value: number, locale: ResolvedLocale): string {
   const n = Number.isFinite(value) ? Math.round(value) : 0;
-  return new Intl.NumberFormat(locale === 'en' ? 'en-US' : 'zh-CN').format(n);
+  return (INT_FORMATTERS[locale] ?? INT_FORMATTERS['zh-Hans']).format(n);
 }
 
 export function formatCompactTokens(count: number, locale: ResolvedLocale, formatSmallWithLocale = false): string {
@@ -130,14 +140,43 @@ export function formatCompactTokens(count: number, locale: ResolvedLocale, forma
   return num + unit;
 }
 
+export function formatCompactCount(
+  count: number,
+  locale: ResolvedLocale,
+  compactThreshold = 10_000,
+): string {
+  const value = Math.max(0, Math.round(Number.isFinite(count) ? count : 0));
+  if (value < Math.max(1000, compactThreshold)) {
+    return formatInteger(value, locale);
+  }
+  return formatCompactTokens(value, locale);
+}
+
 export function formatUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '$0.00';
   if (value < 0.001) return '<$0.001';
   if (value < 0.01) return `$${value.toFixed(3)}`;
   if (value >= 1000) {
-    return '$' + new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
+    return '$' + USD_LARGE_FORMATTER.format(value);
   }
   return `$${value.toFixed(2)}`;
+}
+
+export function formatCompactUsd(value: number): string {
+  if (!Number.isFinite(value) || value < 1000) {
+    return formatUsd(value);
+  }
+  const scale = Math.pow(10, Math.floor(Math.log10(value)) - 2);
+  const rounded = Math.round(value / scale) * scale;
+  const divisor = rounded >= 1e9 ? 1e9 : rounded >= 1e6 ? 1e6 : 1e3;
+  const unit = divisor === 1e9 ? 'B' : divisor === 1e6 ? 'M' : 'K';
+  const scaled = rounded / divisor;
+  const decimals = Math.max(0, 2 - Math.floor(Math.log10(scaled)));
+  let num = scaled.toFixed(decimals);
+  if (num.includes('.')) {
+    num = num.replace(/0+$/, '').replace(/\.$/, '');
+  }
+  return `$${num}${unit}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -156,6 +195,9 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatShortDateTime(timestampSecOrMs: number | Date): string {
+  if (typeof timestampSecOrMs === 'number' && (!Number.isFinite(timestampSecOrMs) || timestampSecOrMs <= 0)) {
+    return '';
+  }
   const d = timestampSecOrMs instanceof Date
     ? timestampSecOrMs
     : new Date(timestampSecOrMs < 1e11 ? timestampSecOrMs * 1000 : timestampSecOrMs);
@@ -165,6 +207,91 @@ export function formatShortDateTime(timestampSecOrMs: number | Date): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${mm}-${dd} ${hh}:${min}`;
+}
+
+export function formatFullDateTime(timestampSecOrMs: number | Date): string {
+  if (typeof timestampSecOrMs === 'number' && (!Number.isFinite(timestampSecOrMs) || timestampSecOrMs <= 0)) {
+    return '';
+  }
+  const d = timestampSecOrMs instanceof Date
+    ? timestampSecOrMs
+    : new Date(timestampSecOrMs < 1e11 ? timestampSecOrMs * 1000 : timestampSecOrMs);
+  if (Number.isNaN(d.getTime())) return '';
+  const yyyy = String(d.getFullYear());
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  const sec = String(d.getSeconds()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}:${sec}`;
+}
+
+export function bucketDailyTrends(
+  daily: DailyTrendRaw[],
+  metric: 'tokens' | 'requests' | 'cost',
+): TrendBarPoint[] {
+  const valOf = (d: DailyTrendRaw): number =>
+    metric === 'requests'
+      ? Number(d.requestCount ?? d.request_count ?? 0) || 0
+      : metric === 'cost'
+      ? Number(d.estimatedUsd ?? d.estimated_usd ?? 0) || 0
+      : Number(d.totalTokens ?? d.total_tokens ?? 0) || 0;
+
+  if (daily.length > 270) {
+    const map = new Map<string, number>();
+    const order: string[] = [];
+    for (const d of daily) {
+      const monthKey = d.date.slice(0, 7);
+      if (!map.has(monthKey)) order.push(monthKey);
+      map.set(monthKey, (map.get(monthKey) ?? 0) + valOf(d));
+    }
+    return order.map((m) => ({
+      label: m.length >= 7 ? m.slice(2) : m,
+      tooltipLabel: m,
+      value: map.get(m) ?? 0,
+    }));
+  }
+
+  if (daily.length > 60) {
+    const buckets = new Map<string, { firstShort: string; lastShort: string; value: number }>();
+    const order: string[] = [];
+    const isoWeekKey = (dateStr: string): string => {
+      const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+      if (!m) return dateStr;
+      const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+      const dayNum = dt.getUTCDay() || 7;
+      dt.setUTCDate(dt.getUTCDate() + 4 - dayNum);
+      const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+      const weekNo = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+      return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+    };
+    for (const item of daily) {
+      const shortDate = item.date.length >= 10 ? item.date.slice(5) : item.date;
+      const key = isoWeekKey(item.date);
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.lastShort = shortDate;
+        existing.value += valOf(item);
+      } else {
+        order.push(key);
+        buckets.set(key, { firstShort: shortDate, lastShort: shortDate, value: valOf(item) });
+      }
+    }
+    return order.map((k) => {
+      const b = buckets.get(k)!;
+      return {
+        label: b.firstShort,
+        tooltipLabel: b.firstShort === b.lastShort ? b.firstShort : `${b.firstShort} ~ ${b.lastShort}`,
+        value: b.value,
+      };
+    });
+  }
+
+  return daily.map((d) => ({
+    label: d.date.length >= 10 ? d.date.slice(5) : d.date,
+    tooltipLabel: d.date,
+    value: valOf(d),
+  }));
 }
 
 export function formatShortTime(timestampSecOrMs: number | Date): string {
@@ -263,14 +390,17 @@ export function formatAccountOptionLabel(
   const rawEmail = (opt.email ?? '').trim();
   const rawName = (opt.name ?? '').trim();
   if (!masked) {
-    return rawLabel || rawEmail || opt.id;
+    return rawLabel || rawEmail || rawName || opt.id;
   }
   if (rawName && rawEmail && rawName.toLowerCase() !== rawEmail.toLowerCase()) {
     return `${maskDisplayName(rawName)} (${maskEmail(rawEmail)})`;
   }
   if (rawEmail) return maskEmail(rawEmail);
-  if (rawLabel) return maskDisplayName(rawLabel);
-  return opt.id;
+  if (rawName) return maskDisplayName(rawName);
+  if (rawLabel) {
+    return rawLabel.includes('@') ? maskEmailsInText(rawLabel, [], true) : maskDisplayName(rawLabel);
+  }
+  return opt.id.includes('@') ? maskEmail(opt.id) : maskDisplayName(opt.id);
 }
 
 function escapeRegExp(str: string): string {
@@ -354,6 +484,7 @@ export function baseModelKey(rawModel: string): string {
 export interface FoldedModelUsage {
   model: string;
   modelId: string;
+  thinkingEffort?: string | null;
   totalTokens: number;
   promptTokens: number;
   candidatesTokens: number;
@@ -365,6 +496,119 @@ export interface FoldedModelUsage {
   priced: boolean;
   partiallyPriced: boolean;
   pricingStatus: string;
+  avgOutputTps?: number | null;
+  medianOutputTps?: number | null;
+  speedSampleCount?: number;
+  speedOutputTokens?: number;
+  speedDurationSeconds?: number;
+}
+
+function readOptionalPositiveTps(item: {
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  outputTps?: number | null;
+  output_tps?: number | null;
+}): number | null {
+  const raw =
+    item.avgOutputTps ??
+    item.avg_output_tps ??
+    item.medianOutputTps ??
+    item.median_output_tps ??
+    item.outputTps ??
+    item.output_tps;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
+}
+
+export function formatOutputTps(value: number | null | undefined): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return null;
+  return `${value.toFixed(1)} tok/s`;
+}
+
+export function thinkingEffortDisplayLabel(raw: string | null | undefined): string | null {
+  const key = (raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[-\s]+/g, '_');
+  switch (key) {
+    case 'minimal':
+      return 'Minimal';
+    case 'extra_low':
+    case 'extralow':
+      return 'Extra Low';
+    case 'low':
+      return 'Low';
+    case 'medium':
+      return 'Medium';
+    case 'high':
+      return 'High';
+    case 'xhigh':
+    case 'extra_high':
+    case 'extrahigh':
+    case 'extra':
+      return 'XHigh';
+    case 'max':
+      return 'Max';
+    case 'thinking':
+      return 'Thinking';
+    default:
+      return null;
+  }
+}
+
+export function formatLocalIsoDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function defaultCustomDateRange(now: Date = new Date()): { startDate: string; endDate: string } {
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+  return {
+    startDate: formatLocalIsoDate(start),
+    endDate: formatLocalIsoDate(end),
+  };
+}
+
+export function normalizeEffortModelRows(rows: ModelUsageRaw[]): FoldedModelUsage[] {
+  const out: FoldedModelUsage[] = rows.map((item) => {
+    const raw = (item.model ?? '').trim();
+    const total = Number(item.totalTokens ?? item.total_tokens ?? 0) || 0;
+    const input = Number(item.promptTokens ?? item.input_tokens ?? 0) || 0;
+    const output = Number(item.candidatesTokens ?? item.output_tokens ?? 0) || 0;
+    const cached = Number(item.cachedTokens ?? item.cached_tokens ?? 0) || 0;
+    const cacheWrite = Number(item.cacheWriteTokens ?? item.cache_write_tokens ?? 0) || 0;
+    const req = Number(item.requestCount ?? item.request_count ?? 0) || 0;
+    const usd = Number(item.estimatedUsd ?? item.estimated_usd ?? 0) || 0;
+    const unpriced = Number(item.unpricedTokens ?? item.unpriced_tokens ?? 0) || 0;
+    const itemPartial = item.partiallyPriced === true;
+    const itemPriced = item.priced ?? (usd > 0 || (unpriced === 0 && total > 0 && item.priced === undefined));
+    return {
+      model: raw,
+      modelId: String(item.modelId ?? item.model_id ?? raw),
+      thinkingEffort: item.thinkingEffort ?? item.thinking_effort ?? null,
+      totalTokens: total,
+      promptTokens: input,
+      candidatesTokens: output,
+      cachedTokens: cached,
+      cacheWriteTokens: cacheWrite,
+      requestCount: req,
+      estimatedUsd: usd,
+      unpricedTokens: unpriced,
+      priced: Boolean(itemPriced && !itemPartial && unpriced === 0),
+      partiallyPriced: Boolean(itemPartial || ((itemPriced || usd > 0) && unpriced > 0)),
+      pricingStatus: String(item.pricingStatus ?? ''),
+      avgOutputTps: readOptionalPositiveTps(item),
+      medianOutputTps: readOptionalPositiveTps(item),
+      speedSampleCount: Number(item.speedSampleCount ?? item.speed_sample_count ?? 0) || 0,
+      speedOutputTokens: Number(item.speedOutputTokens ?? item.speed_output_tokens ?? 0) || 0,
+      speedDurationSeconds: Number(item.speedDurationSeconds ?? item.speed_duration_seconds ?? 0) || 0,
+    };
+  });
+  return sortModelsByUsage(out);
 }
 
 export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] {
@@ -384,6 +628,11 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     allPriced: boolean;
     anyExpired: boolean;
     pricingStatus: string;
+    medianOutputTps: number | null;
+    bestSpeedSampleCount: number;
+    speedSampleCount: number;
+    speedOutputTokens: number;
+    speedDurationSeconds: number;
   }>();
 
   for (const item of rows) {
@@ -404,6 +653,10 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     const status = String(item.pricingStatus ?? '');
     const itemExpired = status === 'expired';
     const rawId = String(item.modelId ?? item.model_id ?? raw);
+    const tps = readOptionalPositiveTps(item);
+    const sampleCount = Number(item.speedSampleCount ?? item.speed_sample_count ?? 0) || 0;
+    const speedTokens = Math.max(0, Number(item.speedOutputTokens ?? item.speed_output_tokens ?? 0) || 0);
+    const speedDuration = Math.max(0, Number(item.speedDurationSeconds ?? item.speed_duration_seconds ?? 0) || 0);
 
     const existing = map.get(key);
     if (existing) {
@@ -424,8 +677,18 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       if ((!existing.pricingStatus || existing.pricingStatus === 'unpriced') && status && status !== 'unpriced') {
         existing.pricingStatus = status;
       }
+      if (speedTokens > 0 && speedDuration > 0) {
+        existing.speedOutputTokens += speedTokens;
+        existing.speedDurationSeconds += speedDuration;
+      }
+      if (tps !== null && (existing.medianOutputTps === null || sampleCount > existing.bestSpeedSampleCount)) {
+        existing.medianOutputTps = tps;
+        existing.bestSpeedSampleCount = sampleCount;
+      }
+      existing.speedSampleCount += sampleCount;
     } else {
       order.push(key);
+      const hasWeightedParts = speedTokens > 0 && speedDuration > 0;
       map.set(key, {
         model: folded || raw,
         modelId: rawId || folded || raw,
@@ -441,6 +704,11 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
         allPriced: itemPriced && !itemPartial,
         anyExpired: itemExpired,
         pricingStatus: status,
+        medianOutputTps: tps,
+        bestSpeedSampleCount: tps !== null ? sampleCount : -1,
+        speedSampleCount: sampleCount,
+        speedOutputTokens: hasWeightedParts ? speedTokens : 0,
+        speedDurationSeconds: hasWeightedParts ? speedDuration : 0,
       });
     }
   }
@@ -449,6 +717,11 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
     const b = map.get(k)!;
     const partiallyPriced = b.anyPriced && (!b.allPriced || b.unpriced > 0);
     const priced = b.allPriced && b.unpriced === 0;
+    const weightedTps =
+      b.speedOutputTokens > 0 && b.speedDurationSeconds > 0
+        ? Math.round((b.speedOutputTokens / b.speedDurationSeconds) * 10) / 10
+        : null;
+    const resolvedTps = weightedTps && weightedTps > 0 ? weightedTps : b.medianOutputTps;
     return {
       model: b.model,
       modelId: b.modelId,
@@ -463,6 +736,11 @@ export function foldThinkingVariants(rows: ModelUsageRaw[]): FoldedModelUsage[] 
       priced,
       partiallyPriced,
       pricingStatus: b.anyExpired ? 'expired' : b.pricingStatus,
+      avgOutputTps: resolvedTps,
+      medianOutputTps: resolvedTps,
+      speedSampleCount: b.speedSampleCount,
+      speedOutputTokens: b.speedOutputTokens,
+      speedDurationSeconds: b.speedDurationSeconds,
     };
   });
 }

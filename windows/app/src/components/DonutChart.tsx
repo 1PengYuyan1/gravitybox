@@ -1,4 +1,4 @@
-import { formatUsd } from '../lib/format';
+import { formatCompactUsd, formatUsd } from '../lib/format';
 
 export interface DonutSlice {
   label: string;
@@ -6,7 +6,7 @@ export interface DonutSlice {
   color: string;
 }
 
-export const DONUT_PALETTE = [
+export const DONUT_PALETTE_LIGHT = [
   '#2563eb',
   '#0d9488',
   '#7c3aed',
@@ -14,6 +14,21 @@ export const DONUT_PALETTE = [
   '#4f46e5',
   '#db2777',
 ];
+
+export const DONUT_PALETTE_DARK = [
+  '#60a5fa',
+  '#2dd4bf',
+  '#a78bfa',
+  '#fbbf24',
+  '#818cf8',
+  '#f472b6',
+];
+
+export const DONUT_PALETTE = DONUT_PALETTE_LIGHT;
+
+export function getDonutPalette(isDark: boolean): string[] {
+  return isDark ? DONUT_PALETTE_DARK : DONUT_PALETTE_LIGHT;
+}
 
 export function DonutChart({
   slices,
@@ -36,7 +51,7 @@ export function DonutChart({
   const gap = slices.length > 1 ? 2.5 : 0;
 
   return (
-    <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }}>
+    <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }} title={formatUsd(totalUsd)}>
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
         <circle
           cx={size / 2}
@@ -92,7 +107,7 @@ export function DonutChart({
             lineHeight: 1.15,
           }}
         >
-          {formatUsd(totalUsd)}
+          {formatCompactUsd(totalUsd)}
         </div>
         <div
           style={{

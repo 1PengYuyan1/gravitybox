@@ -1505,11 +1505,15 @@ export function applyStagedNewModels(catalog, stagedModels, nowMs = Date.now(), 
     const { platform, platformEn } = inferPlatformLabels(candidate.vendor, candidate.url);
     catalog.names[key] = candidate.displayName;
     if (!Object.hasOwn(catalog.capacities, key)) {
+      // Strictly cap third-party 1M/2M API contextWindow values to the Antigravity host ceiling
+      // (GPT/o-series: 128K; Gemini/Claude/other models: 200K) so auto-staged models never
+      // inflate HUD context capacity beyond the IDE's real runtime threshold.
+      const hostCeiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 200_000;
       const candidateCtx = Number(candidate.contextWindow ?? candidate.proposed?.contextWindow);
       catalog.capacities[key] =
-        Number.isSafeInteger(candidateCtx) && candidateCtx >= 4_096 && candidateCtx <= 10_000_000
+        Number.isSafeInteger(candidateCtx) && candidateCtx >= 4_096 && candidateCtx <= hostCeiling
           ? candidateCtx
-          : (/^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 200_000);
+          : hostCeiling;
     }
 
     const promo = candidate.proposed.promoSchedule;

@@ -1,6 +1,6 @@
 # Conversation Status HUD 指标与展示合同
 
-适用分支：main / 1.2.1（兼容 1.2.0+）。更新日期：2026-11-24。
+适用分支：main / 1.3.0（兼容 1.2.0+）。更新日期：2026-11-30。
 
 ## 统计范围
 
@@ -78,3 +78,12 @@ Token 账本仅从步骤用量累计一次。生成记录用于匹配计时和�
 - **SSH 远程窗口观测与降级态**：面向 Antigravity `2.33.0+` SSH 远程窗口，全程经本机 CDP 通道与同源 RPC 获取远端指标（`sourceKind: 'remote'` 与脱敏 `remoteHostLabel`），严禁拉起外部 `ssh` 进程；`HudDataAvailability` 显式区分 `remote_unbridged`（未建立远端桥接）与 `remote_stale`（远端快照陈旧），不以本机数据冒充远端会话。
 - **统一 `CortexStepStatus` 枚举真源**：前后端及本机/远端路径统一经 `src/hud/cortex-status.ts` 归一化 `CortexStepStatus`（含 `11=QUEUED`、`12=INTERRUPTED`），未知枚举值显式降级为 `UNSPECIFIED(0)`，绝不静默伪装为 `DONE(3)` 或活跃态。
 - **`executor_metadata` 增量扫描与历史编排器角色保留（`v1.2.1`）**：当长对话触发回退、步骤截断或切换回普通模型时，通过增量扫描 `executor_metadata` 保留历史上曾参与 Orchestrator 的模型及其 `planner` / `executor` 角色标识，防止重扫或上下文裁剪后丢失历史角色胶囊。
+
+## v1.3.0 自适应主题、HR-01~HR-14 加固与 2.36.0 浮动宿主隔离合同
+
+- **自适应宿主浅/深色主题表面与极性保护**：HUD 弹层与胶囊动态采样 Antigravity 原生主题 Token（将 `body[style]` 纳入主题签名并过滤 `alpha <= 0.05` 透明色），显式输出 `data-theme="light"` 配合标准 `:host([data-theme=light])` 覆写；浅色主题弹层表面采用 `90% --background + 10% --onyx-raised` 混合（由 `.hud-theme-probe` 与 `evaluateNativeThemeSync` 校验浅色极性），确保 Solarized / Everforest / Gruvbox / Catppuccin 等原生浅色画布色相不被洗白，同时防范深浅切换期间瞬态暗色 `--background` 污染。
+- **HR-01～HR-14 运行时与多栏硬加固**：
+  - 开放 ShadowRoot 最多穿透 6 层 `ShadowRoot.host` 计算分栏水平边界，超窄/超短视口按 `2px` 边框扣减夹紧并监听捕获阶段宿主滚动重定位；挂载时清除陈旧弹层状态，HUD 走表统一切换至单调时钟 `performance.now()`（避免系统校时跳变）。
+  - 并发工具耗时严格排除 `swarm_wait` 非活跃等待步，跨轮次活跃子步按轮次起点夹紧；严防部分远端 RPC 失败或截断子轨迹污染缓存，采用令牌化远端轮询锁、会话切换解除分栏阻塞，并对 `metricsSequence` 实施单调提交守卫。
+  - `buildSig` 纳入 `runtimeId`，开启汉化时平滑替换 HUD-only 占位引擎；隔离隐藏子标签页并保持 BTW 兄弟输入框探测与有界 MutationObserver 扫描。
+- **Antigravity `2.36.0` 浮动输入宿主与子代理面板隔离**：`runtime/hud-manager.js` 显式排除 `[data-testid="aux-pane-floating-composer"]` 与 `[data-testid="aux-pane-floating-composer-host"]` 浮动输入宿主，并将 `[data-testid="subagent-tab-content"]` 纳入子分栏识别与嵌套选择器，避免主对话 HUD 误挂到辅助浮动输入层。

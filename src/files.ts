@@ -3,7 +3,7 @@ import { renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, unlinkWithRetry } from './platform/index.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, pathsEqual, unlinkWithRetry } from './platform/index.js';
 
 export interface AtomicWriteOptions {
   durability?: 'strict' | 'relaxed';
@@ -73,7 +73,9 @@ export async function recoverFileSet(journalPath: string, allowedPaths: string[]
   if (raw === null) return;
   const changes = JSON.parse(raw).changes as FileChange[];
   if (!Array.isArray(changes) || !changes.length || changes.some(change =>
-    !allowedPaths.includes(change.path) || ![change.before, change.after].every(value => value === null || typeof value === 'string')))
+    typeof change?.path !== 'string' ||
+    !allowedPaths.some(allowed => pathsEqual(allowed, change.path)) ||
+    ![change.before, change.after].every(value => value === null || typeof value === 'string')))
     throw new Error(bt('files.delete_journal_invalid'));
   for (const change of changes) {
     const current = await readOptional(change.path);
@@ -116,7 +118,14 @@ async function restoreCommit(record:AccountCommit, forward:boolean) {
 export async function recoverAccountCommit(indexPath:string):Promise<void> {
   const journalPath=indexPath+'.commit.json',raw=await readOptional(journalPath);if(raw===null)return;
   const record=JSON.parse(raw) as AccountCommit;
-  if(record.indexPath!==indexPath||dirname(record.accountPath)!==join(dirname(indexPath),'accounts')||!record.accountPath.endsWith('.json'))throw Error(bt('files.commit_journal_invalid'));
+  if(
+    !record ||
+    typeof record.indexPath !== 'string' ||
+    typeof record.accountPath !== 'string' ||
+    !pathsEqual(record.indexPath, indexPath) ||
+    !pathsEqual(dirname(record.accountPath), join(dirname(indexPath), 'accounts')) ||
+    !record.accountPath.toLowerCase().endsWith('.json')
+  )throw Error(bt('files.commit_journal_invalid'));
   await restoreCommit(record,true);await unlinkWithRetry(journalPath);
 }
 /** Journal before either replacement; errors roll back, crashes are reconciled before reads. */

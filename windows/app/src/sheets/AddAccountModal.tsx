@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
-import { displayAccountIdentity, maskEmailsInText } from '../lib/format';
+import { displayAccountIdentity } from '../lib/format';
 import {
   backendRequest,
   getAppInfo,
@@ -75,7 +75,7 @@ export function AddAccountModal({
   open: boolean;
   onClose: () => void;
 }) {
-  const { t, locale, config, appInfo, status, accounts, refreshAll, showToast, askConfirm } = useApp();
+  const { t, locale, config, appInfo, status, accounts, refreshAll, showToast, askConfirm, maskText } = useApp();
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
@@ -87,6 +87,16 @@ export function AddAccountModal({
   const pollRef = useRef<number | null>(null);
   const pollInFlightRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const rawCurrentEmail = (status.liveAccountEmail || status.activeAccountEmail || '').trim();
   const currentEmail = rawCurrentEmail
@@ -310,6 +320,10 @@ export function AddAccountModal({
       stopPolling();
       let consecutiveErrors = 0;
       pollRef.current = window.setInterval(async () => {
+        if (!mountedRef.current || !openRef.current) {
+          stopPolling();
+          return;
+        }
         if (pollInFlightRef.current) return;
         pollInFlightRef.current = true;
         try {
@@ -317,6 +331,10 @@ export function AddAccountModal({
             command: 'account_oauth_status',
             id,
           });
+          if (!mountedRef.current || !openRef.current) {
+            stopPolling();
+            return;
+          }
           consecutiveErrors = 0;
           const phase = st.phase || st.state || st.status || '';
           if (phase === 'exchanging') {
@@ -328,10 +346,9 @@ export function AddAccountModal({
             setOauthSessionId(null);
             setOauthAuthUrl('');
             setBusy(false);
-            const masked = Boolean(config.privacyMaskAccounts);
-            showToast(maskEmailsInText(st.message || t('oauth.msg.succeeded'), [rawCurrentEmail], masked));
+            showToast(st.message || t('oauth.msg.succeeded'));
             await refreshAll(true);
-            onClose();
+            if (mountedRef.current && openRef.current) onClose();
           } else if (phase === 'failed' || phase === 'cancelled' || phase === 'expired') {
             stopPolling();
             setOauthSessionId(null);
@@ -341,6 +358,10 @@ export function AddAccountModal({
             setErrorMsg(st.error || st.message || t('oauth.err.incomplete'));
           }
         } catch (pollErr) {
+          if (!mountedRef.current || !openRef.current) {
+            stopPolling();
+            return;
+          }
           consecutiveErrors += 1;
           if (consecutiveErrors >= 6) {
             stopPolling();
@@ -355,6 +376,7 @@ export function AddAccountModal({
         }
       }, 900);
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setStatusMsg('');
       setOauthSessionId(null);
@@ -392,15 +414,18 @@ export function AddAccountModal({
         command: 'account_add_token_start',
         refreshToken: token,
       });
+      if (!mountedRef.current || !openRef.current) return;
       const taskId = start.taskId;
       if (taskId) {
         let completed = false;
         const deadline = Date.now() + 30_000;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 400));
+          if (!mountedRef.current || !openRef.current) return;
           const list = await backendRequest<{ tasks?: Array<{ id: string; state: string; message?: string; error?: string }> }>({
             command: 'task_list',
           }).catch(() => null);
+          if (!mountedRef.current || !openRef.current) return;
           if (!list) continue;
           const task = list.tasks?.find((x) => x.id === taskId);
           if (!task || task.state !== 'running') {
@@ -408,29 +433,34 @@ export function AddAccountModal({
               throw new Error(task.error || task.message || t('assistant.action_incomplete'));
             }
             if (task?.message) {
-              showToast(maskEmailsInText(task.message, [rawCurrentEmail], Boolean(config.privacyMaskAccounts)));
+              showToast(task.message);
             }
             completed = true;
             break;
           }
         }
+        if (!mountedRef.current || !openRef.current) return;
         if (!completed) {
           throw new Error(t('backend.error.reply_timeout'));
         }
       }
       await refreshAll(true);
+      if (!mountedRef.current || !openRef.current) return;
       setRefreshToken('');
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
       setStatusMsg('');
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
   return (
-    <Modal open={open} onClose={handleCancelOAuthOrClose} maxWidth={520}>
+    <Modal open={open} onClose={handleCancelOAuthOrClose} maxWidth={520} ariaLabelledBy="gb-add-account-title">
       <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <div
@@ -445,7 +475,7 @@ export function AddAccountModal({
           >
             <UserPlus size={16} />
           </div>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{t('add_account.title')}</h3>
+          <h3 id="gb-add-account-title" style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{t('add_account.title')}</h3>
         </div>
 
         {/* Card 1: Save current active Antigravity account (recommended multi-account workflow) */}
@@ -516,6 +546,7 @@ export function AddAccountModal({
               type="button"
               className="gb-btn gb-btn-sm gb-icon-btn"
               title={locale === 'en' ? 'Import folder' : '选择文件夹'}
+              aria-label={locale === 'en' ? 'Import folder' : '选择文件夹'}
               disabled={busy}
               onClick={() => handleImport(true)}
             >
@@ -568,7 +599,7 @@ export function AddAccountModal({
                   ? locale === 'en'
                     ? 'Authorize an additional Google account directly in your browser without switching Antigravity first.'
                     : '直接在浏览器中完成 Google 授权并保存，无需先在 Antigravity 内切换登录。'
-                  : t('oauth.err.missing_client')}
+                  : t('oauth.err.missing_client.win')}
               </div>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, flexShrink: 0 }}>
@@ -686,13 +717,7 @@ export function AddAccountModal({
             }}
           >
             {busy && <Loader2 size={14} className="gb-spin" style={{ color: 'var(--blue)', flexShrink: 0 }} />}
-            <span>
-              {maskEmailsInText(
-                errorMsg || statusMsg,
-                [rawCurrentEmail, ...accounts.map((a) => a.email)],
-                Boolean(config.privacyMaskAccounts),
-              )}
-            </span>
+            <span>{maskText(errorMsg || statusMsg)}</span>
           </div>
         )}
 

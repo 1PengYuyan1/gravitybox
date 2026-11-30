@@ -39,6 +39,15 @@ pub struct CredReadResponse {
     pub value: Option<String>,
 }
 
+impl Drop for CredReadResponse {
+    fn drop(&mut self) {
+        if let Some(val) = self.value.take() {
+            let mut bytes = val.into_bytes();
+            zeroize_bytes(&mut bytes);
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct CredWriteInput {
     service: String,
@@ -154,10 +163,13 @@ pub fn cred_write_raw(service: &str, account: &str, value: &str) -> Result<CredW
     let target = target_name(service, account)?;
     let blob = value.as_bytes();
     if blob.len() > CRED_MAX_BLOB_BYTES {
-        return Err(HelperError::invalid_input(format!(
-            "credential blob size ({} bytes) exceeds Windows Credential Manager limit ({CRED_MAX_BLOB_BYTES} bytes)",
-            blob.len()
-        )));
+        return Err(HelperError::new(
+            "PAYLOAD_TOO_LARGE",
+            format!(
+                "credential blob size ({} bytes) exceeds Windows Credential Manager limit ({CRED_MAX_BLOB_BYTES} bytes)",
+                blob.len()
+            ),
+        ));
     }
 
     let mut target_w = to_wide_null(&target);
@@ -257,6 +269,13 @@ mod tests {
         assert_eq!(decode_credential_blob(&utf16).unwrap(), "hello-utf16");
 
         assert_eq!(decode_credential_blob(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn cred_write_rejects_payload_exceeding_max_blob_size_with_dedicated_code() {
+        let oversized = "x".repeat(CRED_MAX_BLOB_BYTES + 1);
+        let err = cred_write_raw("gravitybox-test", "oversized", &oversized).unwrap_err();
+        assert_eq!(err.code, "PAYLOAD_TOO_LARGE");
     }
 
     #[test]

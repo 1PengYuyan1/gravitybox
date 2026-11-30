@@ -47,6 +47,7 @@ BrandingText "${APP_NAME} ${APP_VERSION} (${APP_ARCH})"
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "x64.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${APP_ICON}"
@@ -67,6 +68,12 @@ BrandingText "${APP_NAME} ${APP_VERSION} (${APP_ARCH})"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+LangString SEC_CoreTitle ${LANG_ENGLISH} "GravityBox (Core)"
+LangString SEC_CoreTitle ${LANG_SIMPCHINESE} "GravityBox 主程序（必选）"
+LangString SEC_StartMenuTitle ${LANG_ENGLISH} "Start Menu Shortcuts"
+LangString SEC_StartMenuTitle ${LANG_SIMPCHINESE} "开始菜单快捷方式"
+LangString SEC_DesktopTitle ${LANG_ENGLISH} "Desktop Shortcut"
+LangString SEC_DesktopTitle ${LANG_SIMPCHINESE} "桌面快捷方式"
 LangString DESC_SecCore ${LANG_ENGLISH} "GravityBox desktop app, bundled Node 22 runtime, backend engine, dictionaries, and Win32 helper (required)."
 LangString DESC_SecCore ${LANG_SIMPCHINESE} "GravityBox 主程序、内置 Node 22 运行时、核心后端、词典资产与 Win32 原生助手（必选）。"
 LangString DESC_SecStartMenu ${LANG_ENGLISH} "Create Start Menu shortcuts for GravityBox and its uninstaller."
@@ -77,6 +84,22 @@ LangString DESC_LaunchApp ${LANG_ENGLISH} "Launch GravityBox now"
 LangString DESC_LaunchApp ${LANG_SIMPCHINESE} "立即启动 GravityBox"
 LangString ERR_AppRunning ${LANG_ENGLISH} "GravityBox is currently running. Please quit GravityBox from the system tray and try again."
 LangString ERR_AppRunning ${LANG_SIMPCHINESE} "检测到 GravityBox 正在运行，请先从系统托盘退出 GravityBox 后再试。"
+LangString ERR_RequireX64 ${LANG_ENGLISH} "GravityBox requires 64-bit Windows."
+LangString ERR_RequireX64 ${LANG_SIMPCHINESE} "GravityBox 仅支持 64 位 Windows 系统。"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+!ifdef IsNativeARM64
+    ${IfNot} ${IsNativeARM64}
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_RequireX64)" /SD IDOK
+      Abort
+    ${EndIf}
+!else
+    MessageBox MB_OK|MB_ICONSTOP "$(ERR_RequireX64)" /SD IDOK
+    Abort
+!endif
+  ${EndIf}
+FunctionEnd
 
 VIProductVersion "${APP_VI_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
@@ -105,9 +128,18 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "MIT License"
     ${EndIf}
     FileClose $0
   ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\resources\gravitybox-win-helper.exe"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\resources\gravitybox-win-helper.exe" a
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+      Abort
+    ${EndIf}
+    FileClose $0
+  ${EndIf}
 !macroend
 
-Section "GravityBox (Core)" SecCore
+Section "$(SEC_CoreTitle)" SecCore
   SectionIn RO
 
   ; Block overwrite while GravityBox or its bundled Node backend is still running
@@ -143,13 +175,13 @@ Section "GravityBox (Core)" SecCore
   WriteRegDWORD HKCU "${REG_UNINSTALL_KEY}" "EstimatedSize" "$0"
 SectionEnd
 
-Section "Start Menu Shortcuts" SecStartMenu
+Section "$(SEC_StartMenuTitle)" SecStartMenu
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
 SectionEnd
 
-Section /o "Desktop Shortcut" SecDesktop
+Section /o "$(SEC_DesktopTitle)" SecDesktop
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
@@ -161,24 +193,7 @@ SectionEnd
 
 Section "Uninstall"
   ; Verify running lock before removing shortcuts, registry entries, or binary files
-  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-    ClearErrors
-    FileOpen $0 "$INSTDIR\${APP_EXE}" a
-    ${If} ${Errors}
-      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
-      Abort
-    ${EndIf}
-    FileClose $0
-  ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\resources\runtime\node.exe"
-    ClearErrors
-    FileOpen $0 "$INSTDIR\resources\runtime\node.exe" a
-    ${If} ${Errors}
-      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
-      Abort
-    ${EndIf}
-    FileClose $0
-  ${EndIf}
+  !insertmacro EnsureAppNotLocked
 
   ; Remove shortcuts
   Delete "$DESKTOP\${APP_NAME}.lnk"

@@ -12,7 +12,7 @@ let appVersion: String = {
        let version = json["version"] as? String, !version.isEmpty {
         return version
     }
-    return "1.2.1"
+    return "1.3.0"
 }()
 let sourceDir = root.appendingPathComponent("质检报告/\(appVersion)-改造验收/原生布局")
 let targetDir = root.appendingPathComponent("assets/screenshots")
@@ -36,6 +36,15 @@ func savePNG(_ rep: NSBitmapImageRep, to url: URL) throws {
         throw NSError(domain: "ScreenshotError", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to create PNG"])
     }
     try data.write(to: url)
+}
+
+func writePNG(_ rep: NSBitmapImageRep, to url: URL) {
+    do {
+        try savePNG(rep, to: url)
+    } catch {
+        fputs("错误：写入截图失败 \(url.path): \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }
 
 // 辅助：在主窗口图像左上角绘制标准 macOS 交通灯按钮并做圆角处理
@@ -268,7 +277,7 @@ for (idx, name) in pageNames.enumerated() {
     if let rep = loadRep(from: src) {
         let polished = polishMainWindow(rep, isDark: false)
         let dest = targetDir.appendingPathComponent("\(name).png")
-        try! savePNG(polished, to: dest)
+        writePNG(polished, to: dest)
         lightMainPages[name] = polished
         print("✓ 已生成 [Light] \(name).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
@@ -281,7 +290,7 @@ for (idx, name) in pageNames.enumerated() {
     if let rep = loadRep(from: src) {
         let polished = polishMainWindow(rep, isDark: true)
         let dest = targetDir.appendingPathComponent("dark-\(name).png")
-        try! savePNG(polished, to: dest)
+        writePNG(polished, to: dest)
         darkMainPages[name] = polished
         print("✓ 已生成 [Dark] dark-\(name).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
@@ -297,7 +306,7 @@ for (tab, outputName) in menuTabs {
     if let rep = loadRep(from: lightSrc) {
         let polished = polishMenuPanel(rep, isDark: false)
         let dest = targetDir.appendingPathComponent("\(outputName).png")
-        try! savePNG(polished, to: dest)
+        writePNG(polished, to: dest)
         if tab == "usage" { lightMenuUsage = polished }
         print("✓ 已生成 [Light] \(outputName).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
@@ -306,7 +315,7 @@ for (tab, outputName) in menuTabs {
     if let rep = loadRep(from: darkSrc) {
         let polished = polishMenuPanel(rep, isDark: true)
         let dest = targetDir.appendingPathComponent("dark-\(outputName).png")
-        try! savePNG(polished, to: dest)
+        writePNG(polished, to: dest)
         if tab == "usage" { darkMenuUsage = polished }
         print("✓ 已生成 [Dark] dark-\(outputName).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
@@ -315,12 +324,12 @@ for (tab, outputName) in menuTabs {
 // 4. 生成弹窗截图 (Maintenance Sheet)
 if let rep = loadRep(from: sourceDir.appendingPathComponent("light-maintenance-sheet.png")) {
     let dest = targetDir.appendingPathComponent("maintenance.png")
-    try! savePNG(rep, to: dest)
+    writePNG(rep, to: dest)
     print("✓ 已生成 [Light] maintenance.png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
 }
 if let rep = loadRep(from: sourceDir.appendingPathComponent("dark-maintenance-sheet.png")) {
     let dest = targetDir.appendingPathComponent("dark-maintenance.png")
-    try! savePNG(rep, to: dest)
+    writePNG(rep, to: dest)
     print("✓ 已生成 [Dark] dark-maintenance.png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
 }
 
@@ -328,14 +337,14 @@ if let rep = loadRep(from: sourceDir.appendingPathComponent("dark-maintenance-sh
 if let lightOverview = lightMainPages["overview"], let lightMenu = lightMenuUsage {
     let hero = composeHero(mainWin: lightOverview, menuWin: lightMenu, isDark: false)
     let dest = targetDir.appendingPathComponent("hero.png")
-    try! savePNG(hero, to: dest)
+    writePNG(hero, to: dest)
     print("✓ 已合成 [Light] hero.png (\(hero.pixelsWide)x\(hero.pixelsHigh))")
 }
 
 if let darkOverview = darkMainPages["overview"], let darkMenu = darkMenuUsage {
     let heroDark = composeHero(mainWin: darkOverview, menuWin: darkMenu, isDark: true)
     let dest = targetDir.appendingPathComponent("hero-dark.png")
-    try! savePNG(heroDark, to: dest)
+    writePNG(heroDark, to: dest)
     print("✓ 已合成 [Dark] hero-dark.png (\(heroDark.pixelsWide)x\(heroDark.pixelsHigh))")
 }
 
@@ -345,13 +354,13 @@ var enDarkPages: [String: NSBitmapImageRep] = [:]
 for (idx, name) in pageNames.enumerated() {
     if let rep = loadRep(from: sourceDir.appendingPathComponent("en-light-1100x760-\(idx).png")) {
         let polished = polishMainWindow(rep, isDark: false)
-        try! savePNG(polished, to: targetDir.appendingPathComponent("en-\(name).png"))
+        writePNG(polished, to: targetDir.appendingPathComponent("en-\(name).png"))
         enLightPages[name] = polished
         print("✓ 已生成 [EN Light] en-\(name).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
     if let rep = loadRep(from: sourceDir.appendingPathComponent("en-dark-1100x760-\(idx).png")) {
         let polished = polishMainWindow(rep, isDark: true)
-        try! savePNG(polished, to: targetDir.appendingPathComponent("en-dark-\(name).png"))
+        writePNG(polished, to: targetDir.appendingPathComponent("en-dark-\(name).png"))
         enDarkPages[name] = polished
         print("✓ 已生成 [EN Dark] en-dark-\(name).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
@@ -362,35 +371,35 @@ var enDarkMenuUsage: NSBitmapImageRep? = nil
 for (tab, outputName) in menuTabs {
     if let rep = loadRep(from: sourceDir.appendingPathComponent("en-light-menu-panel-\(tab).png")) {
         let polished = polishMenuPanel(rep, isDark: false)
-        try! savePNG(polished, to: targetDir.appendingPathComponent("en-\(outputName).png"))
+        writePNG(polished, to: targetDir.appendingPathComponent("en-\(outputName).png"))
         if tab == "usage" { enLightMenuUsage = polished }
         print("✓ 已生成 [EN Light] en-\(outputName).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
     if let rep = loadRep(from: sourceDir.appendingPathComponent("en-dark-menu-panel-\(tab).png")) {
         let polished = polishMenuPanel(rep, isDark: true)
-        try! savePNG(polished, to: targetDir.appendingPathComponent("en-dark-\(outputName).png"))
+        writePNG(polished, to: targetDir.appendingPathComponent("en-dark-\(outputName).png"))
         if tab == "usage" { enDarkMenuUsage = polished }
         print("✓ 已生成 [EN Dark] en-dark-\(outputName).png (\(polished.pixelsWide)x\(polished.pixelsHigh))")
     }
 }
 
 if let rep = loadRep(from: sourceDir.appendingPathComponent("en-light-maintenance-sheet.png")) {
-    try! savePNG(rep, to: targetDir.appendingPathComponent("en-maintenance.png"))
+    writePNG(rep, to: targetDir.appendingPathComponent("en-maintenance.png"))
     print("✓ 已生成 [EN Light] en-maintenance.png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
 }
 if let rep = loadRep(from: sourceDir.appendingPathComponent("en-dark-maintenance-sheet.png")) {
-    try! savePNG(rep, to: targetDir.appendingPathComponent("en-dark-maintenance.png"))
+    writePNG(rep, to: targetDir.appendingPathComponent("en-dark-maintenance.png"))
     print("✓ 已生成 [EN Dark] en-dark-maintenance.png (\(rep.pixelsWide)x\(rep.pixelsHigh))")
 }
 
 if let enOverview = enLightPages["overview"], let enMenu = enLightMenuUsage {
     let heroEn = composeHero(mainWin: enOverview, menuWin: enMenu, isDark: false)
-    try! savePNG(heroEn, to: targetDir.appendingPathComponent("en-hero.png"))
+    writePNG(heroEn, to: targetDir.appendingPathComponent("en-hero.png"))
     print("✓ 已合成 [EN Light] en-hero.png (\(heroEn.pixelsWide)x\(heroEn.pixelsHigh))")
 }
 if let enOverviewDark = enDarkPages["overview"], let enMenuDark = enDarkMenuUsage {
     let heroEnDark = composeHero(mainWin: enOverviewDark, menuWin: enMenuDark, isDark: true)
-    try! savePNG(heroEnDark, to: targetDir.appendingPathComponent("en-hero-dark.png"))
+    writePNG(heroEnDark, to: targetDir.appendingPathComponent("en-hero-dark.png"))
     print("✓ 已合成 [EN Dark] en-hero-dark.png (\(heroEnDark.pixelsWide)x\(heroEnDark.pixelsHigh))")
 }
 

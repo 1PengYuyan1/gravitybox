@@ -1,5 +1,6 @@
 export type PageKey = 'overview' | 'accounts' | 'usage' | 'settings' | 'about';
-export type UsagePeriodKey = 'today' | '7d' | '30d' | 'all';
+export type FixedUsagePeriodKey = 'today' | '7d' | '30d' | 'all';
+export type UsagePeriodKey = FixedUsagePeriodKey | 'custom';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type LanguageSetting = 'system' | 'zh-Hans' | 'en';
 export type ProxyMode = 'off' | 'system' | 'manual';
@@ -19,6 +20,17 @@ export interface ProxyInfo {
   manualUrl: string;
   effectiveUrl: string | null;
   source: EffectiveProxySource;
+  runningState?: 'matched' | 'missing' | 'mismatch' | 'overridden' | 'unknown' | string;
+}
+
+export interface ReleaseUpdateCheckReply {
+  ok: boolean;
+  currentVersion?: string;
+  latestVersion?: string | null;
+  hasUpdate?: boolean;
+  releaseUrl?: string | null;
+  publishedAt?: string | null;
+  error?: string;
 }
 
 export interface SafeRelaunchResult {
@@ -36,6 +48,8 @@ export interface GracefulCloseOutcome {
 
 export interface SwitchPreflightReply {
   ok?: boolean;
+  state?: 'safe' | 'running' | 'busy' | 'unknown' | string;
+  running?: boolean;
   appRunning?: boolean;
   uiRunning?: boolean;
   stableRunning?: boolean;
@@ -43,9 +57,12 @@ export interface SwitchPreflightReply {
   detachedDaemonCount?: number;
   detachedDaemonKinds?: string[];
   detachedDaemonPids?: number[];
+  activeSshWindowsCount?: number;
+  activeSshHosts?: string[];
   hasRunningTask?: boolean;
   safe?: boolean;
   taskReason?: string;
+  error?: string;
 }
 
 export interface EnvironmentNode {
@@ -56,26 +73,34 @@ export interface EnvironmentNode {
   host_label?: string;
   label?: string;
   lifecycleState?: 'online' | 'auth_expired' | 'offline_recent' | 'historical_only' | string;
+  lifecycle_state?: 'online' | 'auth_expired' | 'offline_recent' | 'historical_only' | string;
   state?: string;
   online?: boolean;
   windowCount?: number;
   window_count?: number;
   accountEmail?: string;
+  account_email?: string;
   email?: string;
   accountName?: string;
+  account_name?: string;
   name?: string;
   tier?: string;
+  subscriptionTier?: string;
   subscription_tier?: string;
   activeTier?: string;
   matchedLocalAccountId?: string | null;
   primaryRemoteKey?: string;
   remoteKey?: string;
   lastError?: string;
-  lastQuotaObservedAt?: number;
-  quotaLastUpdated?: number;
-  observedAt?: number;
+  last_error?: string;
+  lastQuotaObservedAt?: number | string | null;
+  last_quota_observed_at?: number | string | null;
+  quotaLastUpdated?: number | string | null;
+  observedAt?: number | string | null;
   lastFocusedAt?: number;
-  lastUsageSyncedAt?: number;
+  lastUsageSyncedAt?: number | string | null;
+  last_synced_at?: number | string | null;
+  lastSyncedAt?: number | string | null;
   focused?: boolean;
   probing?: boolean;
   quotaFreshness?: string;
@@ -91,6 +116,7 @@ export interface UiConfig {
   quotaRefreshMinutes: number;
   hudEnabled: boolean;
   autoPricingSyncEnabled: boolean;
+  autoDictionarySyncEnabled: boolean;
   launchAntigravityOnStart: boolean;
   syncAntigravityLifecycle: boolean;
   autoUpdateEnabled: boolean;
@@ -192,6 +218,8 @@ export interface ModelUsageRaw {
   model: string;
   modelId?: string;
   model_id?: string;
+  thinkingEffort?: string | null;
+  thinking_effort?: string | null;
   promptTokens?: number;
   input_tokens?: number;
   candidatesTokens?: number;
@@ -213,6 +241,16 @@ export interface ModelUsageRaw {
   pricingKey?: string;
   pricingStatus?: string;
   pricingProvenance?: Record<string, unknown> | null;
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  speedSampleCount?: number;
+  speed_sample_count?: number;
+  speedOutputTokens?: number;
+  speed_output_tokens?: number;
+  speedDurationSeconds?: number;
+  speed_duration_seconds?: number;
 }
 
 export interface UsagePeriodSummaryData {
@@ -224,6 +262,18 @@ export interface UsagePeriodSummaryData {
   requestCount?: number;
   estimatedUsd?: number;
   cacheHitRate?: number;
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  speedSampleCount?: number;
+  speed_sample_count?: number;
+  speedOutputTokens?: number;
+  speed_output_tokens?: number;
+  speedDurationSeconds?: number;
+  speed_duration_seconds?: number;
+  hasThinkingEffortVariants?: boolean;
+  has_thinking_effort_variants?: boolean;
   databasesScanned?: number;
   databasesDiscovered?: number;
   scanScopeDescription?: string;
@@ -250,10 +300,42 @@ export interface AvailableAccountUsageOption {
   request_count?: number;
 }
 
+export interface EnvironmentShareBreakdown {
+  localSharePct?: number;
+  sshSharePct?: number;
+  local_share_pct?: number;
+  ssh_share_pct?: number;
+  localTokens?: number;
+  sshTokens?: number;
+  local_tokens?: number;
+  ssh_tokens?: number;
+  localRequests?: number;
+  sshRequests?: number;
+  local_requests?: number;
+  ssh_requests?: number;
+  localUsd?: number;
+  sshUsd?: number;
+  local_usd?: number;
+  ssh_usd?: number;
+  hasSshData?: boolean;
+  has_ssh_data?: boolean;
+  offlineSshHosts?: string[];
+  offline_ssh_hosts?: string[];
+  byEnvironment?: Array<{
+    environmentId?: string;
+    environment_id?: string;
+    sharePct?: number;
+    totalTokens?: number;
+    total_tokens?: number;
+  }>;
+  [key: string]: unknown;
+}
+
 export interface UsageSummaryReply {
   ok?: boolean;
   period: UsagePeriodKey;
   snapshotId?: string;
+  snapshot_id?: string;
   selectedEnvironmentId?: string;
   selected_environment_id?: string;
   selectedAccountId?: string;
@@ -267,21 +349,16 @@ export interface UsageSummaryReply {
   unattributed_requests?: number;
   unattributedTokens?: number;
   unattributed_tokens?: number;
-  environmentBreakdown?: {
-    localSharePct?: number;
-    sshSharePct?: number;
-    localTokens?: number;
-    sshTokens?: number;
-    byEnvironment?: Array<{
-      environmentId?: string;
-      environment_id?: string;
-      sharePct?: number;
-      totalTokens?: number;
-      total_tokens?: number;
-    }>;
-    [key: string]: unknown;
-  };
+  environmentBreakdown?: EnvironmentShareBreakdown;
+  environment_breakdown?: EnvironmentShareBreakdown;
+  environmentShareBreakdown?: EnvironmentShareBreakdown;
   summary: UsagePeriodSummaryData & {
+    priced_models?: number;
+    unpriced_models?: number;
+    failed_databases_count?: number;
+    skipped_large_records?: number;
+    databases_scanned?: number;
+    databases_discovered?: number;
     selectedAccountId?: string;
     selected_account_id?: string;
     availableAccounts?: AvailableAccountUsageOption[];
@@ -290,13 +367,47 @@ export interface UsageSummaryReply {
     selected_environment_id?: string;
     availableEnvironments?: EnvironmentNode[];
     available_environments?: EnvironmentNode[];
-    environmentBreakdown?: Record<string, unknown>;
+    environmentBreakdown?: EnvironmentShareBreakdown;
+    environment_breakdown?: EnvironmentShareBreakdown;
+    environmentShareBreakdown?: EnvironmentShareBreakdown;
   };
   byModel?: ModelUsageRaw[];
   models?: ModelUsageRaw[];
+  byModelEffort?: ModelUsageRaw[];
+  by_model_effort?: ModelUsageRaw[];
+  hasThinkingEffortVariants?: boolean;
+  has_thinking_effort_variants?: boolean;
+  avgOutputTps?: number | null;
+  avg_output_tps?: number | null;
+  medianOutputTps?: number | null;
+  median_output_tps?: number | null;
+  speedSampleCount?: number;
+  speed_sample_count?: number;
+  speedOutputTokens?: number;
+  speed_output_tokens?: number;
+  speedDurationSeconds?: number;
+  speed_duration_seconds?: number;
+  customRange?: {
+    startDate: string;
+    endDate: string;
+    dayCount: number;
+    days?: number;
+    isSingleDay: boolean;
+  };
+  custom_range?: {
+    startDate?: string;
+    start_date?: string;
+    endDate?: string;
+    end_date?: string;
+    dayCount?: number;
+    day_count?: number;
+    days?: number;
+    isSingleDay?: boolean;
+    is_single_day?: boolean;
+  };
   dailyTrends?: DailyTrendRaw[];
   todayHourly?: HourlyPointRaw[];
-  periods?: Record<UsagePeriodKey, UsageSummaryReply>;
+  periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
 }
 
 export interface AccountRecord {
@@ -309,6 +420,9 @@ export interface AccountRecord {
   revision?: string;
   quota_last_updated?: number;
   quotaLastUpdated?: number;
+  persisted_quota_last_updated?: number;
+  quotaSourceEnvironmentId?: string | null;
+  activeRemoteEnvIds?: string[];
   quota_refresh_error?: string;
   credentialReadiness?: {
     state?: string;
@@ -395,7 +509,7 @@ export interface DashboardSummaryReply {
     unknownTimeRecords?: number;
     todayHourly?: HourlyPointRaw[];
     todayByModel?: ModelUsageRaw[];
-    periods?: Record<UsagePeriodKey, UsageSummaryReply>;
+    periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
     environments?: EnvironmentNode[];
     availableEnvironments?: EnvironmentNode[];
     environmentsRevision?: string | number;
@@ -423,6 +537,8 @@ export interface UsageEventRow {
   timestamp_seconds?: number;
   model?: string;
   modelId?: string;
+  thinkingEffort?: string | null;
+  thinking_effort?: string | null;
   input_tokens?: number;
   inputTokens?: number;
   output_tokens?: number;
@@ -435,6 +551,10 @@ export interface UsageEventRow {
   totalTokens?: number;
   estimated_usd?: number;
   estimatedUsd?: number;
+  outputTps?: number | null;
+  output_tps?: number | null;
+  outputDurationMs?: number | null;
+  output_duration_ms?: number | null;
   priced?: boolean;
   source?: string;
   environment_id?: string;
@@ -447,8 +567,17 @@ export interface UsageEventRow {
   hostLabel?: string;
   account_id?: string;
   accountId?: string;
-  account_email?: string;
-  accountEmail?: string;
+  account_email?: string | null;
+  accountEmail?: string | null;
+  account_confidence?: string;
+  accountConfidence?: string;
+}
+
+export interface TrendBarPoint {
+  label: string;
+  tooltipLabel: string;
+  value: number;
+  isFuture?: boolean;
 }
 
 export interface UsageEventsReply {
@@ -580,4 +709,35 @@ export interface PricingPayload {
     enabled?: boolean;
     autoSyncEnabled?: boolean;
   };
+}
+
+export interface DictionarySyncStatus {
+  autoSyncEnabled: boolean;
+  active: boolean;
+  lastSyncAt: number;
+  lastCheckAt: number;
+  lastSyncSuccess: boolean | null;
+  lastCheckSuccess: boolean | null;
+  lastSyncError?: string;
+  latestAntigravityVersion?: string;
+  builtinAntigravityVersion: string;
+  entryCount: number;
+  remoteBundleCount: number;
+  sourceUrl: string;
+}
+
+export interface DictionarySyncReply {
+  ok: boolean;
+  synced?: boolean;
+  unchanged?: boolean;
+  upToDateWithBuiltin?: boolean;
+  builtinNewerThanRemote?: boolean;
+  active?: boolean;
+  latestAntigravityVersion?: string;
+  builtinAntigravityVersion?: string;
+  entryCount?: number;
+  remoteBundleCount?: number;
+  sourceUrl?: string;
+  error?: string;
+  status?: DictionarySyncStatus;
 }

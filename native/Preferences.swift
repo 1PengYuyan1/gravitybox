@@ -28,6 +28,22 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
     private var lastInspectedProxyState: (resolution: ProxyResolution, state: RunningAntigravityProxyState)?
     let pricingSyncSwitch = DesignSwitch()
     var pricingSyncCheckBtn: InlineRefreshButton!
+    private enum DictionarySyncFeedback {
+        case upToDate(version: String, count: Int)
+        case restored(version: String, count: Int)
+        case failed(message: String)
+    }
+
+    let dictionarySyncSwitch = DesignSwitch()
+    var dictionarySyncCheckBtn: InlineRefreshButton!
+    var dictionarySyncClearBtn: NSButton!
+    let dictionarySyncSubtitleLabel = text("", size: 11, color: Design.secondary, wrap: true)
+    private weak var dictionarySyncTitleField: NSTextField?
+    private weak var dataSyncSectionHeader: NSTextField?
+    private var dictionarySyncFeedback: DictionarySyncFeedback?
+    private var lastDictionarySyncStatusPayload: [String: Any]?
+    private var lastDictionarySyncStatusAt: Date = .distantPast
+    private var dictionarySyncStatusInFlight = false
     let refresh = DesignPopUpButton(frame: .zero, pullsDown: false)
     let login = DesignSwitch()
     let launchAntigravityOnStartSwitch = DesignSwitch()
@@ -66,7 +82,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         launchAntigravityOnStartSwitch.setAccessibilityLabel(L10n.t("settings.launch_antigravity.title", fallback: "启动时自动打开 Antigravity"))
 
         refresh.addItems(withTitles: [
-            L10n.t("settings.refresh.manual", fallback: "手动刷新"),
+            L10n.t("settings.refresh.manual", fallback: "仅手动"),
             L10n.t("settings.refresh.5m", fallback: "每 5 分钟"),
             L10n.t("settings.refresh.10m", fallback: "每 10 分钟"),
             L10n.t("settings.refresh.15m", fallback: "每 15 分钟"),
@@ -91,6 +107,49 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
            let captionsStack = rowStack.arrangedSubviews.dropFirst().first as? NSStackView,
            let subField = captionsStack.arrangedSubviews.dropFirst().first as? NSTextField {
             languageSubtitleField = subField
+        }
+
+        dictionarySyncSwitch.controlSize = .small
+        dictionarySyncSwitch.state = app.configuration.value.autoDictionarySyncEnabled ? .on : .off
+        dictionarySyncSwitch.target = self
+        dictionarySyncSwitch.action = #selector(toggleDictionarySync)
+        dictionarySyncSwitch.setAccessibilityLabel(L10n.t("settings.dictionary_sync.title", fallback: "自动同步汉化词典"))
+
+        dictionarySyncCheckBtn = InlineRefreshButton(
+            L10n.t("settings.dictionary_sync.check_now", fallback: "立即检查"),
+            width: 104,
+            target: self,
+            action: #selector(checkDictionarySync)
+        )
+        dictionarySyncCheckBtn.setAccessibilityLabel(L10n.t("settings.dictionary_sync.check_a11y", fallback: "检查词典更新"))
+
+        dictionarySyncClearBtn = button(
+            L10n.t("settings.dictionary_sync.restore_builtin", fallback: "恢复内置"),
+            target: self,
+            action: #selector(clearDictionarySync)
+        )
+        dictionarySyncClearBtn.setAccessibilityLabel(L10n.t("settings.dictionary_sync.restore_a11y", fallback: "恢复使用内置词典"))
+        dictionarySyncClearBtn.isHidden = true
+
+        let dictionaryControlGroup = horizontal([dictionarySyncClearBtn, dictionarySyncCheckBtn, dictionarySyncSwitch], spacing: 8)
+        dictionaryControlGroup.alignment = .centerY
+        dictionaryControlGroup.detachesHiddenViews = true
+
+        let dictionarySyncRow = settingRow(
+            icon: "character.book.closed",
+            tint: .systemGreen,
+            title: L10n.t("settings.dictionary_sync.title", fallback: "自动同步汉化词典"),
+            subtitle: "",
+            control: dictionaryControlGroup
+        )
+        dictionarySyncSubtitleLabel.stringValue = defaultDictionarySyncSubtitle()
+        dictionarySyncSubtitleLabel.maximumNumberOfLines = 0
+        dictionarySyncSubtitleLabel.lineBreakMode = .byWordWrapping
+        dictionarySyncSubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        if let rowStack = dictionarySyncRow as? NSStackView,
+           let captionsStack = rowStack.arrangedSubviews.dropFirst().first as? NSStackView {
+            dictionarySyncTitleField = captionsStack.arrangedSubviews.first as? NSTextField
+            captionsStack.addArrangedSubview(dictionarySyncSubtitleLabel)
         }
 
         rebuildProxyModePopup()
@@ -164,9 +223,11 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         for child in enhanceGroup.arrangedSubviews { fillWidth(child, in: enhanceGroup) }
 
         let dataSyncGroup = vertical([
-            settingRow(icon: "timer", tint: Design.blue, title: L10n.t("settings.refresh.title", fallback: "配额刷新间隔"), subtitle: L10n.t("settings.refresh.subtitle", fallback: "定时刷新本机与 SSH 在线账号配额；备用账号令牌过期后需切换更新"), control: refresh),
+            settingRow(icon: "timer", tint: Design.blue, title: L10n.t("settings.refresh.title", fallback: "配额刷新间隔"), subtitle: L10n.t("settings.refresh.subtitle", fallback: "本地读取在线账号，备用账号切换后更新；仅手动时零后台刷新"), control: refresh),
             divider(),
-            settingRow(icon: "tag", tint: Design.blue, title: L10n.t("settings.pricing_sync.title", fallback: "自动更新价格基准"), subtitle: L10n.t("settings.pricing_sync.subtitle", fallback: "自动同步公开模型费率，每 24 小时检查一次"), control: pricingControlGroup)
+            settingRow(icon: "tag", tint: Design.blue, title: L10n.t("settings.pricing_sync.title", fallback: "自动更新价格基准"), subtitle: L10n.t("settings.pricing_sync.subtitle", fallback: "自动同步公开模型费率，每 24 小时检查一次"), control: pricingControlGroup),
+            divider(),
+            dictionarySyncRow
         ], spacing: 12)
         for child in dataSyncGroup.arrangedSubviews { fillWidth(child, in: dataSyncGroup) }
 
@@ -204,19 +265,21 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         let systemAndStorageCard = group([systemAndStorageGroup], inset: 16)
         systemAndStorageCard.cornerRadius = Design.Radius.card
 
-        func sectionGroup(_ title: String, card: NSView) -> NSStackView {
+        func sectionGroup(_ title: String, card: NSView) -> (stack: NSStackView, header: NSTextField) {
             let hdr = text(title, size: 11.5, weight: .semibold, color: Design.secondary)
             let grp = vertical([hdr, card], spacing: 6)
             fillWidth(hdr, in: grp)
             fillWidth(card, in: grp)
-            return grp
+            return (grp, hdr)
         }
 
         let root = pageStack(title: L10n.t("settings.title", fallback: "设置"))
         root.spacing = 14
-        root.addArrangedSubview(sectionGroup(L10n.t("settings.section.enhance", fallback: "Antigravity 增强"), card: enhanceCard))
-        root.addArrangedSubview(sectionGroup(L10n.t("settings.section.quota_pricing", fallback: "配额与计价"), card: dataSyncCard))
-        root.addArrangedSubview(sectionGroup(L10n.t("settings.section.system_storage", fallback: "系统与存储"), card: systemAndStorageCard))
+        root.addArrangedSubview(sectionGroup(L10n.t("settings.section.enhance", fallback: "Antigravity 增强"), card: enhanceCard).stack)
+        let dataSyncSection = sectionGroup(L10n.t("settings.section.refresh_sync", fallback: "刷新与同步"), card: dataSyncCard)
+        dataSyncSectionHeader = dataSyncSection.header
+        root.addArrangedSubview(dataSyncSection.stack)
+        root.addArrangedSubview(sectionGroup(L10n.t("settings.section.system_storage", fallback: "系统与存储"), card: systemAndStorageCard).stack)
         view = scrollPage(root); Design.applyControls(view)
         for popup in [languagePopup, proxyModePopup, refresh] {
             (popup.cell as? DesignPopUpCell)?.fitsSelectedTitleOnly = true
@@ -413,8 +476,8 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 proxyInspectInFlight = false
                 lastProxyInspectTriggeredAt = .distantPast
                 lastInspectedProxyState = nil
-                proxySubtitleLabel.stringValue = err
-                proxySubtitleLabel.textColor = .systemRed
+                proxySubtitleLabel.stringValue = AccountIdentity.maskEmailsInText(err, masked: AccountIdentity.isPrivacyMaskEnabled)
+                proxySubtitleLabel.textColor = accessibleDangerColor()
                 proxyRelaunchBtn.isHidden = true
                 return
             }
@@ -557,8 +620,8 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             lastInspectedProxyState = nil
             proxySubtitleLabel.stringValue = message.isEmpty
                 ? L10n.t("settings.proxy.status.invalid_manual", fallback: "代理地址格式无效，请输入 http://host:port 或 https://host:port")
-                : message
-            proxySubtitleLabel.textColor = .systemRed
+                : AccountIdentity.maskEmailsInText(message, masked: AccountIdentity.isPrivacyMaskEnabled)
+            proxySubtitleLabel.textColor = accessibleDangerColor()
             proxyRelaunchBtn.isHidden = true
         }
     }
@@ -617,7 +680,21 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         }
     }
 
+    func resetAbandonedManualProxyDraft() {
+        guard editingManualProxyMode, app.effectiveProxyMode() != .manual else { return }
+        let saved = app.configuration.value.antigravityProxyManualUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = proxyManualField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if draft.isEmpty || draft == saved {
+            editingManualProxyMode = false
+            proxyManualValidationError = nil
+            refreshProxyRowState(force: true)
+        }
+    }
+
     func update() {
+        if view?.superview == nil || app.currentPage != 3 {
+            resetAbandonedManualProxyDraft()
+        }
         rebuildLanguagePopup()
         languageSubtitleField?.stringValue = languageSubtitleText()
         languagePopup.setAccessibilityLabel(L10n.t("settings.language.title", fallback: "显示语言"))
@@ -630,7 +707,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         launchAntigravityOnStartSwitch.setAccessibilityLabel(L10n.t("settings.launch_antigravity.title", fallback: "启动时自动打开 Antigravity"))
         if (refresh.cell as? DesignPopUpCell)?.isTrackingMenu != true {
             let refreshTitles = [
-                L10n.t("settings.refresh.manual", fallback: "手动刷新"),
+                L10n.t("settings.refresh.manual", fallback: "仅手动"),
                 L10n.t("settings.refresh.5m", fallback: "每 5 分钟"),
                 L10n.t("settings.refresh.10m", fallback: "每 10 分钟"),
                 L10n.t("settings.refresh.15m", fallback: "每 15 分钟"),
@@ -654,6 +731,29 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             storageSubtitleLabel.stringValue = Self.defaultStorageSubtitle
         }
         refreshStorageRowState()
+        dictionarySyncTitleField?.stringValue = L10n.t("settings.dictionary_sync.title", fallback: "自动同步汉化词典")
+        dataSyncSectionHeader?.stringValue = L10n.t("settings.section.refresh_sync", fallback: "刷新与同步")
+        dictionarySyncSwitch.state = app.configuration.value.autoDictionarySyncEnabled ? .on : .off
+        dictionarySyncSwitch.isEnabled = app.reachable
+        dictionarySyncSwitch.setAccessibilityLabel(L10n.t("settings.dictionary_sync.title", fallback: "自动同步汉化词典"))
+        if let dictBtn = dictionarySyncCheckBtn {
+            dictBtn.title = L10n.t("settings.dictionary_sync.check_now", fallback: "立即检查")
+            dictBtn.invalidateIntrinsicContentSize()
+            dictBtn.setAccessibilityLabel(L10n.t("settings.dictionary_sync.check_a11y", fallback: "检查词典更新"))
+            dictBtn.setBusy(dictBtn.isBusy, available: app.reachable)
+        }
+        if let clearBtn = dictionarySyncClearBtn {
+            clearBtn.title = L10n.t("settings.dictionary_sync.restore_builtin", fallback: "恢复内置")
+            clearBtn.invalidateIntrinsicContentSize()
+            clearBtn.setAccessibilityLabel(L10n.t("settings.dictionary_sync.restore_a11y", fallback: "恢复使用内置词典"))
+            clearBtn.isEnabled = app.reachable
+        }
+        if let cachedDictStatus = lastDictionarySyncStatusPayload {
+            applyDictionarySyncStatus(cachedDictStatus)
+        } else {
+            dictionarySyncSubtitleLabel.stringValue = defaultDictionarySyncSubtitle()
+        }
+        refreshDictionarySyncStatus()
         pricingSyncSwitch.state = app.configuration.value.autoPricingSyncEnabled ? .on : .off
         pricingSyncSwitch.isEnabled = app.reachable
         if let checkBtn = pricingSyncCheckBtn {
@@ -679,7 +779,7 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
         pricingSyncSwitch.isEnabled = false
         app.bridge.send(["command": "pricing_sync_set", "enabled": enabled]) { [weak self] result in
             guard let self else { return }
-            self.pricingSyncSwitch.isEnabled = true
+            self.pricingSyncSwitch.isEnabled = self.app.reachable
             if case .success = result {
                 self.app.configuration.value.autoPricingSyncEnabled = enabled
                 try? self.app.configuration.save()
@@ -693,16 +793,17 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
     @objc func checkPricingSync() {
         guard pricingSyncCheckBtn?.isBusy != true else { return }
         pricingSyncCheckBtn?.setBusy(true, available: true)
-        app.bridge.send(["command": "pricing_sync_check"]) { [weak self] result in
+        let appRef = app
+        app.bridge.send(["command": "pricing_sync_check"]) { [weak self, weak appRef] result in
+            if case .success(let payload) = result, payload["synced"] as? Bool == true {
+                appRef?.invalidateUsageReportCache()
+                appRef?.overview?.fetch()
+                appRef?.usagePage?.fetch(force: true)
+            }
             guard let self else { return }
             self.pricingSyncCheckBtn?.setBusy(false, available: self.app.reachable)
             switch result {
             case .success(let payload):
-                if payload["synced"] as? Bool == true {
-                    self.app.invalidateUsageReportCache()
-                    self.app.overview?.fetch()
-                    self.app.usagePage?.fetch(force: true)
-                }
                 if let window = self.app.window, window.activeSheetWindow == nil || window.activeSheetWindow === self.pricingSheet?.sheet {
                     if self.pricingSheet == nil {
                         self.pricingSheet = PricingSyncSheetController(app: self.app)
@@ -727,6 +828,222 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
                 }
             case .failure(let err):
                 self.app.showMessage(L10n.t("settings.pricing_sync.sync_failed", ["error": err.localizedDescription], fallback: "同步失败：\(err.localizedDescription)"), error: true)
+            }
+        }
+    }
+
+    private func defaultDictionarySyncSubtitle() -> String {
+        L10n.t("settings.dictionary_sync.subtitle", fallback: "自动同步公开词典与版本指纹，每 24 小时检查一次")
+    }
+
+    func applyDictionarySyncStatus(_ payload: [String: Any]) {
+        lastDictionarySyncStatusAt = Date()
+        lastDictionarySyncStatusPayload = payload
+        let statusDict = payload["status"] as? [String: Any] ?? payload
+        let active = (statusDict["active"] as? Bool) == true
+        let entryCount = intVal(statusDict, "entryCount", fallback: intVal(payload, "entryCount"))
+        let latestVersion = (statusDict["latestAntigravityVersion"] as? String)
+            ?? (payload["latestAntigravityVersion"] as? String)
+            ?? ""
+        let builtinVersion = (statusDict["builtinAntigravityVersion"] as? String)
+            ?? (payload["builtinAntigravityVersion"] as? String)
+            ?? latestVersion
+        let lastCheckAt = (statusDict["lastCheckAt"] as? NSNumber)?.doubleValue ?? 0
+        let lastCheckSuccess = (statusDict["lastCheckSuccess"] as? Bool) == true
+
+        dictionarySyncClearBtn?.isHidden = !active
+        if active, entryCount > 0, !latestVersion.isEmpty {
+            if case .failed(let message) = dictionarySyncFeedback {
+                let safeMsg = AccountIdentity.maskEmailsInText(message, masked: AccountIdentity.isPrivacyMaskEnabled)
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.check_failed",
+                    ["error": safeMsg],
+                    fallback: "检查提示：\(safeMsg)"
+                )
+            } else {
+                dictionarySyncFeedback = nil
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.active_subtitle",
+                    ["version": latestVersion, "count": entryCount],
+                    fallback: "已启用远端词典 · 适配至 \(latestVersion)（\(entryCount) 条）"
+                )
+            }
+            return
+        }
+
+        switch dictionarySyncFeedback {
+        case .upToDate(let ver, let count):
+            let resolvedVer = ver.isEmpty ? builtinVersion : ver
+            let resolvedCount = count > 0 ? count : entryCount
+            if resolvedCount > 0, !resolvedVer.isEmpty {
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.up_to_date_detail",
+                    ["version": resolvedVer, "count": resolvedCount],
+                    fallback: "当前内置词典已是最新 · 适配至 \(resolvedVer)（\(resolvedCount) 条）"
+                )
+            } else if !resolvedVer.isEmpty {
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.up_to_date",
+                    ["version": resolvedVer],
+                    fallback: "当前内置词典已是最新（适配至 \(resolvedVer)）"
+                )
+            } else {
+                dictionarySyncSubtitleLabel.stringValue = defaultDictionarySyncSubtitle()
+            }
+        case .restored(let ver, let count):
+            let resolvedVer = ver.isEmpty ? builtinVersion : ver
+            let resolvedCount = count > 0 ? count : entryCount
+            if resolvedCount > 0, !resolvedVer.isEmpty {
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.restored_detail",
+                    ["version": resolvedVer, "count": resolvedCount],
+                    fallback: "已恢复内置词典 · 适配至 \(resolvedVer)（\(resolvedCount) 条）"
+                )
+            } else {
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.restored",
+                    fallback: "已恢复使用内置词典与内置指纹"
+                )
+            }
+        case .failed(let message):
+            let safeMsg = AccountIdentity.maskEmailsInText(message, masked: AccountIdentity.isPrivacyMaskEnabled)
+            dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                "settings.dictionary_sync.check_failed",
+                ["error": safeMsg],
+                fallback: "检查提示：\(safeMsg)"
+            )
+        case nil:
+            if lastCheckAt > 0, lastCheckSuccess, entryCount > 0, !builtinVersion.isEmpty {
+                dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                    "settings.dictionary_sync.up_to_date_detail",
+                    ["version": builtinVersion, "count": entryCount],
+                    fallback: "当前内置词典已是最新 · 适配至 \(builtinVersion)（\(entryCount) 条）"
+                )
+            } else {
+                dictionarySyncSubtitleLabel.stringValue = defaultDictionarySyncSubtitle()
+            }
+        }
+    }
+
+    func refreshDictionarySyncStatus(force: Bool = false) {
+        guard app.reachable else { return }
+        guard !dictionarySyncStatusInFlight else { return }
+        if !force && Date().timeIntervalSince(lastDictionarySyncStatusAt) < 60.0 {
+            return
+        }
+        dictionarySyncStatusInFlight = true
+        app.bridge.send(["command": "dictionary_sync_status"]) { [weak self] result in
+            guard let self else { return }
+            self.dictionarySyncStatusInFlight = false
+            if case .success(let value) = result {
+                self.applyDictionarySyncStatus(value)
+            }
+        }
+    }
+
+    @objc func toggleDictionarySync() {
+        let enabled = dictionarySyncSwitch.state == .on
+        dictionarySyncSwitch.isEnabled = false
+        app.bridge.send(["command": "dictionary_sync_set", "enabled": enabled]) { [weak self] result in
+            guard let self else { return }
+            self.dictionarySyncSwitch.isEnabled = self.app.reachable
+            if case .success(let payload) = result {
+                self.app.configuration.value.autoDictionarySyncEnabled = enabled
+                try? self.app.configuration.save()
+                self.applyDictionarySyncStatus(payload)
+            } else {
+                self.dictionarySyncSwitch.state = self.app.configuration.value.autoDictionarySyncEnabled ? .on : .off
+                self.app.showMessage(L10n.t("settings.dictionary_sync.update_failed", fallback: "未能更新自动词典同步设置"), error: true)
+            }
+        }
+    }
+
+    @objc func checkDictionarySync() {
+        guard dictionarySyncCheckBtn?.isBusy != true else { return }
+        dictionarySyncCheckBtn?.setBusy(true, available: true)
+        let appRef = app
+        app.bridge.send(["command": "dictionary_sync_check"]) { [weak self, weak appRef] result in
+            if case .success(let payload) = result, payload["synced"] as? Bool == true {
+                appRef?.refresh()
+                appRef?.overview?.fetch()
+            }
+            guard let self else { return }
+            self.dictionarySyncCheckBtn?.setBusy(false, available: self.app.reachable)
+            switch result {
+            case .success(let payload):
+                let ok = payload["synced"] as? Bool == true
+                if ok {
+                    let statusDict = payload["status"] as? [String: Any] ?? payload
+                    let active = (statusDict["active"] as? Bool) == true
+                    let count = intVal(payload, "entryCount", fallback: intVal(statusDict, "entryCount"))
+                    let ver = (payload["builtinAntigravityVersion"] as? String)
+                        ?? (statusDict["builtinAntigravityVersion"] as? String)
+                        ?? (payload["latestAntigravityVersion"] as? String)
+                        ?? (statusDict["latestAntigravityVersion"] as? String)
+                        ?? ""
+                    self.dictionarySyncFeedback = active ? nil : .upToDate(version: ver, count: count)
+                    self.applyDictionarySyncStatus(payload)
+                    self.app.showMessage("", error: false)
+                } else {
+                    let errStr = payload["error"] as? String ?? L10n.t("settings.dictionary_sync.default_error", fallback: "未能同步远端词典")
+                    self.dictionarySyncFeedback = .failed(message: errStr)
+                    self.applyDictionarySyncStatus(payload)
+                    self.app.showMessage(
+                        L10n.t("settings.dictionary_sync.check_failed", ["error": errStr], fallback: "检查提示：\(errStr)"),
+                        error: true
+                    )
+                }
+            case .failure(let err):
+                let errStr = err.localizedDescription
+                self.dictionarySyncFeedback = .failed(message: errStr)
+                if let lastPayload = self.lastDictionarySyncStatusPayload {
+                    self.applyDictionarySyncStatus(lastPayload)
+                } else {
+                    let safeErr = AccountIdentity.maskEmailsInText(errStr, masked: AccountIdentity.isPrivacyMaskEnabled)
+                    self.dictionarySyncSubtitleLabel.stringValue = L10n.t(
+                        "settings.dictionary_sync.check_failed",
+                        ["error": safeErr],
+                        fallback: "检查提示：\(safeErr)"
+                    )
+                }
+                self.app.showMessage(
+                    L10n.t("settings.dictionary_sync.sync_failed", ["error": errStr], fallback: "同步失败：\(errStr)"),
+                    error: true
+                )
+            }
+        }
+    }
+
+    @objc func clearDictionarySync() {
+        dictionarySyncClearBtn?.isEnabled = false
+        let appRef = app
+        app.bridge.send(["command": "dictionary_sync_clear"]) { [weak self, weak appRef] result in
+            if case .success = result {
+                appRef?.refresh()
+                appRef?.overview?.fetch()
+            }
+            guard let self else { return }
+            self.dictionarySyncClearBtn?.isEnabled = self.app.reachable
+            switch result {
+            case .success(let payload):
+                let statusDict = payload["status"] as? [String: Any] ?? payload
+                let count = intVal(statusDict, "entryCount", fallback: intVal(payload, "entryCount"))
+                let ver = (statusDict["builtinAntigravityVersion"] as? String)
+                    ?? (statusDict["latestAntigravityVersion"] as? String)
+                    ?? ""
+                self.dictionarySyncFeedback = .restored(version: ver, count: count)
+                self.applyDictionarySyncStatus(payload)
+                self.app.showMessage("", error: false)
+            case .failure(let err):
+                let errStr = err.localizedDescription
+                self.dictionarySyncFeedback = .failed(message: errStr)
+                if let lastPayload = self.lastDictionarySyncStatusPayload {
+                    self.applyDictionarySyncStatus(lastPayload)
+                }
+                self.app.showMessage(
+                    L10n.t("settings.dictionary_sync.restore_failed", ["error": errStr], fallback: "恢复内置词典失败：\(errStr)"),
+                    error: true
+                )
             }
         }
     }

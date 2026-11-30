@@ -8,10 +8,21 @@ on:
         required: false
         type: boolean
         default: true
+      run_smoke_test:
+        description: 'Run post-package runtime, Named Pipe IPC, and installer smoke test'
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: package-windows-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  CI: true
+  TZ: UTC
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
 
 permissions:
   contents: read
@@ -94,6 +105,22 @@ jobs:
             node tools/package-win.mjs
           }
 
+      - name: Run packaged Windows smoke test
+        env:
+          RUN_SMOKE_TEST: ${{ inputs.run_smoke_test }}
+          INCLUDE_INSTALLER: ${{ inputs.include_installer }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUN_SMOKE_TEST -ne 'true') {
+            Write-Host 'Skipping post-package Windows smoke test (run_smoke_test=false).'
+            exit 0
+          }
+          if ($env:INCLUDE_INSTALLER -eq 'true') {
+            node tools/smoke-test-win-package.mjs --installer
+          } else {
+            node tools/smoke-test-win-package.mjs
+          }
+
       - name: Write SHA-256 summary for human verification
         env:
           INCLUDE_INSTALLER: ${{ inputs.include_installer }}
@@ -134,3 +161,12 @@ jobs:
           path: 成品/GravityBox-*-win-*
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload Windows verification & smoke failure logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-package-failure-logs
+          path: 质检报告/
+          retention-days: 7
+          if-no-files-found: ignore

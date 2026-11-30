@@ -1234,9 +1234,10 @@ export function computeAccountRemaining(
 export function subscriptionTierRank(account: Account | AccountSummary | null | undefined): number {
   if (!account) return 0;
   const raw = String(account.quota?.subscription_tier ?? '').toUpperCase();
+  const normalized = raw.replace(/[_-]+/g, ' ');
   if (raw.includes('ULTRA') || raw.includes('ENTERPRISE')) return 5;
   if (raw.includes('TEAM') || raw.includes('BUSINESS') || raw.includes('WORKSPACE')) return 4;
-  if (/\bPRO\b/.test(raw) || raw.includes('AI PREMIUM')) return 3;
+  if (/\bPRO\b/.test(normalized) || normalized.includes('AI PREMIUM')) return 3;
   if (raw.includes('PLUS')) return 2.5;
   if (raw.includes('FREE') || raw.includes('STARTER') || raw.includes('TRIAL')) return 1;
   return 2;
@@ -1668,12 +1669,14 @@ export function buildAccountQuotaOverview(
     carbonResetCountdown: legacySnapshot.carbonWeeklyResetCountdown,
     resetTime,
     resetCountdown,
-    subscriptionTier: !quota.subscription_tier
-      ? bt('quota.tier.pending')
-      : !/\b(?:ultra|enterprise|teams?|business|workspace|plus|pro|ai\s+premium)\b/i.test(quota.subscription_tier) &&
-        /\b(?:free|starter|trial)\b/i.test(quota.subscription_tier)
-      ? 'FREE'
-      : quota.subscription_tier,
+    subscriptionTier: (() => {
+      if (!quota.subscription_tier) return bt('quota.tier.pending');
+      const normalizedTier = quota.subscription_tier.replace(/[_-]+/g, ' ');
+      return !/\b(?:ultra|enterprise|teams?|business|workspace|plus|pro|ai\s+premium)\b/i.test(normalizedTier) &&
+        /\b(?:free|starter|trial)\b/i.test(normalizedTier)
+        ? 'FREE'
+        : quota.subscription_tier;
+    })(),
     quotaGroups: outGroups,
     staleGroups,
     unknownBuckets,
@@ -1862,7 +1865,6 @@ export function computeStandbyRefreshStatus(
   },
 ): StandbyRefreshStatus {
   const nowMs = options.nowMs ?? Date.now();
-  const nowSec = nowMs / 1000;
   const hasLocalOAuthClient = Boolean(options.hasLocalOAuthClient);
   const rawLastUpdated = account?.quota?.last_updated ?? (account as AccountSummary | null | undefined)?.quota_last_updated ?? null;
   const lastSampledAt = typeof rawLastUpdated === 'number' && Number.isFinite(rawLastUpdated) && rawLastUpdated > 0
@@ -1873,25 +1875,6 @@ export function computeStandbyRefreshStatus(
   if (options.isActive === true || options.isRemoteActive === true) {
     return {
       mode: 'live_active',
-      hasLocalOAuthClient,
-      canBackgroundRefresh: true,
-      lastSampledAt,
-      nextResetAt,
-      cooldownElapsedFamilies: [],
-    };
-  }
-
-  const token = (account as Account | null | undefined)?.token;
-  const hasValidAccessToken = Boolean(
-    token?.access_token
-    && token.access_token !== 'pending_refresh'
-    && typeof token.expiry_timestamp === 'number'
-    && Number.isFinite(token.expiry_timestamp)
-    && token.expiry_timestamp - nowSec >= 300,
-  );
-  if (hasLocalOAuthClient || hasValidAccessToken) {
-    return {
-      mode: 'cloud_auto',
       hasLocalOAuthClient,
       canBackgroundRefresh: true,
       lastSampledAt,
@@ -1912,9 +1895,10 @@ export function computeStandbyRefreshStatus(
 }
 
 function resolveTargetFamiliesForCandidate(
-  _account: Account,
+  account: Account,
   overview: QuotaOverview,
   monitoredModel: string,
+  nowSec = Math.floor(Date.now() / 1000),
 ): { families: Set<Family>; matchedModel: ModelQuota | null } {
   const trimmed = monitoredModel.trim().toLowerCase();
   if (trimmed === 'argon' || trimmed === 'gemini 4 argon' || trimmed === 'gemini-4-argon') {
@@ -1968,6 +1952,21 @@ function resolveTargetFamiliesForCandidate(
     if ((model.is_carbon || modelFamily === 'carbon') && overview.carbonStatus.mode === 'unified' && overview.carbonStatus.pooledInFamily) {
       return { families: new Set<Family>([overview.carbonStatus.pooledInFamily]), matchedModel: model };
     }
+    if (modelFamily === 'other') {
+      const sourceDefault: QuotaSource = account.quota?.source === 'live' ? 'live' : 'cloud';
+      const groups = normalizedGroupsFromQuota(account.quota, nowSec);
+      const normalizedAll = overview.models.map(item => normalizedModelFromStored(item, sourceDefault));
+      const pooledFamily = matchModelToSharedPool(
+        normalizedModelFromStored(model, sourceDefault),
+        overview.familyWindows,
+        groups,
+        account.quota?.subscription_tier,
+        normalizedAll,
+      )?.family ?? null;
+      if (pooledFamily) {
+        return { families: new Set<Family>([pooledFamily]), matchedModel: model };
+      }
+    }
     return { families: new Set<Family>([modelFamily]), matchedModel: model };
   }
 
@@ -2002,7 +2001,7 @@ export function evaluateStandbyCandidate(
     nowMs,
     staleAfterSeconds: options?.staleAfterSeconds,
   });
-  const { families: targetFamilies, matchedModel } = resolveTargetFamiliesForCandidate(account, overview, monitoredModel);
+  const { families: targetFamilies, matchedModel } = resolveTargetFamiliesForCandidate(account, overview, monitoredModel, Math.floor(nowSec));
   if (matchedModel?.disabled === true) return null;
   if (targetFamilies.size === 0 && !matchedModel) return null;
 
@@ -2040,17 +2039,50 @@ export function evaluateStandbyCandidate(
       if (!targetFamilies.has(family)) continue;
       for (const bucket of group.buckets) {
         if (!bucket || bucket.disabled === true || bucket.remaining_fraction_known === false) continue;
-        inspectWindow(true, bucket.remaining_fraction, bucket.reset_time);
+        const frac = normalizeFraction(bucket.remaining_fraction);
+        if (frac === null) continue;
+        inspectWindow(true, frac, bucket.reset_time);
       }
     }
   }
 
   if (matchedModel) {
     if (matchedModel.own_percentage_known && typeof matchedModel.own_percentage === 'number') {
-      inspectWindow(true, matchedModel.own_percentage / 100, matchedModel.own_reset_time ?? matchedModel.reset_time);
+      const frac = normalizeFraction(matchedModel.own_percentage / 100);
+      if (frac !== null) {
+        inspectWindow(true, frac, matchedModel.own_reset_time ?? matchedModel.reset_time);
+      }
     }
     if (matchedModel.family_5h) inspectWindow(matchedModel.family_5h.known, matchedModel.family_5h.remaining, matchedModel.family_5h.resetTime);
     if (matchedModel.family_weekly) inspectWindow(matchedModel.family_weekly.known, matchedModel.family_weekly.remaining, matchedModel.family_weekly.resetTime);
+  }
+
+  for (const model of overview.models) {
+    if (model.disabled === true || model.is_internal === true || model.deprecated === true || model.non_chat_specialized === true) continue;
+    if (isOrchestratorMetaModel(model.model_id ?? model.name, model.display_name)) continue;
+    const mf = model.family ?? classifyFamily({ modelId: model.model_id ?? model.name, displayName: model.display_name });
+    if (!targetFamilies.has(mf)) continue;
+    if (model.own_percentage_known && typeof model.own_percentage === 'number') {
+      const frac = normalizeFraction(model.own_percentage / 100);
+      if (frac === null) continue;
+      const fw = (mf === 'gemini' || mf === 'claude' || mf === 'argon' || mf === 'carbon')
+        ? overview.familyWindows[mf]
+        : null;
+      const hasFreshFamilyWin = Boolean(
+        (fw?.fiveHour?.known && !fw.fiveHour.stale)
+        || (fw?.daily?.known && !fw.daily.stale)
+        || (fw?.weekly?.known && !fw.weekly.stale)
+      );
+      const resetIso = normalizeResetTime(model.own_reset_time ?? model.reset_time);
+      const resetMs = resetIso ? Date.parse(resetIso) : Number.NaN;
+      if (Number.isFinite(resetMs) && resetMs <= nowMs) {
+        if (!hasFreshFamilyWin) {
+          expiredResetMs.push(resetMs);
+        }
+      } else {
+        unexpiredFractions.push(frac);
+      }
+    }
   }
 
   const freshRem = computeAccountRemaining(account, monitoredModel, {

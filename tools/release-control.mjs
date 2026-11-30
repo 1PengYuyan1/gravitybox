@@ -63,7 +63,8 @@ export function validateDraft(release, tag) {
   const hasDuplicates = nameSet.size !== names.length;
   const hasUnexpected = names.some(name => !allowed.has(name));
   const hasOrphanSidecar = optional.some(name => name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(name.slice(0, -'.sha256'.length)));
-  if (missingRequired || hasDuplicates || hasUnexpected || hasOrphanSidecar || assets.some(a => a.state !== 'uploaded' || !(a.size > 0))) throw Error('草稿附件不完整、重复或包含非预期文件');
+  const hasMissingOptionalSidecar = optional.some(name => !name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(`${name}.sha256`));
+  if (missingRequired || hasDuplicates || hasUnexpected || hasOrphanSidecar || hasMissingOptionalSidecar || assets.some(a => a.state !== 'uploaded' || !(a.size > 0))) throw Error('草稿附件不完整、重复、缺少 sha256 校验文件或包含非预期文件');
   return release;
 }
 
@@ -132,6 +133,7 @@ export async function verifyAcceptedFiles(directory, context, expectedHash) {
     const hasPkg = await fileExists(pkgPath);
     const hasSidecar = await fileExists(sidecarPath);
     if (hasSidecar && !hasPkg) throw Error(`缺少 ${optionalPkg}，无法匹配其 sha256 校验文件`);
+    if (hasPkg && !hasSidecar) throw Error(`缺少 ${optionalPkg}.sha256 校验文件，禁止发布不可校验的 Windows 发行包`);
     if (hasPkg && hasSidecar) await verifySha256Sidecar(pkgPath, { sidecarPath });
   }
   return actual;

@@ -11,8 +11,8 @@ use config::load_config;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, WindowEvent};
 use tray::{
-    hide_tray_window, is_tray_autohide_suppressed, is_within_tray_show_grace, mark_tray_hidden_now,
-    setup_tray, show_main_window_and_focus, show_tray_popover,
+    hide_tray_window, is_tray_autohide_suppressed, is_within_tray_show_grace, setup_tray,
+    show_main_window_and_focus, show_tray_popover,
 };
 
 #[cfg(windows)]
@@ -29,6 +29,130 @@ fn apply_windows_rounded_corners(win: &tauri::WebviewWindow) {
                 std::mem::size_of::<i32>() as u32,
             );
         }
+    }
+}
+
+#[cfg(windows)]
+fn detect_windows_ui_locale() -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+        REG_MULTI_SZ, REG_SZ,
+    };
+
+    struct RegGuard(HKEY);
+    impl Drop for RegGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn read_first_wide_reg_string(
+        subkey_path: &str,
+        value_name: &str,
+        expected_type: u32,
+        max_bytes: u32,
+    ) -> Option<String> {
+        let subkey: Vec<u16> = OsStr::new(subkey_path).encode_wide().chain(Some(0)).collect();
+        let mut hkey: HKEY = null_mut();
+        let open_res = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_res != ERROR_SUCCESS || hkey.is_null() {
+            return None;
+        }
+        let guard = RegGuard(hkey);
+        let wname: Vec<u16> = OsStr::new(value_name).encode_wide().chain(Some(0)).collect();
+        let mut reg_type: u32 = 0;
+        let mut len: u32 = 0;
+        let probe = unsafe {
+            RegQueryValueExW(
+                guard.0,
+                wname.as_ptr(),
+                null_mut(),
+                &mut reg_type,
+                null_mut(),
+                &mut len,
+            )
+        };
+        if probe != ERROR_SUCCESS || reg_type != expected_type || len < 2 || len > max_bytes {
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0; (len as usize).div_ceil(2)];
+        let mut actual_len: u32 = (buf.len() * 2) as u32;
+        let res = unsafe {
+            RegQueryValueExW(
+                guard.0,
+                wname.as_ptr(),
+                null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut actual_len,
+            )
+        };
+        if res != ERROR_SUCCESS || reg_type != expected_type || actual_len < 2 {
+            return None;
+        }
+        let word_count = ((actual_len as usize) / 2).min(buf.len());
+        let slice = &buf[..word_count];
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..nul_pos]).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    read_first_wide_reg_string(
+        r"Control Panel\Desktop",
+        "PreferredUILanguages",
+        REG_MULTI_SZ,
+        512,
+    )
+    .or_else(|| {
+        read_first_wide_reg_string(
+            r"Control Panel\International",
+            "LocaleName",
+            REG_SZ,
+            256,
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn detect_windows_ui_locale() -> Option<String> {
+    None
+}
+
+fn resolve_initial_tray_is_english_with_locale(
+    app_language: Option<&str>,
+    system_locale: Option<&str>,
+) -> bool {
+    if let Some(lang) = app_language.map(str::trim).filter(|s| !s.is_empty()) {
+        if lang.eq_ignore_ascii_case("en") || lang.to_ascii_lowercase().starts_with("en-") {
+            return true;
+        }
+        if lang.to_ascii_lowercase().starts_with("zh") {
+            return false;
+        }
+    }
+    match system_locale.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(locale) => !locale.to_ascii_lowercase().starts_with("zh"),
+        None => false,
     }
 }
 
@@ -77,13 +201,12 @@ pub fn run() {
                 is_isolated,
             ));
 
-            // Determine initial tray menu locale from persisted config
+            // Determine initial tray menu locale from persisted config or Windows UI language
             let initial_cfg = load_config(&backend.state_dir);
-            let is_english = initial_cfg
-                .app_language
-                .as_deref()
-                .map(|s| s.eq_ignore_ascii_case("en"))
-                .unwrap_or(false);
+            let is_english = resolve_initial_tray_is_english_with_locale(
+                initial_cfg.app_language.as_deref(),
+                detect_windows_ui_locale().as_deref(),
+            );
 
             // Start Node 22 backend daemon in background so window appears instantaneously
             let backend_boot = Arc::clone(&backend);
@@ -140,7 +263,6 @@ pub fn run() {
                         WindowEvent::Focused(false) => {
                             if !is_within_tray_show_grace() && !is_tray_autohide_suppressed() {
                                 hide_tray_window(&handle);
-                                mark_tray_hidden_now();
                             }
                         }
                         _ => {}
@@ -195,4 +317,25 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_initial_tray_is_english_with_locale;
+
+    #[test]
+    fn explicit_language_overrides_system_locale() {
+        assert!(resolve_initial_tray_is_english_with_locale(Some("en"), Some("zh-CN")));
+        assert!(!resolve_initial_tray_is_english_with_locale(Some("zh-Hans"), Some("en-US")));
+    }
+
+    #[test]
+    fn system_language_uses_windows_ui_locale() {
+        assert!(resolve_initial_tray_is_english_with_locale(None, Some("en-US")));
+        assert!(resolve_initial_tray_is_english_with_locale(Some("system"), Some("en-GB")));
+        assert!(resolve_initial_tray_is_english_with_locale(Some("system"), Some("ja-JP")));
+        assert!(!resolve_initial_tray_is_english_with_locale(Some("system"), Some("zh-CN")));
+        assert!(!resolve_initial_tray_is_english_with_locale(Some("system"), Some("zh-TW")));
+        assert!(!resolve_initial_tray_is_english_with_locale(None, None));
+    }
 }

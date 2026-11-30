@@ -1069,6 +1069,7 @@ enum QuotaPresentation {
         let staleTxt = L10n.t("quota.stale", fallback: "已过期")
         let exhaustedTxt = L10n.t("quota.exhausted", fallback: "已耗尽")
         let fiveHourLabel = L10n.t("common.period.5h", fallback: "5 小时")
+        let now = Date()
         var lines: [String] = []
         for group in value.displayGroups {
             let name = group.summaryLabel.isEmpty ? group.displayName : group.summaryLabel
@@ -1077,7 +1078,7 @@ enum QuotaPresentation {
                     lines.append("\(name) \(unknownTxt)")
                     continue
                 }
-                if win.stale {
+                if win.effectiveStale(at: now) {
                     lines.append("\(name) \(staleTxt)")
                     continue
                 }
@@ -1091,7 +1092,7 @@ enum QuotaPresentation {
                     : locLabel.replacingOccurrences(of: " ", with: "")
                 lines.append("\(name) \(periodShort) \(pct == 0 ? exhaustedTxt : "\(pct)%")")
             } else if let win = group.primaryWindow, let pct = win.percentage {
-                if win.stale {
+                if win.effectiveStale(at: now) {
                     lines.append("\(name) \(staleTxt)")
                 } else {
                     lines.append("\(name) \(pct == 0 ? exhaustedTxt : "\(pct)%")")

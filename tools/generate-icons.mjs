@@ -1,12 +1,12 @@
-import { writeFileSync, mkdirSync, rmSync } from 'node:fs';
-import { execSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join, resolve } from 'node:path';
+import { TEST_CHROME_PATH } from './setup-test-browser.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const assetsDir = join(root, 'assets');
-const iconsDir = join(assetsDir, 'icons');
-mkdirSync(iconsDir, { recursive: true });
+const defaultAssetsDir = join(root, 'assets');
 
 // 官方标准波形路径 (提取自官方 mark.svg 贝塞尔曲线定义)
 const WAVE_PATH = "M2.3 16.8C4.1 16.2 4.6 7 7.4 6C10.1 5.1 10.6 14.5 13.4 16.6C14.1 17.1 13.5 17.7 12.8 17.3C10.1 16.3 10 11.1 7.4 11.2C5.1 11.2 4.4 16.6 2.7 17.2C2 17.4 1.7 17.1 2.3 16.8Z";
@@ -79,17 +79,20 @@ function buildTraySvg(statusKey) {
   `.trim();
 }
 
-console.log('1. 生成 master-1024.png...');
-const masterSvgPath = join(assetsDir, 'master-1024.svg');
-const masterPngPath = join(assetsDir, 'master-1024.png');
-writeFileSync(masterSvgPath, buildMasterSvg());
-execSync(`/Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome --headless --disable-gpu --screenshot=${masterPngPath} --window-size=1024,1024 --default-background-color=00000000 file://${masterSvgPath}`);
-console.log(`✓ Master 图标生成完毕: ${masterPngPath}`);
-
-console.log('2. 编译生成 AppIcon.icns...');
-const iconsetDir = join(assetsDir, 'AppIcon.iconset');
-rmSync(iconsetDir, { recursive: true, force: true });
-mkdirSync(iconsetDir, { recursive: true });
+export function resolveChromeBin(env = process.env, existsFn = existsSync) {
+  const candidates = [
+    env.CHROME_BIN,
+    env.CHROME_PATH,
+    env.PUPPETEER_EXECUTABLE_PATH,
+    TEST_CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter(Boolean);
+  const hit = candidates.find(candidate => existsFn(candidate));
+  if (!hit) {
+    throw new Error('未找到可用的 Chrome/Chromium，请设置 CHROME_BIN 或运行 node tools/setup-test-browser.mjs');
+  }
+  return hit;
+}
 
 const SIZES = [
   { size: 16, scale: 1, name: 'icon_16x16.png' },
@@ -101,28 +104,74 @@ const SIZES = [
   { size: 256, scale: 1, name: 'icon_256x256.png' },
   { size: 256, scale: 2, name: 'icon_256x256@2x.png' },
   { size: 512, scale: 1, name: 'icon_512x512.png' },
-  { size: 512, scale: 2, name: 'icon_512x512@2x.png' }
+  { size: 512, scale: 2, name: 'icon_512x512@2x.png' },
 ];
 
-for (const s of SIZES) {
-  const px = s.size * s.scale;
-  const out = join(iconsetDir, s.name);
-  execSync(`/usr/bin/sips -z ${px} ${px} ${masterPngPath} --out ${out} > /dev/null 2>&1`);
+export function generateIcons({
+  assetsDir = defaultAssetsDir,
+  chromeBin = resolveChromeBin(),
+  execFileSyncImpl = execFileSync,
+} = {}) {
+  const iconsDir = join(assetsDir, 'icons');
+  mkdirSync(iconsDir, { recursive: true });
+  const workDir = mkdtempSync(join(tmpdir(), 'gb-icons-'));
+  try {
+    console.log('1. 生成 master-1024.png...');
+    const masterSvgPath = join(workDir, 'master-1024.svg');
+    const masterPngPath = join(assetsDir, 'master-1024.png');
+    writeFileSync(masterSvgPath, buildMasterSvg());
+    execFileSyncImpl(chromeBin, [
+      '--headless=new',
+      '--disable-gpu',
+      `--screenshot=${masterPngPath}`,
+      '--window-size=1024,1024',
+      '--default-background-color=00000000',
+      pathToFileURL(masterSvgPath).href,
+    ], { stdio: 'inherit' });
+    console.log(`✓ Master 图标生成完毕: ${masterPngPath}`);
+
+    console.log('2. 编译生成 AppIcon.icns...');
+    const iconsetDir = join(workDir, 'AppIcon.iconset');
+    mkdirSync(iconsetDir, { recursive: true });
+    for (const s of SIZES) {
+      const px = String(s.size * s.scale);
+      const out = join(iconsetDir, s.name);
+      execFileSyncImpl('/usr/bin/sips', ['-z', px, px, masterPngPath, '--out', out], { stdio: 'ignore' });
+    }
+    const icnsPath = join(assetsDir, 'AppIcon.icns');
+    execFileSyncImpl('/usr/bin/iconutil', ['-c', 'icns', iconsetDir, '-o', icnsPath], { stdio: 'inherit' });
+    console.log(`✓ AppIcon.icns 编译生成完毕: ${icnsPath}`);
+
+    console.log('3. 生成菜单栏状态图标...');
+    for (const statusKey of ['connected', 'adaptive', 'paused', 'waiting']) {
+      const traySvgPath = join(workDir, `menu-${statusKey}.svg`);
+      const trayPngPath = join(iconsDir, `menu-${statusKey}.png`);
+      writeFileSync(traySvgPath, buildTraySvg(statusKey));
+      execFileSyncImpl(chromeBin, [
+        '--headless=new',
+        '--disable-gpu',
+        `--screenshot=${trayPngPath}`,
+        '--window-size=44,44',
+        '--default-background-color=00000000',
+        pathToFileURL(traySvgPath).href,
+      ], { stdio: 'inherit' });
+      console.log(`✓ 状态图标已更新: menu-${statusKey}.png`);
+    }
+    console.log('全套图标构建完成！');
+    return { masterPngPath, icnsPath, iconsDir };
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
 }
 
-const icnsPath = join(assetsDir, 'AppIcon.icns');
-execSync(`/usr/bin/iconutil -c icns ${iconsetDir} -o ${icnsPath}`);
-rmSync(iconsetDir, { recursive: true, force: true });
-console.log(`✓ AppIcon.icns 编译生成完毕: ${icnsPath}`);
-
-console.log('3. 生成菜单栏状态图标...');
-for (const statusKey of ['connected', 'adaptive', 'paused', 'waiting']) {
-  const traySvg = buildTraySvg(statusKey);
-  const traySvgPath = join(iconsDir, `menu-${statusKey}.svg`);
-  const trayPngPath = join(iconsDir, `menu-${statusKey}.png`);
-  writeFileSync(traySvgPath, traySvg);
-  execSync(`/Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome --headless --disable-gpu --screenshot=${trayPngPath} --window-size=44,44 --default-background-color=00000000 file://${traySvgPath}`);
-  console.log(`✓ 状态图标已更新: menu-${statusKey}.png`);
+function isDirectEntry() {
+  if (typeof process.argv[1] !== 'string') return false;
+  if (process.platform === 'win32') {
+    return resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase();
+  }
+  return import.meta.url === pathToFileURL(process.argv[1]).href;
 }
 
-console.log('全套图标构建完成！');
+if (isDirectEntry()) {
+  generateIcons();
+}

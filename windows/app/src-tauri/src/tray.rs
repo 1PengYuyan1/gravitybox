@@ -2,19 +2,25 @@ use crate::antigravity::{launch_antigravity, safe_relaunch_antigravity};
 use crate::backend::BackendManager;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow};
 
 const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-icon.png");
 pub const TRAY_ID: &str = "gravitybox-tray";
 
+const TRAY_LOGICAL_WIDTH: f64 = 424.0;
+const TRAY_LOGICAL_HEIGHT: f64 = 535.0;
+const TRAY_LOGICAL_MARGIN: f64 = 10.0;
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 static LAST_TRAY_HIDE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TRAY_SHOW_MS: AtomicU64 = AtomicU64::new(0);
 static TRAY_AUTOHIDE_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+static WAS_VISIBLE_ON_TRAY_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_tray_autohide_suppressed(suppressed: bool) {
     TRAY_AUTOHIDE_SUPPRESSED.store(suppressed, Ordering::SeqCst);
@@ -25,10 +31,9 @@ pub fn is_tray_autohide_suppressed() -> bool {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    // Start from 1 so 0 remains an unambiguous "never happened" sentinel for LAST_TRAY_*_MS.
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
 }
 
 pub fn mark_tray_hidden_now() {
@@ -39,10 +44,16 @@ pub fn mark_tray_shown_now() {
     LAST_TRAY_SHOW_MS.store(now_ms(), Ordering::SeqCst);
 }
 
+fn is_recently_hidden() -> bool {
+    let last_hide = LAST_TRAY_HIDE_MS.load(Ordering::SeqCst);
+    last_hide != 0 && now_ms().saturating_sub(last_hide) < 220
+}
+
 /// Guard against transient Win32/WebView2 focus-loss events fired immediately during
 /// tray popover activation (especially during cold WebView2 initialization).
 pub fn is_within_tray_show_grace() -> bool {
-    now_ms().saturating_sub(LAST_TRAY_SHOW_MS.load(Ordering::SeqCst)) < 350
+    let last_show = LAST_TRAY_SHOW_MS.load(Ordering::SeqCst);
+    last_show != 0 && now_ms().saturating_sub(last_show) < 350
 }
 
 pub fn show_main_window_and_focus(app: &AppHandle, page: Option<&str>) {
@@ -65,17 +76,79 @@ pub fn hide_tray_window(app: &AppHandle) {
     }
 }
 
+pub fn ensure_tray_visible_and_focused(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("tray") {
+        mark_tray_shown_now();
+        if !win.is_visible().unwrap_or(false) {
+            let _ = win.show();
+        }
+        let _ = win.set_focus();
+    }
+}
+
 #[cfg(windows)]
-fn compute_tray_popup_position(popup_w: i32, popup_h: i32, anchor_corner: bool) -> (i32, i32) {
+fn get_cursor_pos() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn get_cursor_pos() -> Option<(i32, i32)> {
+    None
+}
+
+fn resolve_target_monitor_scale(
+    win: &WebviewWindow,
+    pt_x: i32,
+    pt_y: i32,
+    fallback: f64,
+) -> f64 {
+    if let Ok(monitors) = win.available_monitors() {
+        for m in monitors {
+            let pos = m.position();
+            let size = m.size();
+            let right = pos.x.saturating_add(size.width as i32);
+            let bottom = pos.y.saturating_add(size.height as i32);
+            if pt_x >= pos.x && pt_x < right && pt_y >= pos.y && pt_y < bottom {
+                let sf = m.scale_factor();
+                if sf.is_finite() && sf > 0.0 {
+                    return sf;
+                }
+            }
+        }
+    }
+    if fallback.is_finite() && fallback > 0.0 {
+        fallback
+    } else {
+        1.0
+    }
+}
+
+#[cfg(windows)]
+fn compute_tray_popup_position(
+    popup_w: i32,
+    popup_h: i32,
+    margin: i32,
+    cursor: Option<(i32, i32)>,
+    anchor_corner: bool,
+) -> (i32, i32) {
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-    let mut pt = POINT { x: 0, y: 0 };
-    let has_cursor = !anchor_corner && unsafe { GetCursorPos(&mut pt) } != 0;
+    let (has_cursor, pt) = match (anchor_corner, cursor) {
+        (false, Some((cx, cy))) => (true, POINT { x: cx, y: cy }),
+        _ => (false, POINT { x: 0, y: 0 }),
+    };
     let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<MONITORINFO>() as u32;
@@ -87,7 +160,6 @@ fn compute_tray_popup_position(popup_w: i32, popup_h: i32, anchor_corner: bool) 
 
     let work = info.rcWork;
     let mon = info.rcMonitor;
-    let margin = 10;
 
     if !has_cursor {
         let x = (work.right - popup_w - margin).max(work.left + margin);
@@ -118,7 +190,13 @@ fn compute_tray_popup_position(popup_w: i32, popup_h: i32, anchor_corner: bool) 
 }
 
 #[cfg(not(windows))]
-fn compute_tray_popup_position(_popup_w: i32, _popup_h: i32, _anchor_corner: bool) -> (i32, i32) {
+fn compute_tray_popup_position(
+    _popup_w: i32,
+    _popup_h: i32,
+    _margin: i32,
+    _cursor: Option<(i32, i32)>,
+    _anchor_corner: bool,
+) -> (i32, i32) {
     (100, 100)
 }
 
@@ -126,13 +204,31 @@ pub fn show_tray_popover(app: &AppHandle, anchor_corner: bool) {
     let Some(win) = app.get_webview_window("tray") else {
         return;
     };
-    let scale = win.scale_factor().unwrap_or(1.0);
-    let phys_w = (424.0 * scale).round() as i32;
-    let phys_h = (535.0 * scale).round() as i32;
-    let (x, y) = compute_tray_popup_position(phys_w, phys_h, anchor_corner);
+    let old_scale = win.scale_factor().unwrap_or(1.0);
+    let cursor = if anchor_corner { None } else { get_cursor_pos() };
+    let (probe_x, probe_y) = cursor.unwrap_or((0, 0));
+    let target_scale = resolve_target_monitor_scale(&win, probe_x, probe_y, old_scale);
+
+    let phys_w = (TRAY_LOGICAL_WIDTH * target_scale).round() as i32;
+    let phys_h = (TRAY_LOGICAL_HEIGHT * target_scale).round() as i32;
+    let margin = (TRAY_LOGICAL_MARGIN * target_scale).round() as i32;
+    let (x, y) = compute_tray_popup_position(phys_w, phys_h, margin, cursor, anchor_corner);
 
     mark_tray_shown_now();
     let _ = win.set_position(PhysicalPosition::new(x, y));
+
+    // Re-apply logical size & recompute position when crossing mixed-DPI monitors triggers WM_DPICHANGED
+    let new_scale = win.scale_factor().unwrap_or(target_scale);
+    if (new_scale - old_scale).abs() > 0.01 || (new_scale - target_scale).abs() > 0.01 {
+        let _ = win.set_size(LogicalSize::new(TRAY_LOGICAL_WIDTH, TRAY_LOGICAL_HEIGHT));
+        let eff_scale = win.scale_factor().unwrap_or(new_scale);
+        let rw = (TRAY_LOGICAL_WIDTH * eff_scale).round() as i32;
+        let rh = (TRAY_LOGICAL_HEIGHT * eff_scale).round() as i32;
+        let rm = (TRAY_LOGICAL_MARGIN * eff_scale).round() as i32;
+        let (rx, ry) = compute_tray_popup_position(rw, rh, rm, cursor, anchor_corner);
+        let _ = win.set_position(PhysicalPosition::new(rx, ry));
+    }
+
     let _ = win.show();
     let _ = win.set_focus();
     let _ = app.emit("tray-opened", ());
@@ -150,8 +246,7 @@ pub fn toggle_tray_popover(app: &AppHandle) {
     }
 
     // Debounce: if tray was just hidden by blur from clicking the tray icon itself (< 220ms ago), keep hidden
-    let elapsed = now_ms().saturating_sub(LAST_TRAY_HIDE_MS.load(Ordering::SeqCst));
-    if elapsed < 220 {
+    if is_recently_hidden() {
         return;
     }
 
@@ -237,11 +332,28 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
+                button_state,
                 ..
             } = event
             {
-                toggle_tray_popover(tray.app_handle());
+                match button_state {
+                    MouseButtonState::Down => {
+                        let visible = tray
+                            .app_handle()
+                            .get_webview_window("tray")
+                            .and_then(|w| w.is_visible().ok())
+                            .unwrap_or(false);
+                        WAS_VISIBLE_ON_TRAY_DOWN
+                            .store(visible || is_recently_hidden(), Ordering::SeqCst);
+                    }
+                    MouseButtonState::Up => {
+                        if WAS_VISIBLE_ON_TRAY_DOWN.swap(false, Ordering::SeqCst) {
+                            hide_tray_window(tray.app_handle());
+                            return;
+                        }
+                        toggle_tray_popover(tray.app_handle());
+                    }
+                }
             }
         })
         .on_menu_event(move |app, event| match event.id().as_ref() {
@@ -261,7 +373,7 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
                     let cmd = if currently_enabled { "pause" } else { "resume" };
                     match mgr.request(json!({ "command": cmd })) {
                         Ok(val) if val.get("ok").and_then(|v| v.as_bool()) != Some(false) => {
-                            let _ = handle.emit("backend-data-changed", "localization");
+                            let _ = handle.emit("backend-data-changed", json!({ "command": cmd }));
                         }
                         Ok(val) => {
                             let msg = val
@@ -270,7 +382,7 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
                                 .unwrap_or("操作未能完成")
                                 .to_string();
                             let _ = handle.emit("toast-message", json!({ "message": msg, "error": true }));
-                            let _ = handle.emit("backend-data-changed", "localization");
+                            let _ = handle.emit("backend-data-changed", json!({ "command": cmd }));
                         }
                         Err(err) => {
                             let _ = handle.emit("toast-message", json!({ "message": err, "error": true }));
@@ -281,8 +393,14 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
             "open_antigravity" => {
                 hide_tray_window(app);
                 let state_dir = backend_for_menu.state_dir.clone();
+                let handle = app.clone();
                 std::thread::spawn(move || {
-                    let _ = launch_antigravity(Some(state_dir.as_path()));
+                    if let Err(err) = launch_antigravity(Some(state_dir.as_path())) {
+                        let _ = handle.emit(
+                            "toast-message",
+                            json!({ "message": err, "error": true }),
+                        );
+                    }
                 });
             }
             "safe_relaunch" => {
@@ -308,7 +426,7 @@ pub fn setup_tray(app: &AppHandle, backend: Arc<BackendManager>, is_english: boo
                             let _ = handle.emit("toast-message", json!({ "message": err, "error": true }));
                         }
                     }
-                    let _ = handle.emit("backend-data-changed", "relaunch");
+                    let _ = handle.emit("backend-data-changed", json!({ "command": "relaunch" }));
                 });
             }
             "quit" => {

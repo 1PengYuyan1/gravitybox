@@ -28,7 +28,10 @@ const NON_RUNNING_AGENT_DOT_STATE_RE =
   /^(?:idle|done|completed|paused|stopped|error|failed|canceled|cancelled|killed|inactive|none|false|0|waiting|standing[\s_-]*by|blocked|needs[\s_-]*(?:you|attention|approval|input))$/i;
 
 const NESTED_SUBPANE_SELECTOR =
-  '[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]';
+  '[data-media-drop-scope="subpane"], [data-testid="subagent-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"]';
+
+const FLOATING_COMPOSER_SELECTOR =
+  '[data-testid="aux-pane-floating-composer"], [data-testid="aux-pane-floating-composer-host"]';
 
 const SIDE_QUESTION_HEADER_BUTTON_TESTIDS = new Set([
   'side-question-tab-stop',
@@ -37,7 +40,7 @@ const SIDE_QUESTION_HEADER_BUTTON_TESTIDS = new Set([
 ]);
 
 const URGENT_CHILD_MUTATION_SELECTOR =
-  'button, [role="button"], .surface-composer, .model-selector, [data-testid="agent-input-box"], [data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"], [data-media-drop-scope="subpane"], [data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-testid="ephemeral-tool-status"], [data-testid="idle-status-text"], [data-testid="model-selector-trigger"], [data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"], [data-testid="browser-subagent-thinking"], [data-cascade-id], [data-conversation-id], [data-subagent-id]';
+  'button, [role="button"], .surface-composer, .model-selector, [data-testid="agent-input-box"], [data-testid="conversation-view"], [data-testid="subagent-tab-conversation"], [data-testid="subagent-tab-content"], [data-testid="side-question-tab-conversation"], [data-testid="side-question-tab-content"], [data-media-drop-scope="subpane"], [data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-testid="ephemeral-tool-status"], [data-testid="idle-status-text"], [data-testid="model-selector-trigger"], [data-testid="running-subagent-steps-toggle"], [data-testid="running-subagent-browser-steps"], [data-testid="browser-subagent-thinking"], [data-cascade-id], [data-conversation-id], [data-subagent-id]';
 
 const URGENT_TARGET_ANCESTOR_SELECTOR =
   '.surface-composer, .model-selector, [data-testid="agent-input-box"], [data-testid="model-selector-trigger"], [data-testid="idle-status-text"], [data-testid="ephemeral-tool-status"], [data-testid="agent-loading"]';
@@ -135,6 +138,7 @@ export class AntigravityHudManager {
         let hasContentChildList = false;
         if (Array.isArray(mutations) && mutations.length > 0) {
           let hasRelevant = false;
+          let childChecks = 0;
           for (const m of mutations) {
             const t = m?.target;
             if (
@@ -146,10 +150,14 @@ export class AntigravityHudManager {
             }
             if (m?.type === 'childList') {
               hasRelevant = true;
-              if (!hasUrgent) {
+              if (!hasUrgent && childChecks < 32) {
+                childChecks++;
                 if (isUrgentChildMutation(m, t)) hasUrgent = true;
                 else hasContentChildList = true;
+              } else {
+                hasContentChildList = true;
               }
+              if (hasUrgent) break;
               continue;
             }
             const attr = m?.attributeName || '';
@@ -158,7 +166,7 @@ export class AntigravityHudManager {
               hasRelevant = true;
               hasUrgent = true;
               hasAttrMutation = true;
-              continue;
+              break;
             }
             if (
               !t ||
@@ -189,6 +197,7 @@ export class AntigravityHudManager {
               hasAttrMutation = true;
               if (t.tagName === 'BUTTON' || attr === 'aria-label') hasUrgent = true;
             }
+            if (hasRelevant && hasUrgent) break;
           }
           if (!hasRelevant) return;
         } else {
@@ -469,7 +478,9 @@ export class AntigravityHudManager {
       if (found.length > 0) {
         views = found;
       } else {
-        const standaloneBoxes = [...document.querySelectorAll('[data-testid="agent-input-box"]')];
+        const standaloneBoxes = [...document.querySelectorAll('[data-testid="agent-input-box"]')].filter(
+          (box) => !this.isInsideFloatingComposer(box)
+        );
         if (standaloneBoxes.length > 0) {
           views = standaloneBoxes.map((box) => box.parentElement || box);
         }
@@ -514,16 +525,18 @@ export class AntigravityHudManager {
           ? 'subagent'
           : viewTestId === 'side-question-tab-content'
           ? 'btw'
+          : viewTestId === 'subagent-tab-content'
+          ? 'subagent'
           : view?.getAttribute?.('data-media-drop-scope') === 'subpane'
           ? 'subagent'
           : 'main';
         const isSubpane = paneKind !== 'main';
         const rawCascadeId =
           subConvNode?.getAttribute?.('data-cascade-id') || view.getAttribute?.('data-cascade-id');
-        let slotId = this.viewToSlotId.get(view);
+        let slotId = this.viewToSlotId?.get(view);
         if (!slotId) {
           slotId = `slot-${this.nextSlotSeq++}`;
-          this.viewToSlotId.set(view, slotId);
+          this.viewToSlotId?.set(view, slotId);
         }
         return {
           view,
@@ -549,25 +562,63 @@ export class AntigravityHudManager {
     this.syncComposerTextObservers(new Set(panes.map((p) => p.composer)));
     const mainPaneCount = panes.filter((p) => !p.isSubpane).length;
     const sharedGlobalSubagentIds = mainPaneCount <= 1 ? this.collectDomSubagentIds() : null;
-    for (const { view, index, paneKind, isSubpane, rawCascadeId, slotId, composer } of panes) {
+    for (const { view, index, paneKind, isSubpane, subConvNode, rawCascadeId, slotId, composer } of panes) {
+      // HR-04: 多标签子分栏下将探测作用域严格收敛到当前可见 subConvNode（并兼容 BTW 兄弟 composer 布局），隔离隐藏兄弟标签运行态信号
+      const probeRoot = isSubpane && subConvNode ? subConvNode : view;
+      const externalComposer =
+        isSubpane &&
+        composer &&
+        composer !== probeRoot &&
+        (typeof probeRoot.contains !== 'function' || !probeRoot.contains(composer)) &&
+        !composer.closest?.('[data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]')
+          ? composer
+          : null;
       const domSubagentIds = isSubpane
         ? []
         : sharedGlobalSubagentIds ?? this.collectDomSubagentIds(view, mainPaneCount);
       const effectiveViewCount = isSubpane ? Math.max(2, views.length) : Math.max(1, mainPaneCount);
-      const convId = this.resolveConversationId(view, rawCascadeId, effectiveViewCount, isSubpane);
-      const modelId = this.resolveActiveModel(view, effectiveViewCount);
-      const modelCapacity = this.resolveActiveModelCapacity(view, effectiveViewCount);
-      const sharedButtons =
-        typeof view.querySelectorAll === 'function' ? view.querySelectorAll('button, [role="button"]') : null;
-      const subagentState = this.resolveSubagentState(view, {
+      const convId = this.resolveConversationId(probeRoot, rawCascadeId, effectiveViewCount, isSubpane);
+      const modelId =
+        this.resolveActiveModel(probeRoot, effectiveViewCount) ||
+        (externalComposer ? this.resolveActiveModel(externalComposer, effectiveViewCount) : '');
+      const modelCapacity =
+        this.resolveActiveModelCapacity(probeRoot, effectiveViewCount) ??
+        (externalComposer ? this.resolveActiveModelCapacity(externalComposer, effectiveViewCount) : undefined);
+      const collectVisibleButtons = (root) => {
+        if (!root || typeof root.querySelectorAll !== 'function') return [];
+        const raw = root.querySelectorAll('button, [role="button"]');
+        const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
+        return isSubpane ? list.filter((b) => this.isNodeVisibleInDom(b, view)) : list;
+      };
+      const sharedButtons = collectVisibleButtons(probeRoot);
+      const composerButtons = externalComposer ? collectVisibleButtons(externalComposer) : [];
+      const headerButtons =
+        isSubpane && paneKind === 'subagent' && probeRoot !== view && typeof view.querySelectorAll === 'function'
+          ? (() => {
+              const raw = view.querySelectorAll('button, [role="button"]');
+              const list = raw ? (typeof raw[Symbol.iterator] === 'function' ? [...raw] : Array.from(raw)) : [];
+              return list.filter(
+                (b) =>
+                  !b.closest?.(
+                    '[data-testid="subagent-tab-conversation"], [data-testid="side-question-tab-conversation"]'
+                  ) && this.isNodeVisibleInDom(b, view)
+              );
+            })()
+          : [];
+      const mergedButtons =
+        composerButtons.length > 0 || headerButtons.length > 0
+          ? [...sharedButtons, ...composerButtons, ...headerButtons]
+          : sharedButtons;
+      const subagentState = this.resolveSubagentState(probeRoot, {
         isSubpane,
         paneKind,
-        buttons: sharedButtons,
+        buttons: mergedButtons,
       });
-      const activityPhase = this.resolveActivityPhase(view, subagentState, {
+      const activityPhase = this.resolveActivityPhase(probeRoot, subagentState, {
         isSubpane,
         paneKind,
-        buttons: sharedButtons,
+        buttons: mergedButtons,
+        composer: externalComposer,
       });
       const isStreaming = activityPhase !== 'idle';
       let instance = this.instances.get(slotId);
@@ -649,6 +700,7 @@ export class AntigravityHudManager {
     let depth = 0;
     while (cursor && cursor !== stopAt && depth++ < 8) {
       if (cursor.hasAttribute?.('hidden')) return false;
+      if (cursor.style?.display === 'none' || cursor.style?.visibility === 'hidden') return false;
       if (win && typeof win.getComputedStyle === 'function') {
         try {
           const cs = win.getComputedStyle(cursor);
@@ -683,6 +735,11 @@ export class AntigravityHudManager {
     if (!node || typeof node.closest !== 'function') return false;
     const nested = node.closest(NESTED_SUBPANE_SELECTOR);
     return Boolean(nested && nested !== view);
+  }
+
+  isInsideFloatingComposer(node) {
+    if (!node || typeof node.closest !== 'function') return false;
+    return Boolean(node.closest(FLOATING_COMPOSER_SELECTOR));
   }
 
   inferPaneContext(view, options = {}) {
@@ -723,6 +780,8 @@ export class AntigravityHudManager {
         ? activeSubTabKind
         : viewTestId === 'side-question-tab-content'
         ? 'btw'
+        : viewTestId === 'subagent-tab-content'
+        ? 'subagent'
         : view?.getAttribute?.('data-media-drop-scope') === 'subpane'
         ? 'subagent'
         : options?.isSubpane
@@ -739,16 +798,33 @@ export class AntigravityHudManager {
     if (!view || typeof view.querySelector !== 'function') return null;
     const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
     if (!isMainConv) {
-      return this.findVisibleOrFirst(view, selector);
+      if (typeof view.querySelectorAll !== 'function') {
+        const single = view.querySelector(selector);
+        return single && !this.isInsideFloatingComposer(single) ? single : null;
+      }
+      const matches = view.querySelectorAll(selector);
+      if (!matches) return null;
+      const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
+      let firstEligible = null;
+      for (const el of list) {
+        if (!el || this.isInsideFloatingComposer(el)) continue;
+        if (!firstEligible) firstEligible = el;
+        if (this.isNodeVisibleInDom(el, view)) return el;
+      }
+      return firstEligible;
     }
     if (typeof view.querySelectorAll !== 'function') {
-      return view.querySelector(selector);
+      const single = view.querySelector(selector);
+      return single && !this.isInsideFloatingComposer(single) ? single : null;
     }
     const matches = view.querySelectorAll(selector);
     if (!matches) return null;
-    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : [];
+    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
     for (const el of list) {
-      if (!this.isInsideNestedSubpane(view, el)) return el;
+      if (!el) continue;
+      if (this.isInsideNestedSubpane(view, el)) continue;
+      if (this.isInsideFloatingComposer(el)) continue;
+      return el;
     }
     return null;
   }
@@ -800,14 +876,37 @@ export class AntigravityHudManager {
     return [...ids];
   }
 
+  pickComposerCandidate(view, selector) {
+    if (!view || typeof view.querySelector !== 'function') return null;
+    const isMainConv = view.getAttribute?.('data-testid') === 'conversation-view';
+    if (typeof view.querySelectorAll !== 'function') {
+      const el = view.querySelector(selector);
+      if (!el || this.isInsideFloatingComposer(el)) return null;
+      if (isMainConv && this.isInsideNestedSubpane(view, el)) return null;
+      return el;
+    }
+    const matches = view.querySelectorAll(selector);
+    if (!matches) return null;
+    const list = typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
+    let firstAllowed = null;
+    for (const el of list) {
+      if (!el || this.isInsideFloatingComposer(el)) continue;
+      if (isMainConv && this.isInsideNestedSubpane(view, el)) continue;
+      if (isMainConv) return el;
+      if (!firstAllowed) firstAllowed = el;
+      if (this.isNodeVisibleInDom(el, view)) return el;
+    }
+    return firstAllowed;
+  }
+
   resolveComposerElement(view) {
     if (!view || typeof view.querySelector !== 'function') return null;
     return (
-      this.pickNonNested(view, '[data-testid="agent-input-box"] > .surface-composer') ||
-      this.pickNonNested(view, '[data-testid="agent-input-box"] .surface-composer') ||
-      this.pickNonNested(view, '.surface-composer') ||
-      this.pickNonNested(view, '[data-testid="agent-input-box"]') ||
-      (view.matches?.('[data-testid="agent-input-box"]') ? view : null)
+      this.pickComposerCandidate(view, '[data-testid="agent-input-box"] > .surface-composer') ||
+      this.pickComposerCandidate(view, '[data-testid="agent-input-box"] .surface-composer') ||
+      this.pickComposerCandidate(view, '.surface-composer') ||
+      this.pickComposerCandidate(view, '[data-testid="agent-input-box"]') ||
+      (!this.isInsideFloatingComposer(view) && view.matches?.('[data-testid="agent-input-box"]') ? view : null)
     );
   }
 
@@ -825,6 +924,7 @@ export class AntigravityHudManager {
       : Boolean(
           view?.getAttribute?.('data-media-drop-scope') === 'subpane' ||
           viewTestId === 'subagent-tab-conversation' ||
+          viewTestId === 'subagent-tab-content' ||
           viewTestId === 'side-question-tab-conversation' ||
           viewTestId === 'side-question-tab-content' ||
           (viewTestId !== 'conversation-view' &&
@@ -919,7 +1019,7 @@ export class AntigravityHudManager {
           typeof matches[Symbol.iterator] === 'function' ? [...matches] : Array.from(matches);
         for (const el of list) {
           if (!el) continue;
-          if (typeof el.closest === 'function' && el.closest(NESTED_SUBPANE_SELECTOR)) continue;
+          if (typeof el.closest === 'function' && (el.closest(NESTED_SUBPANE_SELECTOR) || el.closest(FLOATING_COMPOSER_SELECTOR))) continue;
           return el;
         }
         return null;
@@ -929,7 +1029,7 @@ export class AntigravityHudManager {
       typeof document.querySelector === 'function'
         ? document.querySelector(GLOBAL_MODEL_TRIGGER_SELECTOR)
         : null;
-    if (fallback && typeof fallback.closest === 'function' && fallback.closest(NESTED_SUBPANE_SELECTOR)) {
+    if (fallback && typeof fallback.closest === 'function' && (fallback.closest(NESTED_SUBPANE_SELECTOR) || fallback.closest(FLOATING_COMPOSER_SELECTOR))) {
       return null;
     }
     return fallback;
@@ -997,6 +1097,7 @@ export class AntigravityHudManager {
         buttons.forEach((btn) => {
           if (matchedModel) return;
           if (isMainConv && this.isInsideNestedSubpane(view, btn)) return;
+          if (this.isInsideFloatingComposer(btn)) return;
           if (
             typeof btn?.closest === 'function' &&
             btn.closest('[data-testid*="attachment"], [data-testid*="file-chip"], [data-testid*="context-chip"]')
@@ -1256,17 +1357,23 @@ export class AntigravityHudManager {
     }
 
     // 仅认准当前分栏的前台轮次终止/流式信号（排除后台等待期的 idle-status-text 伴生 agent-loading 与附件处理状态）
-    const foregroundTurnNodes = view.querySelectorAll(
-      '[data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-state="streaming"], [data-streaming="true"]'
-    );
+    const fgSelector =
+      '[data-testid="input-cancel-button"], [data-testid="agent-loading"], [data-state="streaming"], [data-streaming="true"]';
+    const rawFgNodes = view.querySelectorAll(fgSelector);
+    const extraFgNodes =
+      options?.composer && typeof options.composer.querySelectorAll === 'function'
+        ? options.composer.querySelectorAll(fgSelector)
+        : null;
+    const foregroundTurnNodes = [
+      ...(rawFgNodes ? (typeof rawFgNodes[Symbol.iterator] === 'function' ? [...rawFgNodes] : Array.from(rawFgNodes)) : []),
+      ...(extraFgNodes ? (typeof extraFgNodes[Symbol.iterator] === 'function' ? [...extraFgNodes] : Array.from(extraFgNodes)) : []),
+    ];
     let hasForegroundTurn = false;
     let onlyAgentLoadingSeen = false;
-    if (foregroundTurnNodes && foregroundTurnNodes.length > 0) {
-      const nodeList = typeof foregroundTurnNodes.forEach === 'function'
-        ? foregroundTurnNodes
-        : Array.from(foregroundTurnNodes);
-      nodeList.forEach((node) => {
+    if (foregroundTurnNodes.length > 0) {
+      foregroundTurnNodes.forEach((node) => {
         if (hasForegroundTurn) return;
+        if (this.isInsideFloatingComposer(node)) return;
         const nodeTestId = node.getAttribute?.('data-testid') || '';
         if (!isSubpane) {
           if (this.isInsideNestedSubpane(view, node)) return;
@@ -1303,7 +1410,7 @@ export class AntigravityHudManager {
     }
 
     if (!hasForegroundTurn) {
-      const composerRoot = this.resolveComposerElement(view);
+      const composerRoot = this.resolveComposerElement(view) || options?.composer || null;
       const buttonScope = composerRoot || (isSubpane ? view : null);
       const buttons = buttonScope?.querySelectorAll?.('button, [role="button"]');
       if (buttons && typeof buttons.forEach === 'function') {
@@ -1523,9 +1630,10 @@ export class AntigravityHudManager {
   if (boot !== undefined && !globalThis.__GRAVITYBOX_ENGINE_V1__) return;
   const initialEnabled = boot?.hudEnabled !== false;
   const initialLang = normalizeHudLocale(boot?.locale || globalThis.__GRAVITYBOX_ENGINE_V1__?.getLanguageMode?.() || 'zh-Hans');
+  const runtimeIdSig = typeof boot?.runtimeId === 'string' && boot.runtimeId ? boot.runtimeId : 'runtime';
   const buildSig = typeof HUD_STYLES_CSS === 'string' && typeof HUD_I18N === 'object'
-    ? `${HUD_STYLES_CSS.length}:${Object.keys(HUD_I18N['zh-Hans'] || {}).length}`
-    : 'runtime';
+    ? `${runtimeIdSig}:${HUD_STYLES_CSS.length}:${Object.keys(HUD_I18N['zh-Hans'] || {}).length}`
+    : runtimeIdSig;
   if (globalThis.__GRAVITYBOX_HUD_V1__?.active) {
     const existingSig = globalThis.__GRAVITYBOX_HUD_V1__.__hudBuildSig;
     if (!existingSig || existingSig === buildSig) {

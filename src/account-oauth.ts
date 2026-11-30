@@ -14,8 +14,10 @@ export class GoogleAccountLogin {
   async begin(): Promise<{ id: string; url: string }> {
     const clientId = getGoogleClientId(), clientSecret = getGoogleClientSecret();
     if (!clientId || !clientSecret) throw new Error(bt('oauth.err.missing_client'));
+    if ([...this.sessions.values()].some(s => s.phase === 'saving')) {
+      throw new Error(bt('oauth.err.saving_in_progress'));
+    }
     for (const s of this.sessions.values()) {
-      if (s.phase === 'saving') throw new Error(bt('oauth.err.saving_in_progress'));
       this.cancel(s.id);
     }
     while (this.sessions.size >= 8) this.sessions.delete(this.sessions.keys().next().value!);
@@ -30,7 +32,9 @@ export class GoogleAccountLogin {
     const s: Session = { id: randomUUID(), phase: 'waiting', state, verifier, redirect, url: url.href, server, controller: new AbortController(), timer: undefined!, message: '', expiresAt: Date.now() + this.timeoutMs };
     s.timer = setTimeout(() => { if (s.phase !== 'saving') this.finish(s, 'expired', bt('oauth.err.expired')); }, this.timeoutMs); s.timer.unref();
     this.sessions.set(s.id, s);
-    server.on('error', () => this.finish(s, 'failed', bt('oauth.err.callback_unavailable')));
+    server.on('error', () => {
+      if (s.phase === 'waiting') this.finish(s, 'failed', bt('oauth.err.callback_unavailable'));
+    });
     server.on('request', (req, res) => {
       const escapeHtml = (val: string) => val.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       const respond = (code: number, message: string) => { res.writeHead(code, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'", 'Connection': 'close' }); res.end(`<!doctype html><meta charset="utf-8"><title>GravityBox</title><p>${escapeHtml(message)}</p>`); };

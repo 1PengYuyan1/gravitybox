@@ -11,10 +11,10 @@ function barTone(pct: number | null, stale: boolean): { fill: string; textColor:
     return { fill: 'var(--text-tertiary)', textColor: 'var(--warning)' };
   }
   if (pct <= 10) {
-    return { fill: '#e03131', textColor: 'var(--danger)' };
+    return { fill: 'var(--quota-low)', textColor: 'var(--danger)' };
   }
   if (pct <= 20) {
-    return { fill: '#d97706', textColor: 'var(--warning)' };
+    return { fill: 'var(--quota-warn)', textColor: 'var(--warning)' };
   }
   return { fill: 'var(--blue-bright)', textColor: 'var(--text)' };
 }
@@ -126,6 +126,7 @@ export function QuotaMeterRow({
       >
         {fillWidth > 0 && (
           <div
+            className="gb-quota-fill"
             style={{
               width: `${fillWidth}%`,
               height: '100%',

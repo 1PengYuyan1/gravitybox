@@ -1,4 +1,4 @@
-import { Box, Copy, Cpu, ExternalLink, Folder, ShieldCheck } from 'lucide-react';
+import { Box, CheckCircle2, Copy, Cpu, ExternalLink, Folder, RotateCw, ShieldCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useApp } from '../context/AppContext';
@@ -7,12 +7,25 @@ import { openExternalUrl, openFolder } from '../lib/tauri';
 const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
 
 export function AboutPage() {
-  const { t, locale, config, updateConfig, appInfo, status, showToast } = useApp();
+  const {
+    t,
+    locale,
+    config,
+    updateConfig,
+    appInfo,
+    reachable,
+    status,
+    updateCheck,
+    checkForUpdates,
+    maskText,
+    showToast,
+  } = useApp();
 
-  const version = appInfo?.version ?? '1.2.1';
+  const version = appInfo?.version ?? (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.0');
   const agVersion = appInfo?.antigravity?.version || (status.appVersion && status.appVersion !== 'fixture' ? status.appVersion : '');
   const targetAppDisplay = agVersion ? `Antigravity ${agVersion}` : t('about.antigravity_stable');
   const stateDir = appInfo?.stateDir ?? '';
+  const checkingUpdate = updateCheck.status === 'checking';
 
   const copyText = async (text: string) => {
     try {
@@ -23,6 +36,11 @@ export function AboutPage() {
     }
   };
 
+  const handleOpenReleaseUrl = (url?: string | null) => {
+    const target = url && url.startsWith('https://github.com/') ? url : RELEASES_URL;
+    void openExternalUrl(target).catch((e) => showToast(String(e), true));
+  };
+
   return (
     <div className="gb-page-inner gb-fade-in">
       <div className="gb-page-header">
@@ -31,8 +49,8 @@ export function AboutPage() {
 
       {/* Hero Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
             <div
               style={{
                 width: 48,
@@ -43,11 +61,12 @@ export function AboutPage() {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                flexShrink: 0,
               }}
             >
               <BrandMark size={30} />
             </div>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 18, fontWeight: 700 }}>GravityBox</span>
                 <span className="gb-pill gb-pill-blue">v{version}</span>
@@ -62,12 +81,82 @@ export function AboutPage() {
           <button
             type="button"
             className="gb-btn gb-btn-sm"
-            onClick={() => void openExternalUrl(RELEASES_URL)}
+            disabled={!reachable || checkingUpdate}
+            onClick={() => void checkForUpdates({ silent: false })}
           >
+            <RotateCw size={11.5} className={checkingUpdate ? 'gb-spin' : undefined} />
             <span>{t('about.check_update')}</span>
-            <ExternalLink size={11} />
           </button>
         </div>
+
+        {/* Controlled Release Update Check Status Row (VC-P1-29) */}
+        {updateCheck.status !== 'idle' && (
+          <div
+            className="gb-subcard"
+            style={{
+              padding: '9px 12px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              fontSize: 11.5,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+              {updateCheck.status === 'checking' && (
+                <>
+                  <RotateCw size={12} className="gb-spin" style={{ color: 'var(--blue)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--text-secondary)' }}>{t('about.status.checking')}</span>
+                </>
+              )}
+              {updateCheck.status === 'upToDate' && (
+                <>
+                  <CheckCircle2 size={13} style={{ color: 'var(--success)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--success)', fontWeight: 500 }}>{t('about.status.up_to_date')}</span>
+                </>
+              )}
+              {updateCheck.status === 'available' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                    {t('about.status.available', { tag: updateCheck.latestVersion || '' })}
+                  </span>
+                  {updateCheck.publishedAt && (
+                    <span className="tabular" style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
+                      {t('about.status.published_at', { date: updateCheck.publishedAt.slice(0, 10) })}
+                    </span>
+                  )}
+                </div>
+              )}
+              {updateCheck.status === 'failed' && (
+                <span style={{ color: 'var(--warning)' }}>
+                  {t('about.status.failed', { message: maskText(updateCheck.error || '') })}
+                </span>
+              )}
+            </div>
+
+            {updateCheck.status === 'available' && (
+              <button
+                type="button"
+                className="gb-btn gb-btn-primary gb-btn-sm"
+                onClick={() => handleOpenReleaseUrl(updateCheck.releaseUrl)}
+              >
+                <span>{t('about.release_notes').replace(/\s*↗\s*$/, '')}</span>
+                <ExternalLink size={11} />
+              </button>
+            )}
+            {updateCheck.status === 'failed' && (
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={!reachable || checkingUpdate}
+                onClick={() => void checkForUpdates({ silent: false })}
+              >
+                {t('about.status.retry_meta')}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="gb-divider" />
 
@@ -105,6 +194,7 @@ export function AboutPage() {
                 type="button"
                 className="gb-btn gb-btn-ghost gb-icon-btn"
                 title={t('about.copy_version_info')}
+                aria-label={t('about.copy_version_info')}
                 onClick={() =>
                   void copyText(
                     `GravityBox v${version} · ${targetAppDisplay} · ${appInfo?.osLabel ?? 'Windows'}`,

@@ -19,9 +19,9 @@ export function TierBadge({ tier }: { tier?: string | null }) {
   const customStyle =
     upper === 'ULTRA' || upper === 'ENTERPRISE' || upper === 'TEAM'
       ? {
-          background: 'rgba(124, 58, 237, 0.14)',
-          color: '#8b5cf6',
-          border: '0.5px solid rgba(139, 92, 246, 0.32)',
+          background: 'var(--tier-ultra-bg)',
+          color: 'var(--tier-ultra-text)',
+          border: '0.5px solid var(--tier-ultra-border)',
         }
       : undefined;
 

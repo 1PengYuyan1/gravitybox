@@ -255,21 +255,34 @@ export async function updateAcceptance({ root = repoRoot, out = join(root, '文�
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
-  const option = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
-  const root = resolve(option('--root') ?? repoRoot);
-  const out = resolve(option('--out') ?? join(root, '文档/当前版本验收摘要.json'));
-  const dryRun = args.includes('--dry-run');
-  const result = await updateAcceptance({ root, out, dryRun });
-  for (const warning of result.warnings) process.stderr.write(`警告：${warning}\n`);
-  if (dryRun) {
-    if (!result.diff.length) process.stdout.write('验收摘要与产物一致，无需更新\n');
-    else {
-      process.stdout.write(`将更新 ${out}（${result.diff.length} 处差异，dry-run 未写盘）\n`);
+  try {
+    const args = process.argv.slice(2);
+    const option = (name) => {
+      const index = args.indexOf(name);
+      if (index < 0) return undefined;
+      const val = args[index + 1];
+      if (val === undefined || val === '' || val.startsWith('--')) {
+        throw new Error(`参数 ${name} 缺少有效值`);
+      }
+      return val;
+    };
+    const root = resolve(option('--root') ?? repoRoot);
+    const out = resolve(option('--out') ?? join(root, '文档/当前版本验收摘要.json'));
+    const dryRun = args.includes('--dry-run');
+    const result = await updateAcceptance({ root, out, dryRun });
+    for (const warning of result.warnings) process.stderr.write(`警告：${warning}\n`);
+    if (dryRun) {
+      if (!result.diff.length) process.stdout.write('验收摘要与产物一致，无需更新\n');
+      else {
+        process.stdout.write(`将更新 ${out}（${result.diff.length} 处差异，dry-run 未写盘）\n`);
+        for (const line of formatDiff(result.diff)) process.stdout.write(`${line}\n`);
+      }
+    } else {
+      process.stdout.write(`已写入 ${out}（${result.diff.length} 处更新）\n`);
       for (const line of formatDiff(result.diff)) process.stdout.write(`${line}\n`);
     }
-  } else {
-    process.stdout.write(`已写入 ${out}（${result.diff.length} 处更新）\n`);
-    for (const line of formatDiff(result.diff)) process.stdout.write(`${line}\n`);
+  } catch (error) {
+    process.stderr.write(`[update-acceptance] ${error?.message ?? error}\n`);
+    process.exitCode = 1;
   }
 }

@@ -18,3 +18,36 @@ test('F04: final journal write failure rolls back bytes; an external replacement
  assert.equal(await readFile(from,'utf8'),'original');
  let calls=0;await assert.rejects(executeMoves(file,{},[{from,to}],async()=>{if(++calls===2)await writeFile(to,'external') }),/路径/);assert.equal(await readFile(to,'utf8'),'external');assert.equal(await readFile(from,'utf8'),'original');
 });
+
+test('B-05: 维护日志默认移动策略统一启用 allowCrossDevice 并支持跨盘搬迁提交与恢复', async (t) => {
+  const { atomicRenameWithRetry } = await import('../dist/platform/fs.js');
+  const { renameSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const journalSrc = await readFile(fileURLToPath(new URL('../src/maintenance-journal.ts', import.meta.url)), 'utf8');
+  assert.match(
+    journalSrc,
+    /async function defaultMovePath\([\s\S]*?atomicRenameWithRetry\(from,\s*to,\s*\{\s*allowCrossDevice:\s*true\s*\}\)/,
+    'defaultMovePath 必须全平台统一委托 atomicRenameWithRetry(..., { allowCrossDevice: true })'
+  );
+  const dir = await mkdtemp(join(tmpdir(), 'gb-journal-exdev-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const from = join(dir, 'from.bin');
+  const to = join(dir, 'to.bin');
+  const manifest = join(dir, 'manifest.json');
+  await writeFile(from, 'move-across-fs');
+  await executeMoves(manifest, {}, [{ from, to }], async () => {}, {}, undefined, async (src, dst) => {
+    await atomicRenameWithRetry(src, dst, {
+      allowCrossDevice: true,
+      baseDelayMs: 5,
+      renameFn: (a, b) => {
+        if (a === from && b === to) {
+          const err = new Error('cross device');
+          err.code = 'EXDEV';
+          throw err;
+        }
+        renameSync(a, b);
+      },
+    });
+  });
+  assert.equal(await readFile(to, 'utf8'), 'move-across-fs');
+});

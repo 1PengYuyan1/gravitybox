@@ -21,9 +21,9 @@ export const HUD_STYLES_CSS = `
   --hud-text-primary: #0A0A0C;
   --hud-text-secondary: #52525B;
   --hud-text-muted: #71717A;
-  --hud-popover-bg: rgba(255, 255, 255, 0.98);
+  --hud-popover-bg: #FFFFFF;
   --hud-popover-border: rgba(10, 10, 12, 0.085);
-  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 rgba(255, 255, 255, 0.72);
   --hud-badge-bg: rgba(10, 10, 12, 0.045);
   --hud-divider: rgba(10, 10, 12, 0.08);
   --hud-progress-track: rgba(10, 10, 12, 0.065);
@@ -88,7 +88,7 @@ export const HUD_STYLES_CSS = `
   --hud-text-muted: #8E8E98;
   --hud-popover-bg: #16171B;
   --hud-popover-border: rgba(255, 255, 255, 0.10);
-  --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40);
+  --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40), inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
   --hud-badge-bg: rgba(255, 255, 255, 0.07);
   --hud-divider: rgba(255, 255, 255, 0.09);
   --hud-progress-track: rgba(255, 255, 255, 0.10);
@@ -121,6 +121,100 @@ export const HUD_STYLES_CSS = `
   /* 骨架屏扫描动效 Tokens (Dark) */
   --hud-skeleton-base: rgba(255, 255, 255, 0.05);
   --hud-skeleton-highlight: rgba(255, 255, 255, 0.13);
+}
+
+/* HR-10 / CE-13: 标准后置显式浅色覆写块（双属性提高特异性至 (0,3,0)，压过 :host-context(html.dark) 的 (0,2,1)） */
+:host([data-theme="light"]),
+:host([data-theme="light"][data-theme="light"]) {
+  --hud-dock-bg: rgba(10, 10, 12, 0.032);
+  --hud-dock-border: rgba(10, 10, 12, 0.075);
+  --hud-dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  --hud-bg: transparent;
+  --hud-bg-hover: rgba(255, 255, 255, 0.88);
+  --hud-bg-active: #FFFFFF;
+  --hud-border: transparent;
+  --hud-border-hover: rgba(10, 10, 12, 0.07);
+  --hud-seg-shadow-hover: 0 1px 2.5px rgba(10, 10, 12, 0.06);
+  --hud-text-primary: #0A0A0C;
+  --hud-text-secondary: #52525B;
+  --hud-text-muted: #71717A;
+  --hud-popover-bg: #FFFFFF;
+  --hud-popover-border: rgba(10, 10, 12, 0.085);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.12), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 rgba(255, 255, 255, 0.72);
+  --hud-badge-bg: rgba(10, 10, 12, 0.045);
+  --hud-divider: rgba(10, 10, 12, 0.08);
+  --hud-progress-track: rgba(10, 10, 12, 0.065);
+
+  --hud-accent-blue: #3186FF;
+  --hud-breathe-glow: rgba(49, 134, 255, 0.55);
+  --hud-breathe-glow-end: rgba(49, 134, 255, 0);
+  --hud-seg-sys-color: #3186FF;
+  --hud-seg-tool-color: #38BDF8;
+  --hud-seg-msg-color: #10B981;
+  --hud-warn-color: #B45309;
+  --hud-danger-color: #B91C1C;
+  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-compaction-low-fg: #FFFFFF;
+  --hud-compaction-low-border: transparent;
+  --hud-compaction-low-shadow: 0 1px 2px rgba(49, 134, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #D97706 0%, #B45309 100%);
+  --hud-compaction-warn-fg: #FFFFFF;
+  --hud-compaction-warn-border: transparent;
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(180, 83, 9, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
+  --hud-compaction-danger-fg: #FFFFFF;
+  --hud-compaction-danger-border: transparent;
+  --hud-compaction-danger-shadow: 0 1px 2px rgba(185, 28, 28, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-role-badge-bg: rgba(10, 10, 12, 0.055);
+  --hud-role-badge-fg: #52525B;
+
+  --hud-skeleton-base: rgba(10, 10, 12, 0.04);
+  --hud-skeleton-highlight: rgba(10, 10, 12, 0.10);
+}
+
+/* 原生主题联动：仅当 syncTheme() 通过极性/实色/对比度守卫后注入 data-theme-sync="native" 激活 */
+:host([data-theme="light"][data-theme-sync="native"]) {
+  --hud-popover-bg: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, #FFFFFF))) 90%, var(--onyx-raised, var(--card, #FFFFFF)));
+  --hud-popover-border: color-mix(in srgb, var(--foreground, #0A0A0C) 11%, transparent);
+  --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.13), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 color-mix(in srgb, #ffffff 78%, transparent);
+  --hud-text-primary: var(--foreground, #0A0A0C);
+  --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #52525B));
+  --hud-text-muted: var(--muted-foreground, #71717A);
+  --hud-dock-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 3.8%, transparent);
+  --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 7.5%, transparent));
+  --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 65%, transparent);
+  --hud-bg-hover: color-mix(in srgb, var(--hud-popover-bg) 92%, #ffffff);
+  --hud-bg-active: var(--hud-popover-bg);
+  --hud-border-hover: color-mix(in srgb, var(--foreground, #0A0A0C) 11%, transparent);
+  --hud-badge-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 5%, transparent);
+  --hud-divider: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 8%, transparent));
+  --hud-progress-track: color-mix(in srgb, var(--foreground, #0A0A0C) 7%, transparent);
+  --hud-role-badge-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 5.5%, transparent);
+  --hud-role-badge-fg: var(--secondary-foreground, var(--muted-foreground, #52525B));
+  --hud-skeleton-base: color-mix(in srgb, var(--foreground, #0A0A0C) 4%, transparent);
+  --hud-skeleton-highlight: color-mix(in srgb, var(--foreground, #0A0A0C) 10%, transparent);
+}
+
+:host([data-theme="dark"][data-theme-sync="native"]) {
+  --hud-popover-bg: var(--onyx-raised, var(--card, #16171B));
+  --hud-popover-border: var(--card-border, var(--border, rgba(255, 255, 255, 0.10)));
+  --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40), inset 0 0.5px 0 color-mix(in srgb, var(--foreground, #FFFFFF) 10%, transparent);
+  --hud-text-primary: var(--foreground, #F4F4F6);
+  --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #A1A1AA));
+  --hud-text-muted: var(--muted-foreground, #8E8E98);
+  --hud-dock-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 4.5%, transparent);
+  --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #FFFFFF) 8.5%, transparent));
+  --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground, #FFFFFF) 4%, transparent);
+  --hud-bg-hover: color-mix(in srgb, var(--foreground, #FFFFFF) 8.5%, transparent);
+  --hud-bg-active: color-mix(in srgb, var(--foreground, #FFFFFF) 12%, transparent);
+  --hud-border-hover: var(--card-border, var(--border, rgba(255, 255, 255, 0.10)));
+  --hud-badge-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 7.5%, transparent);
+  --hud-divider: var(--border, color-mix(in srgb, var(--foreground, #FFFFFF) 9%, transparent));
+  --hud-progress-track: color-mix(in srgb, var(--foreground, #FFFFFF) 10%, transparent);
+  --hud-role-badge-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 8%, transparent);
+  --hud-role-badge-fg: var(--secondary-foreground, var(--muted-foreground, #A1A1AA));
+  --hud-skeleton-base: color-mix(in srgb, var(--foreground, #FFFFFF) 5%, transparent);
+  --hud-skeleton-highlight: color-mix(in srgb, var(--foreground, #FFFFFF) 13%, transparent);
 }
 
 @keyframes hud-shimmer {
@@ -726,12 +820,14 @@ export const HUD_STYLES_CSS = `
 /* 外层定位壳设置 overflow: visible，防止底部 -6px 指示小三角被 overflow 裁切 */
 .hud-popover {
   position: fixed;
+  display: flex;
+  flex-direction: column;
   inset: auto;
   margin: 0;
   padding: 0;
   box-sizing: border-box;
-  max-width: calc(100vw - 24px);
-  max-height: calc(100vh - 48px);
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
   overflow: visible;
   border-radius: var(--hud-radius-card);
   background-color: var(--hud-popover-bg);
@@ -781,7 +877,9 @@ export const HUD_STYLES_CSS = `
 .hud-popover-inner {
   box-sizing: border-box;
   width: 100%;
-  max-height: inherit;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: calc(var(--hud-popover-max-height, calc(100vh - 8px)) - 2px);
   overflow-y: auto;
   overflow-x: hidden;
   padding: 12px 14px;
@@ -858,6 +956,15 @@ export const HUD_STYLES_CSS = `
   min-width: 0;
   gap: 4px;
   flex-wrap: nowrap;
+}
+
+#hud-popover-context.is-narrow .hud-popover-header {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+#hud-popover-context.is-narrow .hud-popover-title {
+  flex-wrap: wrap;
 }
 
 #hud-popover-context #pop-ctx-prefix {
@@ -1238,6 +1345,26 @@ export const HUD_STYLES_CSS = `
 
 .hud-stage-item.is-active .hud-stage-bar-fill {
   opacity: 1;
+}
+
+.hud-theme-probe {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0 solid var(--background, transparent);
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  background-color: var(--onyx-raised, var(--card, transparent));
+  color: var(--foreground, transparent);
+}
+
+:host([data-theme="light"]) .hud-theme-probe {
+  background-color: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, #FFFFFF))) 90%, var(--onyx-raised, var(--card, #FFFFFF)));
 }
 `;
 

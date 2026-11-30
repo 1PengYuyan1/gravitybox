@@ -160,12 +160,25 @@ test('D04: 刷新途中取消 → 不落盘 token/配额/错误，也不继续�
     const mgr = new AccountsManager(dir);
     const first = await mgr.upsertAccount({ email: 'first@example.test', refreshToken: 'tok-first', accessToken: 'access-first', expiresIn: 3600 });
     const second = await mgr.upsertAccount({ email: 'second@example.test', refreshToken: 'tok-second', accessToken: 'access-second', expiresIn: 3600 });
+    await mgr.setCurrentAccount(first.id);
     const beforeFirst = await accountFile(dir, first.id);
     const beforeSecond = await accountFile(dir, second.id);
     const controller = new AbortController();
+    let probeCalls = 0;
+    mgr.probeLiveLanguageServer = async () => {
+      probeCalls++;
+      if (probeCalls >= 2) {
+        controller.abort();
+        throw new DOMException('aborted', 'AbortError');
+      }
+      return {
+        email: first.email,
+        tier: 'PRO',
+        quota: mgr.fuseQuota({ models: { 'gemini-test': { quotaInfo: { remainingFraction: 0.8 } } } }, { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.8 }] }] }),
+      };
+    };
     const mockFetch = async () => {
-      controller.abort();
-      throw new DOMException('aborted', 'AbortError');
+      throw new Error('unexpected network');
     };
     await assert.rejects(mgr.refreshAllQuotas(mockFetch, { signal: controller.signal }));
     assert.equal(await accountFile(dir, first.id), beforeFirst, '取消后不得写第一个账号文件');

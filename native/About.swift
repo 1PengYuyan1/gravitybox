@@ -281,6 +281,20 @@ final class AboutPage: NSObject {
         autoUpdateSwitch.state = app.configuration.value.autoUpdateEnabled ? .on : .off
     }
 
+    private func setUpdateStatus(_ message: String, color: NSColor, isError: Bool = false) {
+        let safe = AccountIdentity.maskEmailsInText(message, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+        updateStatusLabel.textColor = color
+        updateStatusLabel.stringValue = safe
+        let needsOverflowAssist = !safe.isEmpty && (isError || safe.count > 36)
+        updateStatusLabel.toolTip = needsOverflowAssist ? safe : nil
+        updateStatusLabel.setAccessibilityLabel(safe)
+        if needsOverflowAssist {
+            enableTextCopy(updateStatusLabel, value: safe)
+        } else {
+            updateStatusLabel.menu = nil
+        }
+    }
+
     func refreshUpdateState() {
         syncAutoUpdateSwitch()
         let ver = app.updateManager.currentVersion
@@ -288,7 +302,7 @@ final class AboutPage: NSObject {
         switch app.updateManager.state {
         case .idle:
             statusLine.isHidden = true
-            updateStatusLabel.stringValue = ""
+            setUpdateStatus("", color: Design.secondary)
             updateMetaLabel.stringValue = ""
             updateMetaLabel.isHidden = true
             checkUpdateBtn.isHidden = false
@@ -300,8 +314,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = Design.blue
-            updateStatusLabel.textColor = Design.secondary
-            updateStatusLabel.stringValue = L10n.t("about.status.checking", fallback: "正在检查最新版本…")
+            setUpdateStatus(L10n.t("about.status.checking", fallback: "正在检查最新版本…"), color: Design.secondary)
             updateMetaLabel.stringValue = ""
             updateMetaLabel.isHidden = true
             checkUpdateBtn.isHidden = false
@@ -313,8 +326,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "checkmark.seal.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = .systemGreen
-            updateStatusLabel.textColor = Design.secondary
-            updateStatusLabel.stringValue = L10n.t("about.status.up_to_date", fallback: "已是最新版本")
+            setUpdateStatus(L10n.t("about.status.up_to_date", fallback: "已是最新版本"), color: Design.secondary)
             updateMetaLabel.stringValue = ""
             updateMetaLabel.isHidden = true
             checkUpdateBtn.isHidden = false
@@ -326,8 +338,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = Design.blue
-            updateStatusLabel.textColor = .labelColor
-            updateStatusLabel.stringValue = L10n.t("about.status.available", ["tag": release.tagName], fallback: "发现新版本 \(release.tagName)")
+            setUpdateStatus(L10n.t("about.status.available", ["tag": release.tagName], fallback: "发现新版本 \(release.tagName)"), color: .labelColor)
             updateMetaLabel.stringValue = release.publishedDate.isEmpty ? "" : L10n.t("about.status.published_at", ["date": release.publishedDate], fallback: "发布于 \(release.publishedDate)")
             updateMetaLabel.isHidden = updateMetaLabel.stringValue.isEmpty
             checkUpdateBtn.isHidden = true
@@ -340,8 +351,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = Design.blue
-            updateStatusLabel.textColor = .labelColor
-            updateStatusLabel.stringValue = L10n.t("about.status.downloading", ["tag": release.tagName], fallback: "正在下载 \(release.tagName) 更新包…")
+            setUpdateStatus(L10n.t("about.status.downloading", ["tag": release.tagName], fallback: "正在下载 \(release.tagName) 更新包…"), color: .labelColor)
             if let pct = app.updateManager.downloadProgressPercent, pct > 0 {
                 updateMetaLabel.stringValue = L10n.t("about.status.downloading_progress", ["pct": pct], fallback: "下载中 \(pct)%")
             } else {
@@ -357,8 +367,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "checkmark.diamond.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = .systemGreen
-            updateStatusLabel.textColor = .labelColor
-            updateStatusLabel.stringValue = L10n.t("about.status.ready", ["tag": release.tagName], fallback: "\(release.tagName) 更新包已就绪")
+            setUpdateStatus(L10n.t("about.status.ready", ["tag": release.tagName], fallback: "\(release.tagName) 更新包已就绪"), color: .labelColor)
             updateMetaLabel.stringValue = L10n.t("about.status.verified_meta", fallback: "已校验")
             updateMetaLabel.isHidden = false
             checkUpdateBtn.isHidden = true
@@ -371,8 +380,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "wrench.and.screwdriver.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = Design.blue
-            updateStatusLabel.textColor = .labelColor
-            updateStatusLabel.stringValue = L10n.t("about.status.installing", ["tag": release.tagName], fallback: "正在准备安装 \(release.tagName)…")
+            setUpdateStatus(L10n.t("about.status.installing", ["tag": release.tagName], fallback: "正在准备安装 \(release.tagName)…"), color: .labelColor)
             updateMetaLabel.stringValue = L10n.t("about.status.installing_meta", fallback: "安装中")
             updateMetaLabel.isHidden = false
             checkUpdateBtn.isHidden = true
@@ -385,8 +393,7 @@ final class AboutPage: NSObject {
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = accessibleWarningColor()
-            updateStatusLabel.textColor = .labelColor
-            updateStatusLabel.stringValue = L10n.t("about.status.failed", ["message": message], fallback: "检查更新未完成：\(message)")
+            setUpdateStatus(L10n.t("about.status.failed", ["message": message], fallback: "检查更新未完成：\(message)"), color: .labelColor, isError: true)
             updateMetaLabel.stringValue = L10n.t("about.status.retry_meta", fallback: "可重试")
             updateMetaLabel.isHidden = false
             checkUpdateBtn.isHidden = false

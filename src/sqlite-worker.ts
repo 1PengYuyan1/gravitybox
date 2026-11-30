@@ -743,21 +743,25 @@ function executeHudScan(req: HudWorkerScanRequest): { result: HudWorkerScanResul
           if (hIdx > maxHistIdx) maxHistIdx = hIdx;
           if (hLen <= 0) continue;
           const inlineBuf = hr.inlineData && hLen <= inlineLimit ? hr.inlineData : null;
-          const projected = projectProtobuf(
-            hLen,
-            inlineBuf
-              ? (offset, length) => inlineBuf.subarray(offset, offset + length)
-              : createSqlBlobChunkReader(
-                  hLen,
-                  hIdx,
-                  () => (histChunkStmt ??= db.prepare('SELECT substr(data, ?, ?) AS chunk FROM executor_metadata WHERE idx = ?')),
-                  () => (histFullStmt ??= db.prepare('SELECT data AS data FROM executor_metadata WHERE idx = ?'))
-                ),
-            HUD_EXECUTOR_METADATA_PROJECTION,
-            HUD_GEN_PROTO_LIMITS
-          );
-          const detached = detachBuf(projected.data);
-          if (detached) blobs.push(detached);
+          try {
+            const projected = projectProtobuf(
+              hLen,
+              inlineBuf
+                ? (offset, length) => inlineBuf.subarray(offset, offset + length)
+                : createSqlBlobChunkReader(
+                    hLen,
+                    hIdx,
+                    () => (histChunkStmt ??= db.prepare('SELECT substr(data, ?, ?) AS chunk FROM executor_metadata WHERE idx = ?')),
+                    () => (histFullStmt ??= db.prepare('SELECT data AS data FROM executor_metadata WHERE idx = ?'))
+                  ),
+              HUD_EXECUTOR_METADATA_PROJECTION,
+              HUD_GEN_PROTO_LIMITS
+            );
+            const detached = detachBuf(projected.data);
+            if (detached) blobs.push(detached);
+          } catch {
+            // 单行损坏或超出预算时就地跳过，保留其余历史执行元数据
+          }
         }
         executorMetaHistoryBlobs = blobs;
         executorMetaHistoryMaxIdx = maxHistIdx;
@@ -1249,30 +1253,21 @@ function hasChatStartTimestamp(modelBuf: Uint8Array): boolean {
 
 export function hasInlineGenerationTimestamp(buf: Uint8Array): boolean {
   if (!buf || buf.byteLength < 6) return false;
-  if (hasChatStartTimestamp(buf)) return true;
   const cursor = { pos: 0 };
   while (cursor.pos < buf.length) {
-    let tagNum: number;
-    try {
-      tagNum = Number(decodeVarint64(buf, cursor));
-    } catch {
-      return false;
-    }
-    if (!tagNum) break;
+    const rawTag = decodeVarint64(buf, cursor);
+    if (rawTag === 0n || rawTag > 0xffffffffn) break;
+    const tagNum = Number(rawTag);
     const fn = tagNum >>> 3;
     const wt = tagNum & 0x07;
+    if (fn < 1) break;
     if (wt === 2) {
-      let len: number;
-      try {
-        len = Number(decodeVarint64(buf, cursor));
-      } catch {
-        return false;
-      }
-      if (!Number.isSafeInteger(len) || len < 0 || cursor.pos + len > buf.length) return false;
+      const rawLen = decodeVarint64(buf, cursor);
+      if (rawLen > BigInt(buf.length - cursor.pos)) return false;
+      const len = Number(rawLen);
       const slice = buf.subarray(cursor.pos, cursor.pos + len);
       cursor.pos += len;
       if (fn === 1 && hasChatStartTimestamp(slice)) return true;
-      if (fn === 9 && hasValidStartedAtField4(slice)) return true;
     } else if (!skipProtobufField(buf, cursor, wt)) {
       return false;
     }
@@ -1306,15 +1301,15 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
       ...(forkMeta.forkParentCascadeId !== undefined ? { forkParentCascadeId: forkMeta.forkParentCascadeId } : {}),
     };
 
-    const indexRows = db
-      .prepare('SELECT idx, length(data) AS size FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx;')
-      .all() as Array<{ idx?: unknown; size?: unknown }>;
+    const rowCount = Number(
+      (db.prepare('SELECT COUNT(*) AS count FROM gen_metadata WHERE data IS NOT NULL;').get() as { count?: unknown } | undefined)?.count ?? 0
+    );
 
-    if (indexRows.length > 50_000) {
+    if (rowCount > 50_000) {
       return {
         result: {
           ok: true,
-          countExceeded: indexRows.length,
+          countExceeded: rowCount,
           ...forkMetaFields,
           genRows: [],
           stepSchemaOk: true,
@@ -1324,7 +1319,7 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
       };
     }
 
-    if (indexRows.length === 0) {
+    if (rowCount === 0) {
       const dataVersionAfterEmpty = Number((db.prepare('PRAGMA data_version').get() as { data_version?: unknown } | undefined)?.data_version);
       if (dataVersionBefore !== dataVersionAfterEmpty) {
         return {
@@ -1366,7 +1361,26 @@ function executeUsageScan(req: UsageWorkerScanRequest): { result: UsageWorkerSca
         throw new Error(bt('scanner.err.unsupported_row_index'));
       }
       if (size <= inlineLimit) {
-        const detached = detachBuf(raw.data_blob);
+        const rawBlob = raw.data_blob as Uint8Array | null | undefined;
+        if (rawBlob && size > 16_384) {
+          try {
+            const projected = projectProtobuf(
+              rawBlob.byteLength,
+              (offset, length) => rawBlob.subarray(offset, offset + length),
+              GENERATION_PROJECTION,
+              USAGE_PROTO_LIMITS
+            );
+            const detached = detachBuf(projected.data);
+            if (!detached || !hasInlineGenerationTimestamp(detached)) {
+              mayNeedSteps = true;
+            }
+            genRows.push({ idx, size, data_blob: detached, projected: true });
+            continue;
+          } catch {
+            // 就地投影失败时回退原始内联 BLOB
+          }
+        }
+        const detached = detachBuf(rawBlob);
         if (!detached || !hasInlineGenerationTimestamp(detached)) {
           mayNeedSteps = true;
         }

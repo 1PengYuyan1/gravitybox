@@ -1845,3 +1845,52 @@ test('P0-04: SSH 长会话在第二页 403/503、重复页及超过 40 页中断
   });
   assert.equal(thirdRun.events.length, 0);
 });
+
+test('远端用量同步在 includeQuotaInIdentityProbe=false 时仅验证身份不拉取配额', async () => {
+  const probeCalls = [];
+  const observedCallbacks = [];
+  const coordinator = new RemoteUsageSyncCoordinator({
+    includeQuotaInIdentityProbe: false,
+    getTargets: () => [
+      {
+        remoteKey: 'rk-manual-ssh',
+        hostLabel: 'manual-ssh',
+        email: 'manual@example.invalid',
+        lastIdentityVerifiedAt: 0,
+        rpcClient: {
+          async probeUserAndQuota(opts) {
+            probeCalls.push(opts);
+            return {
+              ok: true,
+              data: {
+                email: 'manual@example.invalid',
+                tier: 'PRO',
+                accountType: 'consumer',
+                quota: null,
+              },
+            };
+          },
+          async getAllCascadeTrajectories() {
+            return { ok: true, data: [] };
+          },
+          async getGeneratorMetadata() {
+            return { ok: true, data: [] };
+          },
+          async getTrajectorySteps() {
+            return { ok: true, data: [] };
+          },
+        },
+      },
+    ],
+    onIdentityObserved: info => {
+      observedCallbacks.push(info);
+    },
+  });
+
+  const round = await coordinator.syncNow({ nowMs: Date.UTC(2026, 10, 30, 10, 0, 0) });
+  assert.equal(round.ok, true);
+  assert.equal(probeCalls.length, 1);
+  assert.deepEqual(probeCalls[0], { includeQuota: false }, '仅身份复核必须显式传递 includeQuota: false');
+  assert.equal(observedCallbacks.length, 1);
+  assert.equal(observedCallbacks[0].quotaIncluded, false, 'onIdentityObserved 必须标明 quotaIncluded: false 防止覆写已有配额');
+});

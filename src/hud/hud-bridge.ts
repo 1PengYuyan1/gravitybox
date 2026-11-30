@@ -102,14 +102,15 @@ export class CdpHudBridge implements ICdpHudBridge {
   private readonly targets = new Map<string, AttachedTargetEntry>();
   private readonly activePanes = new Map<string, ActivePaneSession>();
   private readonly remoteSessionCache = new Map<string, RemoteRpcSessionCacheEntry>();
-  private readonly inFlightPaneRefreshes = new Set<string>();
-  private readonly inFlightPaneRefreshCounts = new Map<string, number>();
+  private readonly inFlightPaneRefreshes = new Map<string, ActivePaneSession>();
+  private readonly inFlightSessionRefreshCounts = new WeakMap<ActivePaneSession, number>();
   private readonly pendingPaneRefreshForce = new Map<string, boolean>();
   private readonly clientEventHandlers = new Set<(event: HudClientEvent) => void>();
   private pollTimer: NodeJS.Timeout | null = null;
   private localPollInFlight = false;
   private lastLocalPollStartedAt = 0;
-  private readonly remotePollInFlightByTarget = new Map<string, boolean>();
+  private readonly remotePollTokenByTarget = new Map<string, number>();
+  private pollTokenCounter = 0;
   private readonly lastRemotePollStartedAtByTarget = new Map<string, number>();
   private sequenceCounter = Date.now();
   private readonly basePollIntervalMs: number;
@@ -216,7 +217,7 @@ export class CdpHudBridge implements ICdpHudBridge {
 
   public detachTarget(targetId: string): void {
     this.targets.delete(targetId);
-    this.remotePollInFlightByTarget.delete(targetId);
+    this.remotePollTokenByTarget.delete(targetId);
     this.lastRemotePollStartedAtByTarget.delete(targetId);
     this.detachTargetPanes(targetId);
   }
@@ -225,6 +226,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     for (const key of this.activePanes.keys()) {
       if (key.startsWith(`${targetId}::`)) {
         this.activePanes.delete(key);
+        this.inFlightPaneRefreshes.delete(key);
         this.pendingPaneRefreshForce.delete(key);
       }
     }
@@ -232,6 +234,7 @@ export class CdpHudBridge implements ICdpHudBridge {
 
   public clearActivePanes(): void {
     this.activePanes.clear();
+    this.inFlightPaneRefreshes.clear();
     this.pendingPaneRefreshForce.clear();
   }
 
@@ -268,10 +271,16 @@ export class CdpHudBridge implements ICdpHudBridge {
     if (parsed.type === 'SESSION_DETACHED') {
       if (!existing || revision !== existing.sessionRevision || conversationId !== existing.conversationId) return;
       this.activePanes.delete(paneKey);
+      if (this.inFlightPaneRefreshes.get(paneKey) === existing) {
+        this.inFlightPaneRefreshes.delete(paneKey);
+      }
       this.pendingPaneRefreshForce.delete(paneKey);
       if (paneSlotId === cascadeId) {
         const legacyKey = `${targetId}::${cascadeId}`;
         this.activePanes.delete(legacyKey);
+        if (this.inFlightPaneRefreshes.get(legacyKey) === existing) {
+          this.inFlightPaneRefreshes.delete(legacyKey);
+        }
         this.pendingPaneRefreshForce.delete(legacyKey);
       }
       return;
@@ -472,8 +481,8 @@ export class CdpHudBridge implements ICdpHudBridge {
       return;
     }
     const pushed = await this.pushMetricsToTarget(session.targetId, metrics);
-    if (pushed) {
-      session.metricsSequence = nextSeq;
+    if (pushed && this.isPaneStillCurrent(paneKey, session, metrics, nextSeq)) {
+      session.metricsSequence = Math.max(session.metricsSequence, nextSeq);
       session.lastMetricsKey = fingerprint;
       session.lastUpdatedAt = Date.now();
       session.isStreaming = Boolean(session.foregroundStreaming || metrics.isStreaming);
@@ -501,14 +510,17 @@ export class CdpHudBridge implements ICdpHudBridge {
     forcePush: boolean,
     recomputeFromCacheOnly = false
   ): Promise<void> {
-    const nextSeq = ++this.sequenceCounter;
+    const isSessionStillActive = (): boolean =>
+      !this.disposed && this.activePanes.get(paneKey) === session;
     const remoteKey = target.remoteKey ?? session.targetId;
     const origin = target.origin ?? '';
     const cacheKey = this.buildRemoteCacheKey(remoteKey, origin, session.conversationId);
     const cached = origin ? this.remoteSessionCache.get(cacheKey) : undefined;
     const pricingTable = await this.resolvePricingForRemote();
+    if (!isSessionStillActive()) return;
 
     if (recomputeFromCacheOnly) {
+      const nextSeq = ++this.sequenceCounter;
       if (cached) {
         const recomputed = computeRemoteConversationHudMetrics({
           conversationId: session.conversationId,
@@ -550,12 +562,15 @@ export class CdpHudBridge implements ICdpHudBridge {
 
     const rpc = target.rpcClient;
     if (!rpc) {
+      const nextSeq = ++this.sequenceCounter;
       const unbridged = this.buildRemoteUnbridgedMetrics(session, target, nextSeq);
       await this.commitMetricsIfChanged(paneKey, session, unbridged, nextSeq, forcePush);
       return;
     }
 
     const fallbackToStaleOrUnbridged = async (authExpired: boolean): Promise<void> => {
+      if (!isSessionStillActive()) return;
+      const nextSeq = ++this.sequenceCounter;
       if (!authExpired && cached && origin) {
         cached.isStale = true;
         this.setRemoteCacheEntry(cached);
@@ -600,11 +615,18 @@ export class CdpHudBridge implements ICdpHudBridge {
         : Promise.resolve({ ok: true as const, data: null as ParsedExecutorMetadata | null, latencyMs: 0 }),
     ]);
 
+    if (!isSessionStillActive()) return;
+
+    const hasAuthExpired = (res: { ok: boolean; authExpired?: boolean }): boolean =>
+      Boolean(res.authExpired);
+    const isCompleteOk = (res: { ok: boolean; complete?: boolean }): boolean =>
+      res.ok && res.complete !== false;
+
     if (
-      (trajectoriesRes.ok === false && trajectoriesRes.authExpired) ||
-      (stepsRes.ok === false && stepsRes.authExpired) ||
-      (genRes.ok === false && genRes.authExpired) ||
-      (execMetaRes.ok === false && execMetaRes.authExpired)
+      hasAuthExpired(trajectoriesRes) ||
+      hasAuthExpired(stepsRes) ||
+      hasAuthExpired(genRes) ||
+      hasAuthExpired(execMetaRes)
     ) {
       await fallbackToStaleOrUnbridged(true);
       return;
@@ -615,37 +637,51 @@ export class CdpHudBridge implements ICdpHudBridge {
       return;
     }
 
+    const trajectoriesFailed = !trajectoriesRes.ok;
     const allSummaries = trajectoriesRes.ok ? trajectoriesRes.data : [];
-    const mainSummary = allSummaries.find(s => s.cascadeId === session.conversationId) ?? null;
+    const mainSummary = trajectoriesRes.ok
+      ? (allSummaries.find(s => s.cascadeId === session.conversationId) ?? null)
+      : (cached?.summary ?? null);
     const summaryById = new Map(allSummaries.map(s => [s.cascadeId, s]));
     const childIdSet = new Set<string>();
-    const lineageIds = new Set<string>([session.conversationId]);
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const sum of allSummaries) {
-        if (childIdSet.has(sum.cascadeId) || sum.cascadeId === session.conversationId) continue;
-        if (!isStrictSubagentSummary(sum.cascadeId, sum)) continue;
-        if (
-          (sum.parentConversationId && lineageIds.has(sum.parentConversationId)) ||
-          (sum.rootConversationId && lineageIds.has(sum.rootConversationId))
-        ) {
-          childIdSet.add(sum.cascadeId);
-          lineageIds.add(sum.cascadeId);
-          expanded = true;
+    if (trajectoriesFailed) {
+      // HR-03: GetAllCascadeTrajectories 瞬时超时时保留缓存中的已发现子轨迹，防止 BTW/子智能体归零闪烁
+      for (const prevChild of cached?.childTrajectories ?? []) {
+        if (!prevChild.cascadeId || prevChild.cascadeId === session.conversationId) continue;
+        childIdSet.add(prevChild.cascadeId);
+        if (prevChild.summary && !summaryById.has(prevChild.cascadeId)) {
+          summaryById.set(prevChild.cascadeId, prevChild.summary);
         }
       }
-    }
-    for (const hintId of session.childConversationIds) {
-      if (!hintId || hintId === session.conversationId || childIdSet.has(hintId)) continue;
-      const cSum = summaryById.get(hintId);
-      if (
-        cSum &&
-        isStrictSubagentSummary(cSum.cascadeId, cSum) &&
-        ((cSum.parentConversationId && lineageIds.has(cSum.parentConversationId)) ||
-          (cSum.rootConversationId && lineageIds.has(cSum.rootConversationId)))
-      ) {
-        childIdSet.add(cSum.cascadeId);
+    } else {
+      const lineageIds = new Set<string>([session.conversationId]);
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        for (const sum of allSummaries) {
+          if (childIdSet.has(sum.cascadeId) || sum.cascadeId === session.conversationId) continue;
+          if (!isStrictSubagentSummary(sum.cascadeId, sum)) continue;
+          if (
+            (sum.parentConversationId && lineageIds.has(sum.parentConversationId)) ||
+            (sum.rootConversationId && lineageIds.has(sum.rootConversationId))
+          ) {
+            childIdSet.add(sum.cascadeId);
+            lineageIds.add(sum.cascadeId);
+            expanded = true;
+          }
+        }
+      }
+      for (const hintId of session.childConversationIds) {
+        if (!hintId || hintId === session.conversationId || childIdSet.has(hintId)) continue;
+        const cSum = summaryById.get(hintId);
+        if (
+          cSum &&
+          isStrictSubagentSummary(cSum.cascadeId, cSum) &&
+          ((cSum.parentConversationId && lineageIds.has(cSum.parentConversationId)) ||
+            (cSum.rootConversationId && lineageIds.has(cSum.rootConversationId)))
+        ) {
+          childIdSet.add(cSum.cascadeId);
+        }
       }
     }
     childIdSet.delete(session.conversationId);
@@ -697,11 +733,14 @@ export class CdpHudBridge implements ICdpHudBridge {
       }
     }
 
-    let failedChildCount = (!stepsRes.ok || !genRes.ok) ? 1 : 0;
+    const mainPartial =
+      trajectoriesFailed || !isCompleteOk(stepsRes) || !isCompleteOk(genRes) || !execMetaRes.ok;
+    let failedChildCount = mainPartial ? 1 : 0;
 
     if (childIdsToFetch.length > 0) {
       const REMOTE_CHILD_BATCH_SIZE = 4;
       for (let i = 0; i < childIdsToFetch.length; i += REMOTE_CHILD_BATCH_SIZE) {
+        if (!isSessionStillActive()) return;
         const batch = childIdsToFetch.slice(i, i + REMOTE_CHILD_BATCH_SIZE);
         const childResults = await Promise.all(
           batch.map(async cid => {
@@ -713,13 +752,15 @@ export class CdpHudBridge implements ICdpHudBridge {
             return { cid, cSum, cSteps, cGen };
           })
         );
+        if (!isSessionStillActive()) return;
         for (const item of childResults) {
-          if ((item.cSteps.ok === false && item.cSteps.authExpired) || (item.cGen.ok === false && item.cGen.authExpired)) {
+          if (hasAuthExpired(item.cSteps) || hasAuthExpired(item.cGen)) {
             await fallbackToStaleOrUnbridged(true);
             return;
           }
           const prevChild = cachedByChildId.get(item.cid);
-          if (!item.cSteps.ok || !item.cGen.ok) {
+          const childCompleteOk = isCompleteOk(item.cSteps) && isCompleteOk(item.cGen);
+          if (!childCompleteOk) {
             failedChildCount++;
           }
           if (!item.cSteps.ok && !item.cGen.ok) {
@@ -728,11 +769,11 @@ export class CdpHudBridge implements ICdpHudBridge {
             }
             continue;
           }
-          const bothOk = item.cSteps.ok && item.cGen.ok;
           const stepsData = item.cSteps.ok ? item.cSteps.data : (prevChild?.steps ?? []);
           const genData = item.cGen.ok ? item.cGen.data : (prevChild?.generatorMetadata ?? []);
           const sig = buildChildSignature(item.cSum);
-          const isTerminal = bothOk && Boolean(sig) && sig !== '0||' && isRemoteChildTrajectoryTerminal(item.cSum, stepsData);
+          const isTerminal =
+            childCompleteOk && Boolean(sig) && sig !== '0||' && isRemoteChildTrajectoryTerminal(item.cSum, stepsData);
           childTrajectoriesById.set(item.cid, {
             cascadeId: item.cid,
             summary: item.cSum ?? prevChild?.summary ?? null,
@@ -745,15 +786,20 @@ export class CdpHudBridge implements ICdpHudBridge {
       }
     }
 
+    if (!isSessionStillActive()) return;
+
     const childTrajectories = allChildIds
       .map(cid => childTrajectoriesById.get(cid))
       .filter((entry): entry is RemoteChildTrajectoryCache => Boolean(entry));
     const hasUncollectedChildren = uncollectedChildCount > 0;
 
+    // HR-07: RPC 采集全部完成后再分配权威提交序号，避免并发 recomputeFromCacheOnly 超车丢弃鲜活数据
+    const nextSeq = ++this.sequenceCounter;
     const nowMs = Date.now();
-    const steps = stepsRes.ok ? stepsRes.data : [];
-    const generatorMetadata = genRes.ok ? genRes.data : [];
-    const executorMetadata = execMetaRes.ok ? execMetaRes.data : null;
+    // HR-03: 主轨迹单端失败时回退旧缓存，防止空数组覆写污染 remoteSessionCache
+    const steps = stepsRes.ok ? stepsRes.data : (cached?.steps ?? []);
+    const generatorMetadata = genRes.ok ? genRes.data : (cached?.generatorMetadata ?? []);
+    const executorMetadata = execMetaRes.ok ? execMetaRes.data : (cached?.executorMetadata ?? null);
     const metrics = computeRemoteConversationHudMetrics({
       conversationId: session.conversationId,
       paneSlotId: session.paneSlotId,
@@ -816,14 +862,16 @@ export class CdpHudBridge implements ICdpHudBridge {
     const target = this.targets.get(session.targetId);
     const isRemote = target?.sourceKind === 'remote';
     if (isRemote && target) {
-      if (this.inFlightPaneRefreshes.has(paneKey) && !options?.recomputeFromCacheOnly) {
+      // HR-07: 仅阻塞同一 session 的并发远端刷新；切换会话或重连产生的新 session 立即放行
+      const inFlightSession = this.inFlightPaneRefreshes.get(paneKey);
+      if (inFlightSession === session && !options?.recomputeFromCacheOnly) {
         if (forcePush) {
           this.pendingPaneRefreshForce.set(paneKey, true);
         }
         return;
       }
-      this.inFlightPaneRefreshes.add(paneKey);
-      this.inFlightPaneRefreshCounts.set(paneKey, (this.inFlightPaneRefreshCounts.get(paneKey) ?? 0) + 1);
+      this.inFlightPaneRefreshes.set(paneKey, session);
+      this.inFlightSessionRefreshCounts.set(session, (this.inFlightSessionRefreshCounts.get(session) ?? 0) + 1);
       try {
         await this.refreshRemotePaneMetrics(
           paneKey,
@@ -833,31 +881,36 @@ export class CdpHudBridge implements ICdpHudBridge {
           options?.recomputeFromCacheOnly === true
         );
       } finally {
-        const nextCount = Math.max(0, (this.inFlightPaneRefreshCounts.get(paneKey) ?? 1) - 1);
+        const nextCount = Math.max(0, (this.inFlightSessionRefreshCounts.get(session) ?? 1) - 1);
         if (nextCount === 0) {
-          this.inFlightPaneRefreshCounts.delete(paneKey);
-          this.inFlightPaneRefreshes.delete(paneKey);
+          this.inFlightSessionRefreshCounts.delete(session);
+          if (this.inFlightPaneRefreshes.get(paneKey) === session) {
+            this.inFlightPaneRefreshes.delete(paneKey);
+          }
         } else {
-          this.inFlightPaneRefreshCounts.set(paneKey, nextCount);
+          this.inFlightSessionRefreshCounts.set(session, nextCount);
         }
-        if (!this.disposed && nextCount === 0 && this.pendingPaneRefreshForce.has(paneKey)) {
+        if (
+          !this.disposed &&
+          nextCount === 0 &&
+          this.activePanes.get(paneKey) === session &&
+          this.pendingPaneRefreshForce.has(paneKey)
+        ) {
           const nextForce = this.pendingPaneRefreshForce.get(paneKey) ?? false;
           this.pendingPaneRefreshForce.delete(paneKey);
-          if (this.activePanes.has(paneKey)) {
-            void this.refreshPaneMetrics(paneKey, nextForce).catch(() => {});
-          }
+          void this.refreshPaneMetrics(paneKey, nextForce).catch(() => {});
         }
       }
       return;
     }
 
-    // 本机路径复用 inFlightPaneRefreshes 对周期轮询 (forcePush=false) 去重；
-    // 显式事件触发 (forcePush=true) 立即推进并在提交时通过 isPaneStillCurrent 过滤旧包。
-    if (!forcePush && this.inFlightPaneRefreshes.has(paneKey)) {
+    // 本机路径复用 inFlightPaneRefreshes 对同 session 周期轮询 (forcePush=false) 去重；
+    // 显式事件触发 (forcePush=true) 或新 session 立即推进并在提交时通过 isPaneStillCurrent 过滤旧包。
+    if (!forcePush && this.inFlightPaneRefreshes.get(paneKey) === session) {
       return;
     }
-    this.inFlightPaneRefreshes.add(paneKey);
-    this.inFlightPaneRefreshCounts.set(paneKey, (this.inFlightPaneRefreshCounts.get(paneKey) ?? 0) + 1);
+    this.inFlightPaneRefreshes.set(paneKey, session);
+    this.inFlightSessionRefreshCounts.set(session, (this.inFlightSessionRefreshCounts.get(session) ?? 0) + 1);
     try {
       const nextSeq = ++this.sequenceCounter;
       const metrics = await this.engine.getConversationMetrics({
@@ -876,12 +929,14 @@ export class CdpHudBridge implements ICdpHudBridge {
 
       await this.commitMetricsIfChanged(paneKey, session, metrics, nextSeq, forcePush);
     } finally {
-      const nextCount = Math.max(0, (this.inFlightPaneRefreshCounts.get(paneKey) ?? 1) - 1);
+      const nextCount = Math.max(0, (this.inFlightSessionRefreshCounts.get(session) ?? 1) - 1);
       if (nextCount === 0) {
-        this.inFlightPaneRefreshCounts.delete(paneKey);
-        this.inFlightPaneRefreshes.delete(paneKey);
+        this.inFlightSessionRefreshCounts.delete(session);
+        if (this.inFlightPaneRefreshes.get(paneKey) === session) {
+          this.inFlightPaneRefreshes.delete(paneKey);
+        }
       } else {
-        this.inFlightPaneRefreshCounts.set(paneKey, nextCount);
+        this.inFlightSessionRefreshCounts.set(session, nextCount);
       }
     }
   }
@@ -975,7 +1030,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     }
 
     for (const [targetId, paneKeys] of remotePaneKeysByTarget.entries()) {
-      if (this.remotePollInFlightByTarget.get(targetId)) continue;
+      if (this.remotePollTokenByTarget.has(targetId)) continue;
       let shouldPollRemote = force || this.basePollIntervalMs <= 0;
       if (!shouldPollRemote) {
         const anyRemoteActive = paneKeys.some((k) => {
@@ -994,12 +1049,15 @@ export class CdpHudBridge implements ICdpHudBridge {
         shouldPollRemote = now - lastStarted >= remoteInterval - 20;
       }
       if (shouldPollRemote) {
-        this.remotePollInFlightByTarget.set(targetId, true);
+        const pollToken = ++this.pollTokenCounter;
+        this.remotePollTokenByTarget.set(targetId, pollToken);
         this.lastRemotePollStartedAtByTarget.set(targetId, now);
         tasks.push(
           Promise.allSettled(paneKeys.map((paneKey) => this.refreshPaneMetrics(paneKey, false)))
             .finally(() => {
-              this.remotePollInFlightByTarget.set(targetId, false);
+              if (this.remotePollTokenByTarget.get(targetId) === pollToken) {
+                this.remotePollTokenByTarget.delete(targetId);
+              }
             })
         );
       }
@@ -1060,9 +1118,8 @@ export class CdpHudBridge implements ICdpHudBridge {
     this.activePanes.clear();
     this.remoteSessionCache.clear();
     this.inFlightPaneRefreshes.clear();
-    this.inFlightPaneRefreshCounts.clear();
     this.pendingPaneRefreshForce.clear();
-    this.remotePollInFlightByTarget.clear();
+    this.remotePollTokenByTarget.clear();
     this.lastRemotePollStartedAtByTarget.clear();
     this.clientEventHandlers.clear();
     this.engine.clearCache();

@@ -347,6 +347,9 @@ final class DashboardPage: NSObject {
         heroLocalScopeBadge.toolTip = nil
         heroRemoteHostBadge.isHidden = true
         heroRemoteHostBadge.toolTip = nil
+        let heroRemoteMaxWidth = heroRemoteHostBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
+        heroRemoteMaxWidth.priority = NSLayoutConstraint.Priority(750)
+        heroRemoteMaxWidth.isActive = true
         let titleRow = horizontal([activeAccountLabel, tierBadge, heroLocalScopeBadge, heroRemoteHostBadge, privacyEyeButton, titleSpacer], spacing: 6)
         titleRow.alignment = .centerY
         titleRow.detachesHiddenViews = true
@@ -535,7 +538,14 @@ final class DashboardPage: NSObject {
             }
         }
         bento.onHeightChanged = { [weak self] height in
-            self?.syncBentoModelLimit(forBentoHeight: height)
+            guard let self, height > 1 else { return }
+            let nextLimit: Int = (self.activeModelDisplayLimit == 2)
+                ? (height >= Self.tallBentoExpandThreshold ? 3 : 2)
+                : (height < Self.tallBentoCollapseThreshold ? 2 : 3)
+            guard nextLimit != self.activeModelDisplayLimit else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.syncBentoModelLimit(forBentoHeight: height)
+            }
         }
         refreshQuotaButton.target = self
         privacyEyeButton.target = self
@@ -1367,8 +1377,11 @@ final class DashboardPage: NSObject {
             self.activeEmailLabel.stringValue = AccountIdentity.displayEmail(email, masked: masked)
             enableTextCopy(self.activeEmailLabel, value: email, title: L10n.t("common.copy_full_email"))
         } else {
-            privacyEyeButton.isHidden = true
-            self.activeAccountLabel.stringValue = !name.isEmpty ? name : host
+            applyPrivacyEyeButtonState(privacyEyeButton, masked: masked, symbolSize: 13)
+            privacyEyeButton.isHidden = name.isEmpty
+            self.activeAccountLabel.stringValue = !name.isEmpty
+                ? (masked ? AccountIdentity.maskDisplayName(name) : name)
+                : host
             self.activeEmailLabel.stringValue = L10n.t("ssh.context.remote_switch_hint", fallback: "远程主机账号由远端独立管理，此处仅供只读查看与刷新。")
             self.activeEmailLabel.menu = nil
         }
@@ -1504,7 +1517,7 @@ final class DashboardPage: NSObject {
                     self.renderSummary(old, isStaleFallback: true)
                 } else {
                     self.dataTimestampLabel.isHidden = false
-                    self.dataTimestampLabel.stringValue = L10n.t("overview.status.fetch_failed", ["error": error.localizedDescription])
+                    self.dataTimestampLabel.stringValue = L10n.t("overview.status.fetch_failed", ["error": self.app.maskSensitiveText(error.localizedDescription)])
                     self.dataTimestampLabel.textColor = accessibleWarningColor()
                 }
             case .success(let result):
@@ -1936,7 +1949,7 @@ final class DashboardPage: NSObject {
     // account identity; the usage KPI area is rendered independently below.
     private func renderAccountsError(_ error: String, bothFailed: Bool) {
         clearCompanionSection()
-        let detail = Self.shortError(error)
+        let detail = Self.shortError(app.maskSensitiveText(error))
         self.activeAccountLabel.stringValue = bothFailed ? L10n.t("overview.status.error_both") : L10n.t("overview.status.error_accounts")
         self.privacyEyeButton.isHidden = true
         self.tierBadge.isHidden = true
@@ -1963,7 +1976,7 @@ final class DashboardPage: NSObject {
     }
     // B12: usage half failed. Show an explicit error instead of 0 / $0.00 / 0 次.
     private func renderUsageError(_ error: String) {
-        let detail = Self.shortError(error)
+        let detail = Self.shortError(app.maskSensitiveText(error))
         let retryDetail = L10n.t("overview.status.retry_later", ["detail": detail])
         usageQualityLabel.isHidden = false
         usageQualityLabel.stringValue = L10n.t("overview.status.usage_error_banner"); usageQualityLabel.textColor = accessibleWarningColor()
@@ -2021,7 +2034,8 @@ final class DashboardPage: NSObject {
         var quotaTime = ""
         var quotaUpdateDisplay = ""
         let nestedQuotaTs = ((accountsDict?["quota"] as? [String: Any])?["last_updated"] as? Double) ?? (((accountsDict?["quota"] as? [String: Any])?["last_updated"] as? Int).map(Double.init))
-        if !accountsFailed, let acc = accountsDict, let quotaTs = (acc["quotaLastUpdated"] as? Double ?? (acc["quotaLastUpdated"] as? Int).map(Double.init) ?? nestedQuotaTs), quotaTs > 0 {
+        if !accountsFailed, let acc = accountsDict, let rawQuotaTs = (acc["quotaLastUpdated"] as? Double ?? (acc["quotaLastUpdated"] as? Int).map(Double.init) ?? nestedQuotaTs), rawQuotaTs > 0 {
+            let quotaTs = rawQuotaTs > 10_000_000_000 ? rawQuotaTs / 1000.0 : rawQuotaTs
             let qDate = Date(timeIntervalSince1970: quotaTs)
             quotaTime = L10n.t("overview.status.quota_sampled", ["time": formatter.string(from: qDate)])
             quotaUpdateDisplay = L10n.t("accounts.updated_at", ["time": Self.quotaObservedFormatter.string(from: qDate)])
@@ -2061,7 +2075,7 @@ final class DashboardPage: NSObject {
         } else if let acc = accountsDict, !accountsFailed {
             let email = acc["activeEmail"] as? String ?? ""
             let name = acc["activeName"] as? String ?? ""
-            let tier = acc["activeTier"] as? String ?? "FREE"
+            let tier = acc["activeTier"] as? String ?? ""
 
             let quotaContract = QuotaPresentation.contract(acc)
 

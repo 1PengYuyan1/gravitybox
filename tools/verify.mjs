@@ -7,6 +7,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import {
+  WIN_RELEASE_BUILD_META_REL,
   sourceDigest,
   windowsSourceDigest,
   vendorEvidence,
@@ -17,6 +18,42 @@ import {
 } from './release-integrity.mjs';
 import { describeValidationScope, parseTargetAppVersionArg, recordedScopeFields, resolveValidationScope, VALIDATION_SCOPE_TARGETED } from './release-scope.mjs';
 import { computeSwiftInputsDigest, nativeBuildArgs } from './native-build.mjs';
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Only records Windows release binary hashes into `.cache/verified-release.json` when
+ * `.cache/win-release-build.meta.json` matches the current `winDigest` and actual disk files.
+ * Prevents stale release binaries from being stamped as verified.
+ */
+export async function resolveVerifiedWinBinaryHashes(projectRoot, winDigest) {
+  const metaPath = join(projectRoot, WIN_RELEASE_BUILD_META_REL);
+  const winHelperBin = join(projectRoot, 'windows', 'win-helper', 'target', 'release', 'gravitybox-win-helper.exe');
+  const winDesktopBin = join(projectRoot, 'windows', 'app', 'src-tauri', 'target', 'release', 'gravitybox-desktop.exe');
+  if (!existsSync(metaPath) || !existsSync(winHelperBin) || !existsSync(winDesktopBin)) {
+    return { winHelperSha256: null, desktopBinarySha256: null };
+  }
+  try {
+    const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+    if (
+      meta?.windowsDigest !== winDigest ||
+      !SHA256_HEX_RE.test(String(meta.winHelperSha256 ?? '')) ||
+      !SHA256_HEX_RE.test(String(meta.desktopBinarySha256 ?? ''))
+    ) {
+      return { winHelperSha256: null, desktopBinarySha256: null };
+    }
+    const [actualHelper, actualDesktop] = await Promise.all([
+      fileSha256(winHelperBin),
+      fileSha256(winDesktopBin),
+    ]);
+    if (actualHelper !== meta.winHelperSha256 || actualDesktop !== meta.desktopBinarySha256) {
+      return { winHelperSha256: null, desktopBinarySha256: null };
+    }
+    return { winHelperSha256: actualHelper, desktopBinarySha256: actualDesktop };
+  } catch {
+    return { winHelperSha256: null, desktopBinarySha256: null };
+  }
+}
 
 const root = fileURLToPath(new URL('../', import.meta.url)), run = promisify(execFile);
 const argv = process.argv.slice(2);
@@ -116,7 +153,7 @@ async function reportSuccessToStepSummary({ version, scope, digest, steps }) {
     `| **门禁范围** | ${describeValidationScope(scope)} |`,
     `| **源码指纹** | \`${digest.slice(0, 16)}...\` |`,
     `| **运行环境** | ${platformLabel} (${process.arch}) / Node ${process.version} |`,
-    `| **原生 UI 夹具** | ${isWin ? '已按存在情况检查 Windows Rust/Tauri 与前端构建；桌面端交互另行验收' : '默认不运行；按需执行 `npm run test:native-ui`，安装后另行人工验收'} |`,
+    `| **原生 UI 夹具** | ${isWin ? '已按存在情况检查 Windows Rust/Tauri 与前端构建；桌面端交互另行验收' : isMac ? '默认不运行；按需执行 `npm run test:native-ui`，安装后另行人工验收' : `当前平台（${process.platform}）仅运行跨平台 Node/词典/隐私校验，跳过原生客户端构建`} |`,
     '',
     '### 已通过的校验步骤',
     '',
@@ -142,6 +179,8 @@ async function main() {
   /* 先做参数格式/重复校验，避免跑完构建才发现 CLI 写错。 */
   const earlyTarget = parseTargetAppVersionArg(argv);
   const dictOnly = argv.includes('--dict-only');
+  const skipBuild = dictOnly && argv.includes('--skip-build');
+  const skipPrivacy = dictOnly && argv.includes('--skip-privacy');
   if (argv.includes('--auto-extract')) throw Error('验证不修改适配输入；请先显式运行 i18n:extract -- --register-bundle，审阅后再验证');
   const initialDigest = await sourceDigest(root);
   const initialWinDigest = isWin ? await windowsSourceDigest(root) : null;
@@ -152,8 +191,10 @@ async function main() {
   if (!dictOnly) {
     if (isWin) {
       process.stdout.write('[verify] Windows 环境自动跳过 macOS Swift 检查，执行 Node 测试与按需 Rust/Tauri 原生检查\n');
-    } else {
+    } else if (isMac) {
       process.stdout.write('[verify] 原生 UI 夹具不纳入默认门禁；按需运行 npm run test:native-ui，安装后另行人工验收\n');
+    } else {
+      process.stdout.write(`[verify] 当前平台（${process.platform}）仅运行跨平台 Node、隐私与词典门禁，跳过 macOS/Windows 原生客户端检查\n`);
     }
   }
   async function step(name, binary, args, { env, cwd } = {}) {
@@ -180,7 +221,9 @@ async function main() {
     }
   }
 
-  const privacyPromise = step('隐私门禁', process.execPath, [join(root, 'tools/check-privacy.mjs')]);
+  const privacyPromise = skipPrivacy
+    ? Promise.resolve()
+    : step('隐私门禁', process.execPath, [join(root, 'tools/check-privacy.mjs')]);
 
   let swiftPromise = null;
   if (!dictOnly && isMac) {
@@ -215,9 +258,15 @@ async function main() {
     }
   }
 
-  await step('清理孤儿构建产物', process.execPath, [join(root, 'tools/clean-dist.mjs')]);
-  await step('构建', process.execPath, [join(root, 'node_modules/typescript/bin/tsc')]);
-  await step('运行时', process.execPath, [join(root, 'tools/copy-runtime.mjs')]);
+  if (skipBuild) {
+    if (!existsSync(join(root, 'dist', 'bundle.js'))) {
+      throw new Error('--skip-build 要求先完成 npm run build，未找到 dist/bundle.js');
+    }
+  } else {
+    await step('清理孤儿构建产物', process.execPath, [join(root, 'tools/clean-dist.mjs')]);
+    await step('构建', process.execPath, [join(root, 'node_modules/typescript/bin/tsc')]);
+    await step('运行时', process.execPath, [join(root, 'tools/copy-runtime.mjs')]);
+  }
   await step('价格资产', process.execPath, [join(root, 'tools/sync-pricing-feed.mjs')]);
 
   const { SUPPORTED_BUNDLES } = await import(pathToFileURL(join(root, 'dist', 'bundle.js')).href);
@@ -409,8 +458,7 @@ async function main() {
   await mkdir(join(root, '.cache'), { recursive: true });
 
   if (isWin) {
-    const winHelperBin = join(root, 'windows', 'win-helper', 'target', 'release', 'gravitybox-win-helper.exe');
-    const winDesktopBin = join(root, 'windows', 'app', 'src-tauri', 'target', 'release', 'gravitybox-desktop.exe');
+    const { winHelperSha256, desktopBinarySha256 } = await resolveVerifiedWinBinaryHashes(root, winDigest);
     await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
       platform: 'win32',
       arch: process.arch,
@@ -418,13 +466,13 @@ async function main() {
       windowsDigest: winDigest,
       vendorEvidence: await vendorEvidence(root),
       artifacts: await collectReleaseArtifacts(root),
-      winHelperSha256: existsSync(winHelperBin) ? await fileSha256(winHelperBin) : null,
-      desktopBinarySha256: existsSync(winDesktopBin) ? await fileSha256(winDesktopBin) : null,
+      winHelperSha256,
+      desktopBinarySha256,
       at: new Date().toISOString(),
       version,
       ...recordedScopeFields(scope),
     }, null, 2) + '\n');
-  } else {
+  } else if (isMac) {
     await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
       digest,
       vendorEvidence: await vendorEvidence(root),
@@ -435,9 +483,20 @@ async function main() {
       nativeUi: { included: false, command: 'npm run test:native-ui' },
       ...recordedScopeFields(scope),
     }));
+  } else {
+    await writeFile(join(root, '.cache/verified-release.json'), JSON.stringify({
+      platform: process.platform,
+      arch: process.arch,
+      digest,
+      vendorEvidence: await vendorEvidence(root),
+      artifacts: await collectReleaseArtifacts(root),
+      at: new Date().toISOString(),
+      version,
+      ...recordedScopeFields(scope),
+    }, null, 2) + '\n');
   }
 
-  /* 发布一致性：macOS 核对 DMG / sidecar / 已安装应用；Windows 跳过 macOS DMG 一致性检查。 */
+  /* 发布一致性：macOS 核对 DMG / sidecar / 已安装应用；其他平台跳过 macOS DMG 一致性检查。 */
   const strict = argv.includes('--strict');
   if (isMac) {
     const release = await checkReleaseConsistency({ root, digest, strict });
@@ -445,6 +504,8 @@ async function main() {
     if (strict && release.warnings.length) throw new Error(`发布一致性检查未通过（--strict，${release.warnings.length} 项警告），见上方明细`);
   } else if (isWin) {
     process.stdout.write('[verify] Windows 平台跳过 macOS DMG 发布一致性检查\n');
+  } else {
+    process.stdout.write(`[verify] ${process.platform} 平台跳过 macOS DMG 发布一致性检查\n`);
   }
   if (scope.mode === VALIDATION_SCOPE_TARGETED) process.stdout.write(`[verify] 发布通过仅覆盖 ${scope.targetAppVersions.join('、')}；${scope.historicalUnverified.join('、') || '无历史版本'} 本轮未验证，不得宣称通过。\n`);
   await reportSuccessToStepSummary({ version, scope, digest, steps: completedSteps });

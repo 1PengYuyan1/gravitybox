@@ -254,23 +254,25 @@ test('Release-Audit-P0: 费率重估同步 JSON 锁、HUD 编排器模型消歧�
  const beforeJson=await readFile(join(dir,'usage-rate-locks.json'),'utf8');
  assert.equal(Object.keys(JSON.parse(beforeJson).entries).length,2);
 
- // 更新价格表：model-keep 涨至 $5，model-drop 移除未核实的 cacheWrite 费率（重估后该事件转为未计价，删除原锁）
+ // 更新价格表：model-keep 涨至 $5，model-drop 移除未核实的 cacheWrite 费率（1B-07：缺 cacheWrite 时保留原合法锁 $2 不归零）
  await usageMgr.savePricingTable({
   'model-keep':{model:'model-keep',input:5,output:1,cached:0},
   'model-drop':{model:'model-drop',input:1,output:1,cached:0},
  });
  const preview1=await usageMgr.previewRevalueHistory();
  assert.equal(preview1.before,3);
- assert.equal(preview1.after,5);
+ assert.equal(preview1.after,7);
+ assert.equal(preview1.unverifiableCount,1);
  await usageMgr.revalueHistory(true,{previewId:preview1.previewId});
  const appliedJson=JSON.parse(await readFile(join(dir,'usage-rate-locks.json'),'utf8'));
- assert.equal(Object.keys(appliedJson.entries).length,1,'变成未计价的费率锁必须从磁盘 usage-rate-locks.json 同步移除');
+ assert.equal(Object.keys(appliedJson.entries).length,2,'重估后保留缺 cacheWrite 合法锁并同步更新已重估费率锁至 usage-rate-locks.json');
+ assert.equal(Object.values(appliedJson.entries).reduce((sum,e)=>sum+Number(e.usd),0),7);
 
- // 重启新实例后验证已删除的 model-drop 费率锁不会从磁盘 JSON 复活，且支持连续二次预览
+ // 重启新实例后验证重估后的新费率锁持久化生效，且支持连续二次预览
  const restartedMgr=new UsageStatsManager({geminiDir:dir,stateDir:dir});
- assert.equal((await restartedMgr.getUsageSummary(true)).all_time.estimated_usd,5);
+ assert.equal((await restartedMgr.getUsageSummary(true)).all_time.estimated_usd,7);
  const preview2=await restartedMgr.previewRevalueHistory();
- assert.equal(preview2.before,5);
+ assert.equal(preview2.before,7);
 
  // 回退第一次重估后，磁盘 JSON 与总金额均精确恢复为原值 $3（2 条锁）
  await restartedMgr.restoreRevalueHistory(preview1.previewId,true);

@@ -3,13 +3,75 @@ name: Windows CI
 on:
   push:
     branches: [main, 'feature/**', 'release/**', '[0-9]*.[0-9]*.[0-9]*']
+    paths-ignore:
+      - 'README.md'
+      - 'README_ZH.md'
+      - 'README.zh-CN.md'
+      - 'README_EN.md'
+      - 'CHANGELOG.md'
+      - 'CODE_OF_CONDUCT.md'
+      - 'CONTRIBUTING.md'
+      - 'PROJECT.md'
+      - 'SECURITY.md'
+      - 'docs/**'
+      - 'assets/screenshots/**'
+      - 'assets/model-icons/sources.json'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'native/**'
+      - 'tools/package-mac.mjs'
+      - 'tools/native-build.mjs'
+      - 'tools/generate-screenshots.swift'
+      - 'tools/smoke-test-mac-package.mjs'
+      - 'tools/homebrew/**'
+      - 'tools/update-homebrew-cask.mjs'
+      - 'test/native-*.test.mjs'
+      - 'test/native-ui.*'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/publish-release.yml'
+      - '.github/workflows/dictionary-cdn-purge.yml'
+      - '.github/workflows/pricing-watch.yml'
   pull_request:
     branches: [main, 'feature/**', 'release/**', '[0-9]*.[0-9]*.[0-9]*']
+    paths-ignore:
+      - 'README.md'
+      - 'README_ZH.md'
+      - 'README.zh-CN.md'
+      - 'README_EN.md'
+      - 'CHANGELOG.md'
+      - 'CODE_OF_CONDUCT.md'
+      - 'CONTRIBUTING.md'
+      - 'PROJECT.md'
+      - 'SECURITY.md'
+      - 'docs/**'
+      - 'assets/screenshots/**'
+      - 'assets/model-icons/sources.json'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - 'native/**'
+      - 'tools/package-mac.mjs'
+      - 'tools/native-build.mjs'
+      - 'tools/generate-screenshots.swift'
+      - 'tools/smoke-test-mac-package.mjs'
+      - 'tools/homebrew/**'
+      - 'tools/update-homebrew-cask.mjs'
+      - 'test/native-*.test.mjs'
+      - 'test/native-ui.*'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/publish-release.yml'
+      - '.github/workflows/dictionary-cdn-purge.yml'
+      - '.github/workflows/pricing-watch.yml'
   workflow_dispatch:
 
 concurrency:
   group: ci-windows-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  CI: true
+  TZ: UTC
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
 
 permissions:
   contents: read
@@ -56,6 +118,9 @@ jobs:
       - name: Build TypeScript backend
         run: npm run build
 
+      - name: Verify pricing feed parity
+        run: node tools/sync-pricing-feed.mjs
+
       - name: Run privacy gate
         run: npm run check:privacy
 
@@ -70,9 +135,23 @@ jobs:
       - name: Build Windows desktop frontend
         run: npm --prefix windows/app run build
 
+      - name: Run Windows desktop UI smoke test
+        run: npm --prefix windows/app run smoke:ui
+
       - name: Run Windows desktop Tauri Rust tests
         working-directory: windows/app/src-tauri
         run: cargo test
 
       - name: Run unit & integration tests
-        run: npm run test:unit
+        env:
+          GRAVITYBOX_SKIP_REPO_PRIVACY_TEST: '1'
+        run: node tools/run-tests.mjs
+
+      - name: Upload Windows CI logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-ci-logs
+          path: 质检报告/
+          retention-days: 7
+          if-no-files-found: ignore

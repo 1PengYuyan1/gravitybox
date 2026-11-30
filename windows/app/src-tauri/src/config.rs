@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
+
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +20,8 @@ pub struct UiConfig {
     pub hud_enabled: bool,
     #[serde(default)]
     pub auto_pricing_sync_enabled: bool,
+    #[serde(default)]
+    pub auto_dictionary_sync_enabled: bool,
     #[serde(default)]
     pub launch_antigravity_on_start: bool,
     #[serde(default)]
@@ -77,6 +82,7 @@ impl Default for UiConfig {
             quota_refresh_minutes: 0,
             hud_enabled: true,
             auto_pricing_sync_enabled: false,
+            auto_dictionary_sync_enabled: false,
             launch_antigravity_on_start: false,
             sync_antigravity_lifecycle: false,
             auto_update_enabled: false,
@@ -97,22 +103,12 @@ impl Default for UiConfig {
 
 const MAX_CONFIG_BYTES: u64 = 1_048_576;
 
-pub fn load_config(state_dir: &Path) -> UiConfig {
-    let config_path = state_dir.join("config.json");
-    let meta = match fs::symlink_metadata(&config_path) {
-        Ok(m) => m,
-        Err(_) => return UiConfig::default(),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_CONFIG_BYTES
-    {
-        return UiConfig::default();
-    }
-    let raw = match fs::read_to_string(&config_path) {
-        Ok(s) => s,
-        Err(_) => return UiConfig::default(),
-    };
-    let mut cfg: UiConfig = serde_json::from_str(&raw).unwrap_or_default();
+fn normalize_ui_config(mut cfg: UiConfig) -> UiConfig {
+    cfg.schema = 2;
     cfg.application_channel = "stable".to_string();
+    if !matches!(cfg.quota_refresh_minutes, 0 | 5 | 10 | 15 | 30 | 60) {
+        cfg.quota_refresh_minutes = 0;
+    }
     cfg.menu_selected_tab = cfg.menu_selected_tab.min(2);
     cfg.menu_usage_period = cfg.menu_usage_period.min(3);
     if cfg.menu_usage_environment_id.trim().is_empty() {
@@ -129,6 +125,24 @@ pub fn load_config(state_dir: &Path) -> UiConfig {
     }
     cfg.antigravity_proxy_manual_url = cfg.antigravity_proxy_manual_url.trim().to_string();
     cfg
+}
+
+pub fn load_config(state_dir: &Path) -> UiConfig {
+    let config_path = state_dir.join("config.json");
+    let meta = match fs::symlink_metadata(&config_path) {
+        Ok(m) => m,
+        Err(_) => return UiConfig::default(),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_CONFIG_BYTES
+    {
+        return UiConfig::default();
+    }
+    let raw = match fs::read_to_string(&config_path) {
+        Ok(s) => s,
+        Err(_) => return UiConfig::default(),
+    };
+    let cfg: UiConfig = serde_json::from_str(&raw).unwrap_or_default();
+    normalize_ui_config(cfg)
 }
 
 pub(crate) fn atomic_replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
@@ -168,35 +182,33 @@ pub(crate) fn atomic_replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()
     }
 }
 
-/// Atomically save `UiConfig` while preserving any external fields in `config.json`
-/// (matching macOS `ConfigurationStore.save()`).
-pub fn save_config(state_dir: &Path, cfg: &UiConfig) -> Result<(), String> {
-    use std::io::Write;
-    fs::create_dir_all(state_dir).map_err(|e| format!("无法创建数据目录: {}", e))?;
-    let config_path = state_dir.join("config.json");
-    if let Ok(meta) = fs::symlink_metadata(&config_path) {
+fn read_disk_config_map(config_path: &Path) -> Result<Map<String, Value>, String> {
+    if let Ok(meta) = fs::symlink_metadata(config_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err("配置文件路径异常（符号链接或目录），已拒绝写入".to_string());
         }
+        if meta.len() <= MAX_CONFIG_BYTES {
+            if let Some(obj) = fs::read_to_string(config_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+            {
+                return Ok(obj);
+            }
+        }
     }
+    Ok(Map::new())
+}
 
-    let mut merged: Map<String, Value> = fs::symlink_metadata(&config_path)
-        .ok()
-        .filter(|m| m.file_type().is_file() && m.len() <= MAX_CONFIG_BYTES)
-        .and_then(|_| fs::read_to_string(&config_path).ok())
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+fn write_config_locked(
+    state_dir: &Path,
+    config_path: &Path,
+    mut merged: Map<String, Value>,
+    clean: UiConfig,
+) -> Result<UiConfig, String> {
+    use std::io::Write;
 
-    let mut clean = cfg.clone();
-    clean.schema = 2;
-    clean.application_channel = "stable".to_string();
-    if !matches!(clean.antigravity_proxy_mode.as_str(), "off" | "system" | "manual") {
-        clean.antigravity_proxy_mode = "off".to_string();
-    }
-    clean.antigravity_proxy_manual_url = clean.antigravity_proxy_manual_url.trim().to_string();
-    let known = serde_json::to_value(&clean)
-        .map_err(|e| format!("配置序列化失败: {}", e))?;
+    let known = serde_json::to_value(&clean).map_err(|e| format!("配置序列化失败: {}", e))?;
     if let Some(obj) = known.as_object() {
         for (k, v) in obj {
             if v.is_null() {
@@ -229,10 +241,57 @@ pub fn save_config(state_dir: &Path, cfg: &UiConfig) -> Result<(), String> {
         return Err(format!("无法写入临时配置: {}", e));
     }
 
-    if let Err(err) = atomic_replace_file(&tmp_path, &config_path) {
+    if let Err(err) = atomic_replace_file(&tmp_path, config_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("配置保存失败: {}", err));
     }
+    Ok(clean)
+}
+
+/// Atomically merge a partial (`Partial<UiConfig>`) or full `UiConfig` JSON object into
+/// `<stateDir>/config.json` under `CONFIG_WRITE_LOCK`, preserving both untouched known UI fields
+/// and arbitrary external fields, and return the merged canonical `UiConfig`.
+pub fn save_config_patch(state_dir: &Path, patch: Value) -> Result<UiConfig, String> {
+    let patch_obj = patch
+        .as_object()
+        .ok_or_else(|| "配置补丁必须为 JSON 对象".to_string())?;
+
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fs::create_dir_all(state_dir).map_err(|e| format!("无法创建数据目录: {}", e))?;
+    let config_path = state_dir.join("config.json");
+    let disk_map = read_disk_config_map(&config_path)?;
+
+    let current_cfg = normalize_ui_config(
+        serde_json::from_value::<UiConfig>(Value::Object(disk_map.clone())).unwrap_or_default(),
+    );
+    let mut known_map = serde_json::to_value(&current_cfg)
+        .map_err(|e| format!("配置序列化失败: {}", e))?
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+
+    for (k, v) in patch_obj {
+        if known_map.contains_key(k) {
+            known_map.insert(k.clone(), v.clone());
+        }
+    }
+
+    let merged_cfg: UiConfig = serde_json::from_value(Value::Object(known_map))
+        .map_err(|e| format!("配置字段格式无效: {}", e))?;
+    let clean = normalize_ui_config(merged_cfg);
+    write_config_locked(state_dir, &config_path, disk_map, clean)
+}
+
+/// Atomically save `UiConfig` while preserving any external fields in `config.json`
+/// (matching macOS `ConfigurationStore.save()`).
+#[allow(dead_code)]
+pub fn save_config(state_dir: &Path, cfg: &UiConfig) -> Result<(), String> {
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fs::create_dir_all(state_dir).map_err(|e| format!("无法创建数据目录: {}", e))?;
+    let config_path = state_dir.join("config.json");
+    let disk_map = read_disk_config_map(&config_path)?;
+    let clean = normalize_ui_config(cfg.clone());
+    let _ = write_config_locked(state_dir, &config_path, disk_map, clean)?;
     Ok(())
 }
 
@@ -261,6 +320,24 @@ mod tests {
     fn default_ui_config_sets_privacy_mask_accounts_false() {
         let cfg = UiConfig::default();
         assert!(!cfg.privacy_mask_accounts);
+        assert!(!cfg.auto_dictionary_sync_enabled);
+    }
+
+    #[test]
+    fn ui_config_patch_updates_auto_dictionary_sync_enabled() {
+        let dir = temp_state_dir("dict-sync");
+        let saved = save_config_patch(&dir, serde_json::json!({ "autoDictionarySyncEnabled": true }))
+            .expect("save autoDictionarySyncEnabled patch");
+        assert!(saved.auto_dictionary_sync_enabled);
+
+        let loaded = load_config(&dir);
+        assert!(loaded.auto_dictionary_sync_enabled);
+
+        let serialized = serde_json::to_value(&loaded).expect("serialize UiConfig");
+        assert_eq!(serialized.get("autoDictionarySyncEnabled"), Some(&Value::Bool(true)));
+        assert!(serialized.get("auto_dictionary_sync_enabled").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -308,6 +385,54 @@ mod tests {
             raw.get("externalCustomKey"),
             Some(&Value::String("preserved".to_string()))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_config_patch_merges_partial_fields_concurrently_without_lost_updates() {
+        let dir = temp_state_dir("partial-merge");
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": 2,
+                "lastPage": 2,
+                "appLanguage": "en",
+                "externalCustomKey": "keep-me"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dir1 = dir.clone();
+        let dir2 = dir.clone();
+        let t1 = std::thread::spawn(move || {
+            save_config_patch(&dir1, serde_json::json!({ "themeMode": "dark" })).unwrap()
+        });
+        let t2 = std::thread::spawn(move || {
+            save_config_patch(&dir2, serde_json::json!({ "privacyMaskAccounts": true })).unwrap()
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let reloaded = load_config(&dir);
+        assert_eq!(reloaded.theme_mode, "dark");
+        assert!(reloaded.privacy_mask_accounts);
+        assert_eq!(reloaded.last_page, 2);
+        assert_eq!(reloaded.app_language.as_deref(), Some("en"));
+
+        // Explicit null clears optional appLanguage while preserving other fields
+        let cleared = save_config_patch(&dir, serde_json::json!({ "appLanguage": null })).unwrap();
+        assert!(cleared.app_language.is_none());
+        assert_eq!(cleared.theme_mode, "dark");
+
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            raw.get("externalCustomKey"),
+            Some(&Value::String("keep-me".to_string()))
+        );
+        assert!(raw.get("appLanguage").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

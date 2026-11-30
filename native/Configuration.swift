@@ -43,6 +43,7 @@ struct AppConfiguration: Codable {
     var quotaRefreshMinutes = 0
     var hudEnabled = true
     var autoPricingSyncEnabled = false
+    var autoDictionarySyncEnabled = false
     var launchAntigravityOnStart = false
     var autoUpdateEnabled = false
     var lastCleanedVersion = ""
@@ -58,7 +59,7 @@ struct AppConfiguration: Codable {
     var privacyMaskAccounts = false
 
     enum CodingKeys: String, CodingKey {
-        case autoPricingSyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, privacyMaskAccounts
+        case autoPricingSyncEnabled, autoDictionarySyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, privacyMaskAccounts
     }
 
     init() {}
@@ -66,6 +67,7 @@ struct AppConfiguration: Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         autoPricingSyncEnabled = (try? container.decode(Bool.self, forKey: .autoPricingSyncEnabled)) ?? false
+        autoDictionarySyncEnabled = (try? container.decode(Bool.self, forKey: .autoDictionarySyncEnabled)) ?? false
         hudEnabled = (try? container.decode(Bool.self, forKey: .hudEnabled)) ?? true
         quotaRefreshMinutes = (try? container.decode(Int.self, forKey: .quotaRefreshMinutes)) ?? 0
         schema = (try? container.decode(Int.self, forKey: .schema)) ?? 2
@@ -178,5 +180,6 @@ final class ConfigurationStore {
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw BackendFailure(message: L10n.t("config.error.unwritable")) }
         defer { try? FileManager.default.removeItem(at: temp) }
         if rename(temp.path, file.path) != 0 { throw BackendFailure(message: L10n.t("config.error.save_failed", ["errno": errno])) }
+        retainedDocument = document
     }
 }

@@ -19,6 +19,7 @@ use crate::process::{
 };
 use crate::util::{
     TokenUserBuffer, exe_matches_filter, path_file_name_lower, process_has_same_user_sid,
+    query_process_creation_time, zeroize_bytes,
 };
 
 #[derive(Serialize, Debug)]
@@ -29,6 +30,17 @@ pub struct LanguageServerProcess {
     pub cmd_line: String,
     pub ports: Vec<u16>,
     pub csrf_token: Option<String>,
+}
+
+impl Drop for LanguageServerProcess {
+    fn drop(&mut self) {
+        let mut cmd_bytes = std::mem::take(&mut self.cmd_line).into_bytes();
+        zeroize_bytes(&mut cmd_bytes);
+        if let Some(tok) = self.csrf_token.take() {
+            let mut tok_bytes = tok.into_bytes();
+            zeroize_bytes(&mut tok_bytes);
+        }
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -135,6 +147,14 @@ fn query_extended_tcp_table_raw(af: u32) -> Result<(Vec<u32>, usize), HelperErro
     ))
 }
 
+fn is_ipv4_loopback(addr: Ipv4Addr) -> bool {
+    addr.is_loopback()
+}
+
+fn is_ipv6_loopback(addr: Ipv6Addr) -> bool {
+    addr.is_loopback() || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+}
+
 fn query_ipv4_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
     let (buf, raw_byte_len) = query_extended_tcp_table_raw(AF_INET as u32)?;
     let byte_len = raw_byte_len.min(buf.len() * 4);
@@ -166,7 +186,7 @@ fn query_ipv4_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
         rows.push(TcpListenRow {
             pid: row.dwOwningPid,
             local_address: addr.to_string(),
-            is_loopback: addr == Ipv4Addr::LOCALHOST,
+            is_loopback: is_ipv4_loopback(addr),
             port,
         });
     }
@@ -204,11 +224,20 @@ fn query_ipv6_listeners() -> Result<Vec<TcpListenRow>, HelperError> {
         rows.push(TcpListenRow {
             pid: row.dwOwningPid,
             local_address: addr.to_string(),
-            is_loopback: addr == Ipv6Addr::LOCALHOST,
+            is_loopback: is_ipv6_loopback(addr),
             port,
         });
     }
     Ok(rows)
+}
+
+fn is_default_language_server_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    lower == "language_server.exe"
+        || lower
+            .strip_prefix("language_server_windows_")
+            .and_then(|rest| rest.strip_suffix(".exe"))
+            .is_some_and(|arch| !arch.is_empty())
 }
 
 pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperError> {
@@ -243,8 +272,8 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
         if pid == 0 {
             continue;
         }
-        // Fast pre-filter when using default `language_server.exe` mode
-        if filter_trimmed.is_none() && !entry.exe_name.eq_ignore_ascii_case("language_server.exe") {
+        // Fast pre-filter when using default `language_server.exe` / `language_server_windows_*.exe` mode
+        if filter_trimmed.is_none() && !is_default_language_server_exe_name(&entry.exe_name) {
             continue;
         }
 
@@ -259,7 +288,7 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
         };
 
         let matched = match filter_trimmed {
-            None => path_file_name_lower(&exe_path) == "language_server.exe",
+            None => is_default_language_server_exe_name(&path_file_name_lower(&exe_path)),
             Some(filter) => exe_matches_filter(&exe_path, filter),
         };
         if !matched {
@@ -273,7 +302,14 @@ pub fn ls_inspect(exe_filter: Option<&str>) -> Result<LsInspectResponse, HelperE
             (String::new(), None)
         };
         if csrf_token.is_none() {
-            csrf_token = resolve_descendant_csrf_token(pid, &ports, &entries);
+            let ls_creation_time = query_process_creation_time(handle.as_raw());
+            csrf_token = resolve_descendant_csrf_token(
+                pid,
+                &ports,
+                &entries,
+                self_sid,
+                ls_creation_time,
+            );
         }
 
         processes.push(LanguageServerProcess {
@@ -355,6 +391,20 @@ mod tests {
     }
 
     #[test]
+    fn loopback_detection_covers_127_slash_8_and_ipv4_mapped_ipv6() {
+        assert!(is_ipv4_loopback(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_ipv4_loopback(Ipv4Addr::new(127, 1, 2, 3)));
+        assert!(!is_ipv4_loopback(Ipv4Addr::new(0, 0, 0, 0)));
+        assert!(!is_ipv4_loopback(Ipv4Addr::new(192, 168, 1, 10)));
+
+        assert!(is_ipv6_loopback(Ipv6Addr::LOCALHOST));
+        assert!(is_ipv6_loopback(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped()));
+        assert!(is_ipv6_loopback(Ipv4Addr::new(127, 2, 3, 4).to_ipv6_mapped()));
+        assert!(!is_ipv6_loopback(Ipv6Addr::UNSPECIFIED));
+        assert!(!is_ipv6_loopback(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()));
+    }
+
+    #[test]
     fn port_owner_detects_local_ephemeral_listener() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
@@ -378,12 +428,9 @@ mod tests {
         assert!(res.ok);
         for proc_info in &res.processes {
             assert!(proc_info.pid > 0);
-            assert!(
-                proc_info
-                    .exe_path
-                    .to_ascii_lowercase()
-                    .ends_with("language_server.exe")
-            );
+            assert!(is_default_language_server_exe_name(&path_file_name_lower(
+                &proc_info.exe_path
+            )));
             // If Antigravity language_server.exe is active on this machine, verify ports & non-empty csrfToken boolean
             if !proc_info.ports.is_empty() {
                 assert!(
@@ -393,5 +440,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn default_language_server_exe_name_covers_windows_arch_variants() {
+        assert!(is_default_language_server_exe_name("language_server.exe"));
+        assert!(is_default_language_server_exe_name("language_server_windows_x64.exe"));
+        assert!(is_default_language_server_exe_name("LANGUAGE_SERVER_WINDOWS_ARM64.EXE"));
+        assert!(!is_default_language_server_exe_name("language_server_windows_.exe"));
+        assert!(!is_default_language_server_exe_name("antigravity.exe"));
     }
 }

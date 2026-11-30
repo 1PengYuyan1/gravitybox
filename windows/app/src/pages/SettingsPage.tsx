@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
   DollarSign,
   Globe,
   HardDrive,
@@ -23,7 +24,14 @@ import {
   sshStateSortOrder,
 } from '../lib/ssh';
 import { backendRequest, getAutostart, setAutostart } from '../lib/tauri';
-import type { LanguageSetting, PricingPayload, ProxyMode, ThemeMode } from '../lib/types';
+import type {
+  DictionarySyncReply,
+  DictionarySyncStatus,
+  LanguageSetting,
+  PricingPayload,
+  ProxyMode,
+  ThemeMode,
+} from '../lib/types';
 import { MaintenanceModal } from '../sheets/MaintenanceModal';
 import { PricingSyncModal } from '../sheets/PricingSyncModal';
 
@@ -63,6 +71,7 @@ export function SettingsPage() {
     setLanguage,
     themeMode,
     setThemeMode,
+    appInfo,
     reachable,
     status,
     maintenanceScan,
@@ -70,12 +79,14 @@ export function SettingsPage() {
     sshEnvironments,
     remoteSyncing,
     relaunching,
+    maskText,
     toggleLocalization,
     toggleHud,
     fetchMaintenanceScan,
     fetchProxy,
     applyProxy,
     refreshRemoteEnvironments,
+    refreshAll,
     triggerSafeRelaunch,
     showToast,
   } = useApp();
@@ -86,6 +97,13 @@ export function SettingsPage() {
   const [pricingChecking, setPricingChecking] = useState(false);
   const [pricingPayload, setPricingPayload] = useState<PricingPayload | null>(null);
   const [pricingOpen, setPricingOpen] = useState(false);
+  const [dictSyncBusy, setDictSyncBusy] = useState(false);
+  const [dictChecking, setDictChecking] = useState(false);
+  const [dictRestoring, setDictRestoring] = useState(false);
+  const [dictSyncStatus, setDictSyncStatus] = useState<DictionarySyncStatus | null>(null);
+  const [dictFeedback, setDictFeedback] = useState<
+    { kind: 'error'; message: string } | { kind: 'restored'; version?: string; count: number } | null
+  >(null);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
 
   const [proxyModeDraft, setProxyModeDraft] = useState<ProxyMode>(
@@ -103,6 +121,11 @@ export function SettingsPage() {
     if (reachable) {
       void fetchMaintenanceScan(7, false);
       void fetchProxy(false);
+      void backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_status' })
+        .then((res) => {
+          if (res.status) setDictSyncStatus(res.status);
+        })
+        .catch(() => {});
     }
   }, [fetchMaintenanceScan, fetchProxy, reachable]);
 
@@ -151,15 +174,24 @@ export function SettingsPage() {
       : t('settings.storage.default_subtitle');
 
   const antigravityRunning =
+    appInfo?.antigravity?.running === true ||
     status.mode === 'connected' ||
     status.mode === 'adaptive' ||
     status.mode === 'waiting-window' ||
     status.mode === 'debug-port-missing' ||
     status.mode === 'paused';
 
+  const prevRunningRef = useRef(antigravityRunning);
+  useEffect(() => {
+    if (prevRunningRef.current && !antigravityRunning) {
+      setProxyDirtyRelaunch(false);
+    }
+    prevRunningRef.current = antigravityRunning;
+  }, [antigravityRunning]);
+
   const proxyStatus = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active'; showRelaunch: boolean }>(() => {
     if (proxyError) {
-      return { text: proxyError, tone: 'warning', showRelaunch: false };
+      return { text: maskText(proxyError), tone: 'warning', showRelaunch: false };
     }
     if (proxyModeDraft === 'off') {
       return {
@@ -188,14 +220,22 @@ export function SettingsPage() {
     }
     if (redactedEffective) {
       if (antigravityRunning) {
-        const key = proxyDirtyRelaunch
-          ? proxyModeDraft === 'manual'
+        const runtimeState = proxyInfo?.runningState;
+        // VC-P1-28: Never report fake green unless host/backend explicitly confirms runningState === 'matched'
+        if (!proxyDirtyRelaunch && runtimeState === 'matched') {
+          return {
+            text: t('settings.proxy.status.matched', { url: redactedEffective }),
+            tone: 'active',
+            showRelaunch: false,
+          };
+        }
+        const key =
+          proxyModeDraft === 'manual'
             ? 'settings.proxy.status.missing_manual'
-            : 'settings.proxy.status.missing_system'
-          : 'settings.proxy.status.matched';
+            : 'settings.proxy.status.missing_system';
         return {
           text: t(key, { url: redactedEffective }),
-          tone: proxyDirtyRelaunch ? 'warning' : 'active',
+          tone: 'warning',
           showRelaunch: true,
         };
       }
@@ -210,7 +250,7 @@ export function SettingsPage() {
       tone: 'muted',
       showRelaunch: false,
     };
-  }, [antigravityRunning, proxyDirtyRelaunch, proxyError, proxyInfo, proxyManualInput, proxyModeDraft, t]);
+  }, [antigravityRunning, maskText, proxyDirtyRelaunch, proxyError, proxyInfo, proxyManualInput, proxyModeDraft, t]);
 
   const handleProxyModeChange = async (nextMode: ProxyMode) => {
     setProxyModeDraft(nextMode);
@@ -302,6 +342,135 @@ export function SettingsPage() {
     }
   };
 
+  const dictSyncStatusSummary = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active' }>(() => {
+    if (dictFeedback?.kind === 'error') {
+      return {
+        text: t('settings.dictionary_sync.check_failed', { error: dictFeedback.message }),
+        tone: 'warning',
+      };
+    }
+    if (dictSyncStatus?.active && dictSyncStatus.entryCount > 0 && dictSyncStatus.latestAntigravityVersion) {
+      return {
+        text: t('settings.dictionary_sync.active_subtitle', {
+          version: dictSyncStatus.latestAntigravityVersion,
+          count: dictSyncStatus.entryCount,
+        }),
+        tone: 'active',
+      };
+    }
+    if (dictFeedback?.kind === 'restored') {
+      if (dictFeedback.count > 0 && dictFeedback.version) {
+        return {
+          text: t('settings.dictionary_sync.restored_detail', {
+            version: dictFeedback.version,
+            count: dictFeedback.count,
+          }),
+          tone: 'muted',
+        };
+      }
+      return { text: t('settings.dictionary_sync.restored'), tone: 'muted' };
+    }
+    if (
+      dictSyncStatus &&
+      !dictSyncStatus.active &&
+      dictSyncStatus.lastCheckAt > 0 &&
+      dictSyncStatus.lastCheckSuccess === true &&
+      dictSyncStatus.builtinAntigravityVersion
+    ) {
+      if (dictSyncStatus.entryCount > 0) {
+        return {
+          text: t('settings.dictionary_sync.up_to_date_detail', {
+            version: dictSyncStatus.builtinAntigravityVersion,
+            count: dictSyncStatus.entryCount,
+          }),
+          tone: 'muted',
+        };
+      }
+      return {
+        text: t('settings.dictionary_sync.up_to_date', {
+          version: dictSyncStatus.builtinAntigravityVersion,
+        }),
+        tone: 'muted',
+      };
+    }
+    return { text: t('settings.dictionary_sync.subtitle'), tone: 'muted' };
+  }, [dictFeedback, dictSyncStatus, t]);
+
+  const handleToggleDictionarySync = async (enabled: boolean) => {
+    setDictSyncBusy(true);
+    try {
+      const res = await backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_set', enabled });
+      if (res.status) setDictSyncStatus(res.status);
+      if (enabled) setDictFeedback(null);
+      await updateConfig({ autoDictionarySyncEnabled: enabled });
+    } catch {
+      showToast(t('settings.dictionary_sync.update_failed'), true);
+    } finally {
+      setDictSyncBusy(false);
+    }
+  };
+
+  const handleCheckDictionaryNow = async () => {
+    if (dictChecking || dictRestoring) return;
+    setDictChecking(true);
+    try {
+      const res = await backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_check' });
+      const nextStatus = res.status;
+      if (nextStatus) setDictSyncStatus(nextStatus);
+      if (res.synced) {
+        setDictFeedback(null);
+        const builtinVer =
+          nextStatus?.builtinAntigravityVersion || res.builtinAntigravityVersion || '...';
+        const latestVer =
+          nextStatus?.latestAntigravityVersion || res.latestAntigravityVersion || builtinVer;
+        const count = nextStatus?.entryCount ?? res.entryCount ?? 0;
+        const isActiveRemote =
+          Boolean(nextStatus?.active ?? res.active) && !res.upToDateWithBuiltin && !res.builtinNewerThanRemote;
+        showToast(
+          isActiveRemote
+            ? t('settings.dictionary_sync.synced', { count, version: latestVer })
+            : t('settings.dictionary_sync.up_to_date', { version: builtinVer }),
+        );
+        void refreshAll(true);
+      } else {
+        const errMsg = res.error || nextStatus?.lastSyncError || t('settings.dictionary_sync.default_error');
+        setDictFeedback({ kind: 'error', message: errMsg });
+        showToast(t('settings.dictionary_sync.check_failed', { error: errMsg }), true);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      setDictFeedback({ kind: 'error', message: errMsg });
+      showToast(t('settings.dictionary_sync.sync_failed', { error: errMsg }), true);
+    } finally {
+      setDictChecking(false);
+    }
+  };
+
+  const handleRestoreBuiltinDictionary = async () => {
+    if (dictRestoring || dictChecking) return;
+    setDictRestoring(true);
+    try {
+      const res = await backendRequest<DictionarySyncReply>({ command: 'dictionary_sync_clear' });
+      if (res.status) setDictSyncStatus(res.status);
+      setDictFeedback({
+        kind: 'restored',
+        version: res.status?.builtinAntigravityVersion || undefined,
+        count: res.status?.entryCount ?? 0,
+      });
+      showToast(t('settings.dictionary_sync.restored'));
+      void refreshAll(true);
+    } catch (err) {
+      showToast(
+        t('settings.dictionary_sync.restore_failed', { error: err instanceof Error ? err.message : String(err) }),
+        true,
+      );
+    } finally {
+      setDictRestoring(false);
+    }
+  };
+
+  const dictAutoSyncOn = dictSyncStatus?.autoSyncEnabled ?? config.autoDictionarySyncEnabled;
+
   const translationOn = status.translationEnabled !== false && status.mode !== 'paused';
   const hudOn = status.hudEnabled ?? config.hudEnabled;
 
@@ -334,6 +503,7 @@ export function SettingsPage() {
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
+              aria-label={t('settings.language.title')}
               value={languageSetting}
               onChange={(e) => void setLanguage(e.target.value as LanguageSetting)}
             >
@@ -367,6 +537,7 @@ export function SettingsPage() {
               checked={translationOn}
               disabled={!reachable || status.mode === 'unsupported'}
               onChange={(next) => void toggleLocalization(next)}
+              ariaLabel={locale === 'en' ? 'Interface Hot-Localization' : '界面热汉化'}
             />
           </div>
 
@@ -506,10 +677,11 @@ export function SettingsPage() {
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
+              aria-label={locale === 'en' ? 'Appearance Theme' : '外观主题'}
               value={themeMode}
               onChange={(e) => void setThemeMode(e.target.value as ThemeMode)}
             >
-              <option value="system">{locale === 'en' ? 'Follow System' : '跟随系统'}</option>
+              <option value="system">{t('language.system')}</option>
               <option value="light">{locale === 'en' ? 'Light' : '浅色'}</option>
               <option value="dark">{locale === 'en' ? 'Dark' : '深色'}</option>
             </select>
@@ -517,10 +689,10 @@ export function SettingsPage() {
         </div>
       </div>
 
-      {/* Section 2: Quota, Pricing & SSH Remote Sync */}
+      {/* Section 2: Refresh & Sync */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
-          {t('settings.section.quota_pricing')}
+          {t('settings.section.refresh_sync')}
         </div>
         <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 13 }}>
           {/* Quota Refresh Interval */}
@@ -540,8 +712,15 @@ export function SettingsPage() {
             <select
               className="gb-select"
               style={{ minWidth: 128 }}
-              value={config.quotaRefreshMinutes}
-              onChange={(e) => void updateConfig({ quotaRefreshMinutes: Number(e.target.value) })}
+              aria-label={t('settings.refresh.title')}
+              value={[0, 5, 10, 15, 30, 60].includes(config.quotaRefreshMinutes) ? config.quotaRefreshMinutes : 0}
+              onChange={(e) => {
+                const parsed = Number(e.target.value);
+                const next = [0, 5, 10, 15, 30, 60].includes(parsed) ? parsed : 0;
+                void updateConfig({ quotaRefreshMinutes: next }).then(() => {
+                  void refreshAll(false);
+                });
+              }}
             >
               {REFRESH_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -582,6 +761,69 @@ export function SettingsPage() {
                 disabled={!reachable || pricingBusy}
                 onChange={(next) => void handleTogglePricingSync(next)}
                 ariaLabel={t('settings.pricing_sync.title')}
+              />
+            </div>
+          </div>
+
+          <div className="gb-divider" />
+
+          {/* Auto-Sync Localization Dictionary */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <div
+              className="gb-icon-badge"
+              style={{
+                background: 'var(--blue-soft)',
+                border: '0.5px solid var(--blue-border)',
+                color: 'var(--blue)',
+              }}
+            >
+              <BookOpen size={14} />
+            </div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('settings.dictionary_sync.title')}</div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color:
+                    dictSyncStatusSummary.tone === 'warning'
+                      ? 'var(--warning)'
+                      : dictSyncStatusSummary.tone === 'active'
+                      ? 'var(--blue)'
+                      : 'var(--text-secondary)',
+                  marginTop: 2,
+                  lineHeight: 1.45,
+                }}
+              >
+                {dictSyncStatusSummary.text}
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              {dictSyncStatus?.active && (
+                <button
+                  type="button"
+                  className="gb-btn gb-btn-sm"
+                  aria-label={t('settings.dictionary_sync.restore_a11y')}
+                  disabled={!reachable || dictRestoring || dictChecking}
+                  onClick={() => void handleRestoreBuiltinDictionary()}
+                >
+                  <span>{t('settings.dictionary_sync.restore_builtin')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                aria-label={t('settings.dictionary_sync.check_a11y')}
+                disabled={!reachable || dictChecking || dictRestoring}
+                onClick={() => void handleCheckDictionaryNow()}
+              >
+                <RotateCw size={12} className={dictChecking ? 'gb-spin' : undefined} />
+                <span>{t('settings.dictionary_sync.check_now')}</span>
+              </button>
+              <ToggleSwitch
+                checked={dictAutoSyncOn}
+                disabled={!reachable || dictSyncBusy}
+                onChange={(next) => void handleToggleDictionarySync(next)}
+                ariaLabel={t('settings.dictionary_sync.title')}
               />
             </div>
           </div>
@@ -691,6 +933,8 @@ export function SettingsPage() {
                       type="button"
                       className="gb-btn gb-btn-ghost gb-btn-sm"
                       disabled={!reachable || remoteSyncing}
+                      title={t('common.refresh')}
+                      aria-label={`${t('common.refresh')} ${host.hostLabel}`}
                       onClick={() => void refreshRemoteEnvironments(host.id)}
                     >
                       <RotateCw size={11} className={remoteSyncing ? 'gb-spin' : undefined} />

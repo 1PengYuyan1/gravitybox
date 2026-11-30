@@ -1,5 +1,7 @@
 import {
   computeAccountRevision,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   mergeSubscriptionTier,
   type AccountsManager,
   type Account,
@@ -31,6 +33,7 @@ export function normalizeSubscriptionTier(value: unknown): string {
   if (typeof value !== 'string') return pending;
   const raw = value.trim();
   if (!raw) return pending;
+  const tokenized = raw.replace(/[_-]+/g, ' ');
   const upper = raw.toUpperCase();
   if (upper === 'FREE') return 'FREE';
   if (upper === 'PRO') return 'PRO';
@@ -38,12 +41,12 @@ export function normalizeSubscriptionTier(value: unknown): string {
   if (upper === 'ENTERPRISE') return 'ENTERPRISE';
   if (upper === 'TEAM' || upper === 'TEAMS' || upper === 'BUSINESS' || upper === 'WORKSPACE') return 'TEAM';
   if (upper === 'PLUS') return 'PLUS';
-  if (/\bULTRA\b/i.test(raw)) return 'ULTRA';
-  if (/\bENTERPRISE\b/i.test(raw)) return 'ENTERPRISE';
-  if (/\b(?:TEAM|TEAMS|BUSINESS|WORKSPACE)\b/i.test(raw)) return 'TEAM';
-  if (/\bPLUS\b/i.test(raw)) return 'PLUS';
-  if (/\bPRO\b/i.test(raw) || /\bAI\s+PREMIUM\b/i.test(raw)) return 'PRO';
-  if (/\b(?:FREE|STARTER|TRIAL)\b/i.test(raw)) return 'FREE';
+  if (/\bULTRA\b/i.test(tokenized)) return 'ULTRA';
+  if (/\bENTERPRISE\b/i.test(tokenized)) return 'ENTERPRISE';
+  if (/\b(?:TEAM|TEAMS|BUSINESS|WORKSPACE)\b/i.test(tokenized)) return 'TEAM';
+  if (/\bPLUS\b/i.test(tokenized)) return 'PLUS';
+  if (/\bPRO\b/i.test(tokenized) || /\bAI\s+PREMIUM\b/i.test(tokenized)) return 'PRO';
+  if (/\b(?:FREE|STARTER|TRIAL)\b/i.test(tokenized)) return 'FREE';
   return pending;
 }
 
@@ -210,16 +213,50 @@ export interface UsageProjectionEnvironmentsSnapshot {
   focusedEnvironmentId: string;
 }
 
+const EMPTY_CUSTOM_USAGE_PERIOD: TokenUsagePeriod = {
+  totals: {
+    input_tokens: 0,
+    output_tokens: 0,
+    cached_tokens: 0,
+    cache_write_tokens: 0,
+    total_tokens: 0,
+    request_count: 0,
+    avg_output_tps: null,
+    median_output_tps: null,
+    speed_sample_count: 0,
+    speed_output_tokens: 0,
+    speed_duration_seconds: 0,
+  },
+  avg_output_tps: null,
+  median_output_tps: null,
+  speed_sample_count: 0,
+  speed_output_tokens: 0,
+  speed_duration_seconds: 0,
+  by_model: [],
+  by_model_effort: [],
+  estimated_usd: 0,
+  priced_models: 0,
+  unpriced_models: 0,
+};
+
 export function projectSingleUsagePeriod(
   usage: TokenUsageSummary,
   periodInput: unknown,
   environmentsSnapshot?: UsageProjectionEnvironmentsSnapshot
 ) {
-  const periodKey: 'today' | 'last_7_days' | 'last_30_days' | 'all_time' =
-    periodInput === 'today' ? 'today' : periodInput === '7d' ? 'last_7_days' : periodInput === '30d' ? 'last_30_days' : 'all_time';
-  const p: TokenUsagePeriod = usage[periodKey] ?? usage.all_time;
-  const byModel = p.by_model.map((m: ModelTokenUsage) => ({
+  const isCustomRequest = periodInput === 'custom';
+  const p: TokenUsagePeriod = isCustomRequest
+    ? (usage.custom ?? EMPTY_CUSTOM_USAGE_PERIOD)
+    : periodInput === 'today'
+      ? usage.today
+      : periodInput === '7d'
+        ? usage.last_7_days
+        : periodInput === '30d'
+          ? usage.last_30_days
+          : usage.all_time;
+  const projectModelRow = (m: ModelTokenUsage) => ({
     model: m.model,
+    ...(m.thinking_effort ? { thinkingEffort: m.thinking_effort, thinking_effort: m.thinking_effort } : {}),
     promptTokens: m.input_tokens,
     candidatesTokens: m.output_tokens,
     cachedTokens: m.cached_tokens,
@@ -233,6 +270,16 @@ export function projectSingleUsagePeriod(
     pricingKey: m.pricingKey,
     pricingStatus: m.pricingStatus,
     pricingProvenance: localizePricingProvenance(m.pricingProvenance) ?? null,
+    avgOutputTps: m.avg_output_tps ?? m.median_output_tps ?? null,
+    avg_output_tps: m.avg_output_tps ?? m.median_output_tps ?? null,
+    medianOutputTps: m.median_output_tps ?? m.avg_output_tps ?? null,
+    median_output_tps: m.median_output_tps ?? m.avg_output_tps ?? null,
+    speedSampleCount: m.speed_sample_count ?? 0,
+    speed_sample_count: m.speed_sample_count ?? 0,
+    speedOutputTokens: m.speed_output_tokens ?? 0,
+    speed_output_tokens: m.speed_output_tokens ?? 0,
+    speedDurationSeconds: m.speed_duration_seconds ?? 0,
+    speed_duration_seconds: m.speed_duration_seconds ?? 0,
     input_tokens: m.input_tokens,
     output_tokens: m.output_tokens,
     cached_tokens: m.cached_tokens,
@@ -240,7 +287,19 @@ export function projectSingleUsagePeriod(
     total_tokens: m.total_tokens,
     request_count: m.request_count,
     estimated_usd: m.estimated_usd,
-  }));
+  });
+  const byModel = p.by_model.map(projectModelRow);
+  const byModelEffort = (p.by_model_effort ?? p.by_model).map(projectModelRow);
+  const hasThinkingEffortVariants = byModelEffort.some((m) => Boolean(m.thinkingEffort));
+  const avgOutputTps =
+    p.avg_output_tps ??
+    p.totals.avg_output_tps ??
+    p.median_output_tps ??
+    p.totals.median_output_tps ??
+    null;
+  const speedSampleCount = p.speed_sample_count ?? p.totals.speed_sample_count ?? 0;
+  const speedOutputTokens = p.speed_output_tokens ?? p.totals.speed_output_tokens ?? 0;
+  const speedDurationSeconds = p.speed_duration_seconds ?? p.totals.speed_duration_seconds ?? 0;
   const cacheDenom = p.totals.input_tokens + p.totals.cached_tokens + (p.totals.cache_write_tokens ?? 0);
   const cacheHitRate = cacheDenom > 0 ? Math.round((p.totals.cached_tokens / cacheDenom) * 1000) / 10 : 0;
   const lastScannedAt = (usage.availability === 'cached'
@@ -250,7 +309,9 @@ export function projectSingleUsagePeriod(
   const availableAccounts = usage.available_accounts ?? [];
   const selectedEnvironmentId = usage.selected_environment_id ?? 'all';
   const availableEnvironments = usage.available_environments ?? [];
-  const environmentBreakdown = p.environment_breakdown ?? usage.environment_breakdown;
+  const environmentBreakdown = isCustomRequest
+    ? usage.custom?.environment_breakdown
+    : (p.environment_breakdown ?? usage.environment_breakdown);
   const offlineSshHosts = environmentBreakdown?.offline_ssh_hosts ?? usage.environment_breakdown?.offline_ssh_hosts ?? [];
   const remoteSyncRevision = environmentsSnapshot?.remoteSyncRevision ?? usage.remote_sync_revision ?? 0;
   const environments = environmentsSnapshot?.environments ?? usage.environments;
@@ -266,6 +327,18 @@ export function projectSingleUsagePeriod(
     requestCount: p.totals.request_count,
     estimatedUsd: p.estimated_usd,
     cacheHitRate,
+    avgOutputTps,
+    avg_output_tps: avgOutputTps,
+    medianOutputTps: avgOutputTps,
+    median_output_tps: avgOutputTps,
+    speedSampleCount,
+    speed_sample_count: speedSampleCount,
+    speedOutputTokens,
+    speed_output_tokens: speedOutputTokens,
+    speedDurationSeconds,
+    speed_duration_seconds: speedDurationSeconds,
+    hasThinkingEffortVariants,
+    has_thinking_effort_variants: hasThinkingEffortVariants,
     total_tokens: p.totals.total_tokens,
     input_tokens: p.totals.input_tokens,
     output_tokens: p.totals.output_tokens,
@@ -307,11 +380,30 @@ export function projectSingleUsagePeriod(
     unattributedTokens: usage.unattributed_tokens ?? 0,
     unattributed_tokens: usage.unattributed_tokens ?? 0,
   };
-  const { today: _t, last_7_days: _w, last_30_days: _m, all_time: _a, daily_trends, today_hourly, ...selectedSummary } = periodSummary;
+  const {
+    today: _t,
+    last_7_days: _w,
+    last_30_days: _m,
+    all_time: _a,
+    custom: _c,
+    custom_range,
+    custom_daily_trends,
+    custom_hourly,
+    daily_trends,
+    today_hourly,
+    ...selectedSummary
+  } = periodSummary;
   const safeDailyTrends = Array.isArray(daily_trends) ? daily_trends : [];
   const safeTodayHourly = Array.isArray(today_hourly) ? today_hourly : [];
   const days = periodInput === 'today' ? 1 : periodInput === '7d' ? 7 : periodInput === '30d' ? 30 : null;
-  const selectedTrends = days ? safeDailyTrends.slice(-days) : safeDailyTrends;
+  const selectedTrends =
+    periodInput === 'custom'
+      ? (Array.isArray(custom_daily_trends) ? custom_daily_trends : [])
+      : (days ? safeDailyTrends.slice(-days) : safeDailyTrends);
+  const selectedHourly =
+    periodInput === 'custom'
+      ? (custom_range?.isSingleDay && Array.isArray(custom_hourly) ? custom_hourly : [])
+      : (periodInput === 'today' ? safeTodayHourly : []);
   return {
     ok: true,
     period: typeof periodInput === 'string' ? periodInput : 'all',
@@ -339,8 +431,13 @@ export function projectSingleUsagePeriod(
     summary: selectedSummary,
     byModel,
     models: byModel,
+    byModelEffort,
+    by_model_effort: byModelEffort,
+    hasThinkingEffortVariants,
+    has_thinking_effort_variants: hasThinkingEffortVariants,
+    ...(periodInput === 'custom' && custom_range ? { customRange: custom_range, custom_range } : {}),
     dailyTrends: selectedTrends,
-    todayHourly: periodInput === 'today' ? safeTodayHourly : [],
+    todayHourly: selectedHourly,
   };
 }
 
@@ -463,7 +560,7 @@ export function mergeLiveQuotaWithSaved(
     quota_groups: mergedGroups,
     models: (hasLiveGroups || hasKnownLiveModels || !hasSavedModels) ? liveQuota.models : savedQuota.models,
     subscription_tier: mergeSubscriptionTier(liveQuota.subscription_tier, savedQuota.subscription_tier, {
-      allowFreeDowngrade: hasLiveGroups || liveComplete || !savedQuota.subscription_tier,
+      allowFreeDowngrade: (liveComplete && hasLiveGroups) || !savedQuota.subscription_tier,
     }),
   };
   if (mergedStaleGroups?.length) merged.stale_groups = mergedStaleGroups;
@@ -571,7 +668,17 @@ export function fuseAccountQuotaAcrossEnvironments(params: {
     bestObservedMs = localLiveObservedMs > 0 ? localLiveObservedMs : ((bestQuota?.last_updated ?? 0) * 1000);
     bestSourceEnvId = 'local';
   } else if (savedQuota) {
-    bestQuota = savedQuota;
+    bestQuota =
+      liveLocalQuota
+      && liveLocalUsable
+      && savedQuota.source === 'cloud'
+      && isFreeSubscriptionTier(savedQuota.subscription_tier)
+      && isPaidSubscriptionTier(liveLocalQuota.subscription_tier)
+        ? {
+            ...savedQuota,
+            subscription_tier: liveLocalQuota.subscription_tier,
+          }
+        : savedQuota;
     bestObservedMs = savedObservedMs;
     bestSourceEnvId = 'local';
   }

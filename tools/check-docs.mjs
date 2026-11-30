@@ -24,6 +24,27 @@ function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+export function parseCargoPackageVersion(tomlText) {
+  if (typeof tomlText !== 'string') return null;
+  let inPackage = false;
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const stripped = rawLine.replace(/#.*$/, '').trim();
+    if (!stripped) continue;
+    const section = /^\[([^\]]+)\]$/.exec(stripped);
+    if (section) {
+      inPackage = section[1].trim() === 'package';
+      continue;
+    }
+    if (!inPackage) continue;
+    const match = /^version\s*=\s*(?:"([^"]+)"|'([^']+)')$/.exec(stripped);
+    if (match) {
+      const ver = (match[1] ?? match[2] ?? '').trim();
+      return ver || null;
+    }
+  }
+  return null;
+}
+
 function lastAccountExampleEmail(text) {
   let last = null;
   for (const match of text.matchAll(/[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}/g)) {
@@ -55,7 +76,6 @@ export async function collectDocFacts({
   const pkg = await readJson(join(root, 'package.json'));
   const version = pkg?.version ?? null;
   const verified = sourceOnly ? null : await readJson(join(root, '.cache/verified-release.json'));
-  const buildInfo = sourceOnly ? null : await readJson(join(installedApp, 'Contents/Resources/build-info.json'));
   const digest = await sourceDigest(root).catch(() => null);
   const verifiedDigest = verified?.digest ?? null;
   const reportDir = (!sourceOnly && version) ? join(root, '质检报告', `${version}-改造验收`) : null;
@@ -90,7 +110,8 @@ export async function checkDocs({
   summaryPath = join(root, '文档', '当前版本验收摘要.json'),
   agentsPath = join(root, 'AGENTS.md'),
   readmePath = join(root, 'README.md'),
-  readmeZhPath = join(root, 'README.zh-CN.md'),
+  readmeZhPath = join(root, 'README_ZH.md'),
+  readmeZhLegacyPath = join(root, 'README.zh-CN.md'),
   readmeEnPath = join(root, 'README_EN.md'),
   changelogPath = join(root, 'CHANGELOG.md'),
   projectPath = join(root, 'PROJECT.md'),
@@ -226,14 +247,44 @@ export async function checkDocs({
     }
   };
 
-  if (existsSync(agentsPath)) await checkDocFile('AGENTS.md', agentsPath);
-  await checkDocFile('README.md', readmePath);
-  checkSupportedBundleRange('README.md', await readText(readmePath));
-  if (existsSync(readmeZhPath)) {
-    await checkDocFile('README.zh-CN.md', readmeZhPath);
-    checkSupportedBundleRange('README.zh-CN.md', await readText(readmeZhPath));
+  if (existsSync(agentsPath)) {
+    await checkDocFile('AGENTS.md', agentsPath);
+    checkSupportedBundleRange('AGENTS.md', await readText(agentsPath));
   }
-  if (existsSync(readmeEnPath)) await checkDocFile('README_EN.md', readmeEnPath);
+  await checkDocFile('README.md', readmePath);
+  const readmeMainText = await readText(readmePath);
+  checkSupportedBundleRange('README.md', readmeMainText);
+  if (existsSync(readmeZhPath)) {
+    await checkDocFile('README_ZH.md', readmeZhPath);
+    const readmeZhText = await readText(readmeZhPath);
+    checkSupportedBundleRange('README_ZH.md', readmeZhText);
+    if (readmeMainText && readmeZhText && !existsSync(readmeEnPath)) {
+      verify(
+        'error',
+        'DOC_BILINGUAL_SWITCH_MISSING',
+        'README.md',
+        null,
+        'README.md 缺少指向 ./README_ZH.md 的简体中文切换链接',
+        /href=["'](?:\.\/)?README_ZH\.md["']|\]\((?:\.\/)?README_ZH\.md\)/.test(readmeMainText),
+      );
+      verify(
+        'error',
+        'DOC_BILINGUAL_SWITCH_MISSING',
+        'README_ZH.md',
+        null,
+        'README_ZH.md 缺少指向 ./README.md 的英文切换链接',
+        /href=["'](?:\.\/)?README\.md["']|\]\((?:\.\/)?README\.md\)/.test(readmeZhText),
+      );
+    }
+  }
+  if (existsSync(readmeZhLegacyPath)) {
+    await checkDocFile('README.zh-CN.md', readmeZhLegacyPath);
+    checkSupportedBundleRange('README.zh-CN.md', await readText(readmeZhLegacyPath));
+  }
+  if (existsSync(readmeEnPath)) {
+    await checkDocFile('README_EN.md', readmeEnPath);
+    checkSupportedBundleRange('README_EN.md', await readText(readmeEnPath));
+  }
 
   if (existsSync(changelogPath) && facts.version) {
     const changelogText = await readText(changelogPath);
@@ -299,6 +350,56 @@ export async function checkDocs({
     }
   }
 
+  if (facts.version) {
+    const winJsonChecks = [
+      { rel: 'windows/app/package.json', readVersion: (json) => json?.version ?? null },
+      {
+        rel: 'windows/app/package-lock.json',
+        readVersion: (json) => {
+          const top = json?.version ?? null;
+          const rootPkg = json?.packages?.['']?.version ?? null;
+          if (!top || !rootPkg || top !== rootPkg) {
+            return top && rootPkg ? `${top} (packages[""]=${rootPkg})` : (top ?? rootPkg);
+          }
+          return top;
+        },
+      },
+      { rel: 'windows/app/src-tauri/tauri.conf.json', readVersion: (json) => json?.version ?? null },
+    ];
+    for (const spec of winJsonChecks) {
+      const fullPath = join(root, ...spec.rel.split('/'));
+      if (!existsSync(fullPath)) continue;
+      const parsed = await readJson(fullPath);
+      const actual = parsed ? spec.readVersion(parsed) : null;
+      verify(
+        'error',
+        'WIN_MANIFEST_VERSION_MISMATCH',
+        spec.rel,
+        null,
+        actual ? `版本 ${actual} ≠ 实际 ${facts.version}` : `无法解析版本号（期望 ${facts.version}）`,
+        actual === facts.version,
+      );
+    }
+
+    const winCargoChecks = [
+      'windows/app/src-tauri/Cargo.toml',
+      'windows/win-helper/Cargo.toml',
+    ];
+    for (const rel of winCargoChecks) {
+      const fullPath = join(root, ...rel.split('/'));
+      if (!existsSync(fullPath)) continue;
+      const actual = parseCargoPackageVersion(await readText(fullPath));
+      verify(
+        'error',
+        'WIN_MANIFEST_VERSION_MISMATCH',
+        rel,
+        null,
+        actual ? `版本 ${actual} ≠ 实际 ${facts.version}` : `无法解析 [package].version（期望 ${facts.version}）`,
+        actual === facts.version,
+      );
+    }
+  }
+
   const errors = issues.filter(issue => issue.level === 'error').length;
   return { ok: errors === 0, issues, checked, errorCount: errors, warningCount: issues.length - errors, facts };
 }
@@ -308,21 +409,36 @@ export function formatIssues(issues) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const args = process.argv.slice(2);
-  const option = (name) => { const index = args.indexOf(name); return index >= 0 ? args[index + 1] : undefined; };
-  const root = resolve(option('--root') ?? repoRoot);
-  const sourceOnly = args.includes('--source-only');
-  const result = await checkDocs({
-    root,
-    sourceOnly,
-    ...(option('--installed') ? { installedApp: resolve(option('--installed')) } : {}),
-    ...(option('--accounts') ? { accountsPath: resolve(option('--accounts')) } : {}),
-  });
-  if (args.includes('--json')) {
-    process.stdout.write(`${JSON.stringify({ ok: result.ok, checked: result.checked, errorCount: result.errorCount, warningCount: result.warningCount, issues: result.issues }, null, 2)}\n`);
-  } else {
-    for (const line of formatIssues(result.issues)) process.stdout.write(`${line}\n`);
-    process.stdout.write(`检查完成：${result.checked} 项，发现 ${result.errorCount} 处不一致${result.warningCount ? `、${result.warningCount} 处提示` : ''}\n`);
+  try {
+    const args = process.argv.slice(2);
+    const option = (name) => {
+      const index = args.indexOf(name);
+      if (index < 0) return undefined;
+      const val = args[index + 1];
+      if (val === undefined || val === '' || val.startsWith('--')) {
+        throw new Error(`参数 ${name} 缺少有效值`);
+      }
+      return val;
+    };
+    const root = resolve(option('--root') ?? repoRoot);
+    const sourceOnly = args.includes('--source-only');
+    const installedOpt = option('--installed');
+    const accountsOpt = option('--accounts');
+    const result = await checkDocs({
+      root,
+      sourceOnly,
+      ...(installedOpt ? { installedApp: resolve(installedOpt) } : {}),
+      ...(accountsOpt ? { accountsPath: resolve(accountsOpt) } : {}),
+    });
+    if (args.includes('--json')) {
+      process.stdout.write(`${JSON.stringify({ ok: result.ok, checked: result.checked, errorCount: result.errorCount, warningCount: result.warningCount, issues: result.issues }, null, 2)}\n`);
+    } else {
+      for (const line of formatIssues(result.issues)) process.stdout.write(`${line}\n`);
+      process.stdout.write(`检查完成：${result.checked} 项，发现 ${result.errorCount} 处不一致${result.warningCount ? `、${result.warningCount} 处提示` : ''}\n`);
+    }
+    process.exitCode = result.ok ? 0 : 1;
+  } catch (error) {
+    process.stderr.write(`[check-docs] ${error?.message ?? error}\n`);
+    process.exitCode = 1;
   }
-  process.exitCode = result.ok ? 0 : 1;
 }

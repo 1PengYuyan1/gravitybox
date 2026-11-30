@@ -55,6 +55,7 @@ final class MenuPanelController: NSViewController {
 
     // Tab 1: Quota Controls
     private var showHistoricalQuotaFallbackNotice = false
+    private var usageEnvFallbackNotice: String? = nil
     let quotaAccountNameLabel = text(L10n.t("menu_panel.quota.loading", fallback: "正在读取账号…"), size: 15, weight: .semibold, color: .labelColor)
     let quotaTierBadge = tierBadge("", scale: .regular)
     let quotaStatusBadge = pillBadge("", color: Design.blue)
@@ -190,13 +191,14 @@ final class MenuPanelController: NSViewController {
             warnIcon.centerYAnchor.constraint(equalTo: warnIconBox.centerYAnchor)
         ])
         debugPortTitleLabel.lineBreakMode = .byTruncatingTail
-        debugPortBodyLabel.maximumNumberOfLines = 2
+        debugPortBodyLabel.maximumNumberOfLines = 3
         debugPortBodyLabel.lineBreakMode = .byTruncatingTail
         debugPortBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let debugTextCol = vertical([debugPortTitleLabel, debugPortBodyLabel], spacing: 1.5)
         debugTextCol.alignment = .leading
+        debugTextCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         debugTextCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let debugRow = horizontal([warnIconBox, debugTextCol, flexibleSpace(), safeRelaunchBtn], spacing: 9)
+        let debugRow = horizontal([warnIconBox, debugTextCol, safeRelaunchBtn], spacing: 9)
         debugRow.alignment = .centerY
         let bannerBox = group([debugRow], inset: 10)
         bannerBox.cornerRadius = Design.Radius.popover
@@ -270,10 +272,12 @@ final class MenuPanelController: NSViewController {
                 } else {
                     self.trendCoverageLabel.stringValue = L10n.t("menu_panel.hover.requests", ["label": b.tooltipLabel, "count": InterfaceText.formatInteger(b.value)], fallback: "\(b.tooltipLabel) · \(InterfaceText.formatInteger(b.value)) 次请求")
                 }
+                self.trendCoverageLabel.isHidden = false
                 self.trendCoverageLabel.alphaValue = 1.0
             } else {
                 self.trendCoverageLabel.stringValue = ""
                 self.trendCoverageLabel.alphaValue = 0.0
+                self.trendCoverageLabel.isHidden = true
             }
         }
     }
@@ -488,13 +492,15 @@ final class MenuPanelController: NSViewController {
 
         let trendTitleCol = vertical([trendTitleLabel, trendCoverageLabel], spacing: 2)
         trendTitleCol.alignment = .leading
+        trendTitleCol.detachesHiddenViews = true
         trendCoverageLabel.alphaValue = 0.0
+        trendCoverageLabel.isHidden = true
         trendCoverageLabel.lineBreakMode = .byTruncatingTail
         trendCoverageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let trendHeader = horizontal([trendTitleCol, flexibleSpace(), chartDimensionToggle], spacing: 8)
         trendHeader.alignment = .centerY
         trendHeader.translatesAutoresizingMaskIntoConstraints = false
-        trendHeader.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        trendHeader.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
         let trendContent = vertical([trendHeader, trendChart], spacing: 4)
         trendContent.detachesHiddenViews = true
         fillWidth(trendHeader, in: trendContent)
@@ -673,6 +679,7 @@ final class MenuPanelController: NSViewController {
         quotaPrivacyEyeButton.resetInteractionState()
         accountsPrivacyEyeButton.resetInteractionState()
         showHistoricalQuotaFallbackNotice = false
+        usageEnvFallbackNotice = nil
         let cfgTab = max(0, min(2, app.configuration?.value.menuSelectedTab ?? selectedTab))
         let cfgPeriod = max(0, min(3, app.configuration?.value.menuUsagePeriod ?? selectedPeriod))
         let cfgEnvRaw = (app.configuration?.value.menuUsageEnvironmentId ?? app.usageFilterScope.rawEnvironmentId).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -696,6 +703,7 @@ final class MenuPanelController: NSViewController {
 
     func panelDidClose() {
         showHistoricalQuotaFallbackNotice = false
+        usageEnvFallbackNotice = nil
         trendChart.stopAnimation()
         quotaPrivacyEyeButton.resetInteractionState()
         accountsPrivacyEyeButton.resetInteractionState()
@@ -757,6 +765,7 @@ final class MenuPanelController: NSViewController {
 
     func selectPeriod(_ index: Int, persist: Bool = true) {
         let clamped = max(0, min(3, index))
+        usageEnvFallbackNotice = nil
         selectedPeriod = clamped
         periodSelector.setSelected(clamped)
         if persist, app.configuration?.value.menuUsagePeriod != clamped {
@@ -779,6 +788,7 @@ final class MenuPanelController: NSViewController {
     private func applyUsageEnvironmentSelection(_ environmentId: String, persist: Bool, fetchAndSync: Bool) {
         let trimmed = environmentId.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = trimmed.isEmpty ? "all" : trimmed
+        usageEnvFallbackNotice = nil
         let scope = EnvironmentScope(rawEnvironmentId: normalized)
         app.setUsageFilterScope(scope, persist: persist, syncOverview: false, syncUsagePage: false, syncMenuPanel: false)
         guard normalized != selectedEnvironmentId else { return }
@@ -895,6 +905,10 @@ final class MenuPanelController: NSViewController {
     }
 
     func refreshCurrentTab() {
+        if !app.reachable {
+            app.refresh()
+            return
+        }
         ensureDataForActiveTab(force: true)
     }
 
@@ -1104,7 +1118,7 @@ final class MenuPanelController: NSViewController {
         }
     }
 
-    func syncFromAssistant(updateSize: Bool = true, animateContextPill: Bool = false) {
+    func syncFromAssistant(updateSize: Bool = true, animateContextPill: Bool = false, forceSyncRenderedQuota: Bool = false) {
         guard isViewLoaded, !isTransitioningTab else { return }
         let ssotUsageEnv = app.usageFilterScope.rawEnvironmentId
         if ssotUsageEnv != selectedEnvironmentId {
@@ -1118,14 +1132,14 @@ final class MenuPanelController: NSViewController {
             switch selectedTab {
             case 0:
                 syncUsageTabFromCache()
-                if !renderedQuotaTabKey.isEmpty { syncQuotaTab() }
+                if forceSyncRenderedQuota || !renderedQuotaTabKey.isEmpty { syncQuotaTab() }
                 if !accountCardsById.isEmpty { syncAccountsTab() }
             case 1:
                 syncQuotaTab()
                 if !accountCardsById.isEmpty { syncAccountsTab() }
             default:
                 syncAccountsTab()
-                if !renderedQuotaTabKey.isEmpty { syncQuotaTab() }
+                if forceSyncRenderedQuota || !renderedQuotaTabKey.isEmpty { syncQuotaTab() }
             }
         }
         syncTopContextPill(animate: animateContextPill)
@@ -1169,19 +1183,25 @@ final class MenuPanelController: NSViewController {
         case 0:
             let cacheKey = currentUsageCacheKey
             let busy = app.usageManualRefreshPeriods.contains(cacheKey)
-            headerRefreshButton.setBusy(busy, available: app.reachable)
+            headerRefreshButton.setBusy(busy, available: true)
         case 1:
-            if app.selectedMenuQuotaHost() != nil {
-                headerRefreshButton.setBusy(app.remoteQuotaRefreshing, available: app.reachable)
+            if !app.reachable {
+                headerRefreshButton.setBusy(false, available: true)
+            } else if app.selectedMenuQuotaHost() != nil {
+                headerRefreshButton.setBusy(app.remoteQuotaRefreshing, available: true)
             } else {
                 let active = app.resolvedMenuAccount()
                 let activeId = active?["id"] as? String ?? app.activeAccountId
                 let busy = app.quotaRefreshing || (!activeId.isEmpty && app.refreshingAccountIds.contains(activeId))
-                headerRefreshButton.setBusy(busy, available: app.reachable && (!activeId.isEmpty || !app.cachedAccounts.isEmpty))
+                headerRefreshButton.setBusy(busy, available: !activeId.isEmpty || !app.cachedAccounts.isEmpty)
             }
         default:
-            let busy = app.quotaRefreshing
-            headerRefreshButton.setBusy(busy, available: app.reachable && !app.cachedAccounts.isEmpty)
+            if !app.reachable {
+                headerRefreshButton.setBusy(false, available: true)
+            } else {
+                let busy = app.quotaRefreshing
+                headerRefreshButton.setBusy(busy, available: !app.cachedAccounts.isEmpty)
+            }
         }
     }
 
@@ -1221,7 +1241,8 @@ final class MenuPanelController: NSViewController {
             syncTopContextPill(animate: false)
             clearMenuUsageChartsAndModels()
             if let err = app.usageFetchErrorsByPeriod[cacheKey], !err.isEmpty {
-                usageScopeLabel.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": err], fallback: "读取失败：\(err)")
+                let safeErr = app.maskSensitiveText(err)
+                usageScopeLabel.stringValue = L10n.t("menu_panel.usage.read_failed", ["error": safeErr], fallback: "读取失败：\(safeErr)")
                 usageScopeLabel.textColor = accessibleWarningColor()
                 usageScopeLabel.isHidden = false
                 for tile in [tokensTile, requestsTile, costTile, cacheTile] { tile.setValueText("—") }
@@ -1255,6 +1276,12 @@ final class MenuPanelController: NSViewController {
            !hasSsh,
            selectedEnvironmentId != "all",
            !envs.contains(where: { ($0["id"] as? String) == selectedEnvironmentId }) {
+            let droppedHost = SshEnvironmentResolver.cleanHostLabel(selectedEnvironmentId)
+            let hostDisplay = droppedHost.isEmpty ? selectedEnvironmentId : droppedHost
+            let allLabel = L10n.t("usage.env.all", fallback: "全部环境")
+            usageEnvFallbackNotice = L10n.shared.isEnglish
+                ? "Environment \(hostDisplay) unavailable; switched back to \(allLabel)."
+                : "环境 \(hostDisplay) 已不可用，已自动切回\(allLabel)。"
             selectedEnvironmentId = "all"
             app.setUsageFilterScope(.all, persist: true, syncOverview: false, syncUsagePage: false, syncMenuPanel: false)
             app.syncUsageEnvironmentsFromReport(report)
@@ -1319,6 +1346,10 @@ final class MenuPanelController: NSViewController {
             let warnText = InterfaceText.usageScope(scanned: scanned, discovered: discovered, failed: failed, skipped: skipped, unknown: unknown)
             usageScopeLabel.stringValue = warnText
             usageScopeLabel.textColor = accessibleWarningColor()
+            usageScopeLabel.isHidden = false
+        } else if let fallbackNotice = usageEnvFallbackNotice, !fallbackNotice.isEmpty {
+            usageScopeLabel.stringValue = fallbackNotice
+            usageScopeLabel.textColor = Design.secondary
             usageScopeLabel.isHidden = false
         } else {
             usageScopeLabel.stringValue = ""
@@ -1387,6 +1418,7 @@ final class MenuPanelController: NSViewController {
         trendChart.buckets = []
         trendCoverageLabel.stringValue = ""
         trendCoverageLabel.alphaValue = 0.0
+        trendCoverageLabel.isHidden = true
         modelsListStack.arrangedSubviews.forEach {
             modelsListStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -1424,6 +1456,7 @@ final class MenuPanelController: NSViewController {
             trendChart.buckets = pts
             trendCoverageLabel.stringValue = ""
             trendCoverageLabel.alphaValue = 0.0
+            trendCoverageLabel.isHidden = true
             return
         }
 
@@ -1488,6 +1521,7 @@ final class MenuPanelController: NSViewController {
         }
         trendCoverageLabel.stringValue = ""
         trendCoverageLabel.alphaValue = 0.0
+        trendCoverageLabel.isHidden = true
     }
 
     private func rebuildMenuModelList(models: [[String: Any]], totalTokens: Int) {
@@ -1890,7 +1924,7 @@ final class MenuPanelController: NSViewController {
             quotaWarningLabel.textColor = accessibleWarningColor()
             quotaWarningLabel.isHidden = false
         } else if let singleNotice = app.singleAccountRefreshNotices[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !singleNotice.isEmpty {
-            quotaWarningLabel.stringValue = singleNotice
+            quotaWarningLabel.stringValue = app.maskSensitiveText(singleNotice)
             quotaWarningLabel.textColor = .secondaryLabelColor
             quotaWarningLabel.isHidden = false
         } else if showHistoricalQuotaFallbackNotice {
@@ -1973,13 +2007,12 @@ final class MenuPanelController: NSViewController {
         applyPrivacyEyeButtonState(quotaPrivacyEyeButton, masked: masked, symbolSize: 12.5, animated: true)
         applyPrivacyEyeButtonState(accountsPrivacyEyeButton, masked: masked, symbolSize: 12.5, animated: true)
         guard isViewLoaded else { return }
-        applyPrivacyFadeTransition(to: [quotaAccountNameLabel, quotaEmailLabel, accountsCardsStack])
+        applyPrivacyFadeTransition(to: [quotaAccountNameLabel, quotaEmailLabel, accountsCardsStack, accountsRemoteSectionStack])
+        let hadQuotaRendered = !renderedQuotaTabKey.isEmpty
         renderedQuotaTabKey = ""
         renderedRemoteJumpFingerprint = ""
         lastMeasuredContentFingerprint = ""
-        syncQuotaTab()
-        syncAccountsTab()
-        syncFromAssistant(updateSize: true)
+        syncFromAssistant(updateSize: true, forceSyncRenderedQuota: hadQuotaRendered)
     }
 
     private func syncAccountsTab() {
@@ -2234,7 +2267,9 @@ final class MenuPanelController: NSViewController {
         documentContainer.frame.size.width = Self.panelWidth
         let activeRoot: NSView = selectedTab == 0 ? usageRoot : (selectedTab == 1 ? quotaRoot : accountsRoot)
         if !debugPortBannerBox.isHidden {
-            debugPortBodyLabel.preferredMaxLayoutWidth = max(1, contentWidth - 20)
+            let btnWidth = ceil(safeRelaunchBtn.fittingSize.width)
+            // 扣除左右 inset(20) + warnIconBox(26) + 两段 spacing(18) + 右侧按钮宽
+            debugPortBodyLabel.preferredMaxLayoutWidth = max(120, contentWidth - 20 - 26 - 18 - btnWidth)
             debugPortBannerBox.frame.size.width = contentWidth
             debugPortBannerBox.layoutSubtreeIfNeeded()
         }

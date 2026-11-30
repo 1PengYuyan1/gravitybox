@@ -206,4 +206,27 @@ test('Phase 1 安全性: restore 预检阶段拦截目标路径符号链接及�
     await rm(temp, { recursive: true, force: true });
   }
 });
+
+test('Antigravity 2.36.0 新增无损缓存 GPUPersistentCache 支持安全扫描、移入废纸篓及原位恢复', async () => {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), 'gravity-maint-gpu-persist-')));
+  const profile = join(temp, 'profile'), trash = join(temp, 'trash');
+  await mkdir(profile); await mkdir(trash);
+  try {
+    await mkdir(join(profile, 'GPUPersistentCache', 'GPUCache'), { recursive: true });
+    await writeFile(join(profile, 'GPUPersistentCache', 'GPUCache', 'shader.bin'), 'gpu-persist-data');
+    const m = new CacheMaintenance(profile, trash, async () => false);
+    const scan = await m.scan();
+    const item = scan.entries.find(e => e.name === 'GPUPersistentCache');
+    assert.ok(item && item.clearable === true && item.category === 'safe' && item.defaultSelected === true && item.bytes > 0);
+    const cleared = await m.clear(scan.token, ['GPUPersistentCache']);
+    assert.equal(cleared.moved, 1);
+    assert.equal(existsSync(join(profile, 'GPUPersistentCache')), false);
+    const history = await m.history();
+    const restored = await m.restore(history[0].id);
+    assert.equal(restored.restored, 1);
+    assert.equal(await readFile(join(profile, 'GPUPersistentCache', 'GPUCache', 'shader.bin'), 'utf8'), 'gpu-persist-data');
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
 });

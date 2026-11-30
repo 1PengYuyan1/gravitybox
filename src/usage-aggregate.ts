@@ -7,13 +7,24 @@ import {
     resolveDatabaseModelFullName,
     type AvailableAccountUsageOption,
     type AvailableEnvironmentUsageOption,
+    type CustomDateRange,
+    type DailyTokenUsage,
     type EnvironmentShareBreakdown,
+    type HourlyTokenUsage,
     type KnownEnvironmentContext,
+    type ModelTokenUsage,
     type TokenUsagePeriod,
     type TokenUsageSummary,
 } from './usage-types.js';
 import { getEffectiveModelAliasKeys } from './model-catalog.js';
-import { normalizeModelId, THINKING_EFFORT_OR_LATEST_SUFFIX_RE } from './model-identity.js';
+import {
+    extractThinkingEffort,
+    normalizeModelId,
+    normalizeThinkingEffort,
+    THINKING_EFFORT_OR_LATEST_SUFFIX_RE,
+    type ThinkingEffortLevel,
+} from './model-identity.js';
+import { computeEventOutputTps, WeightedSpeedTracker, roundOutputTps } from './usage-speed.js';
 import { DEFAULT_API_PRICES, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
 import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
@@ -241,6 +252,7 @@ export interface AggregateOptions {
     ignoreLegacyRates?: boolean;
     dryRunRateLocks?: Map<string, { unit_price: string; usd: number }>;
     cacheKey?: string;
+    customRange?: CustomDateRange;
 }
 export interface LedgerSnapshot {
     revision: number;
@@ -249,9 +261,46 @@ export interface LedgerSnapshot {
     environmentId?: string;
     rateRevision: number;
     snapshotId?: string;
+    customRange?: CustomDateRange;
+    liveFiles?: string[];
 }
 function period(): TokenUsagePeriod {
-    return { totals: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 }, estimated_usd: 0, by_model: [] };
+    return {
+        totals: {
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            total_tokens: 0,
+            request_count: 0,
+            avg_output_tps: null,
+            median_output_tps: null,
+            speed_sample_count: 0,
+            speed_output_tokens: 0,
+            speed_duration_seconds: 0,
+        },
+        estimated_usd: 0,
+        avg_output_tps: null,
+        median_output_tps: null,
+        speed_sample_count: 0,
+        speed_output_tokens: 0,
+        speed_duration_seconds: 0,
+        by_model: [],
+        by_model_effort: [],
+    };
+}
+
+function hydrateIndexedLedgerEvent(event: LedgerEvent): void {
+    const rawModel = event.model;
+    const effort =
+        normalizeThinkingEffort(event.thinking_effort) ??
+        (rawModel ? extractThinkingEffort(rawModel) : undefined);
+    if (effort) {
+        event.thinking_effort = effort;
+    } else if ('thinking_effort' in event && event.thinking_effort !== undefined) {
+        delete event.thinking_effort;
+    }
+    event.model = resolveDatabaseModelFullName(rawModel, null);
 }
 
 interface IndexedLedgerRow {
@@ -375,21 +424,25 @@ function loadOrBuildLedgerIndex(
     const rows: IndexedLedgerRow[] = [];
     for (const row of db.prepare('SELECT e.payload,l.unit_price,l.usd FROM events e LEFT JOIN rate_locks l ON l.event_key=e.event_key LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate()) {
         const event = JSON.parse(String(row.payload)) as LedgerEvent;
-        event.model = resolveDatabaseModelFullName(event.model, null);
+        hydrateIndexedLedgerEvent(event);
         const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
         const evEnv = normalizeEventEnvironment(event);
         const hasRawLock = Boolean(row.unit_price);
         let lockPriceStr: string | null = hasRawLock ? String(row.unit_price) : null;
+        let lockedUsd: number | null = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
         if (!ignoreLegacyRates && !hasRawLock && event.legacy_event_key) {
             const legacyRow = selectLock.get(event.legacy_event_key);
             if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
                 lockPriceStr = String(legacyRow.unit_price);
+                if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
+                    lockedUsd = Number(legacyRow.usd);
+                }
             }
         }
         const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
-        const lockedUsd = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
         rows.push({ event, evEnv, isSynthetic, lockedPrice, lockedUsd, hasRawLock });
     }
+    rows.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
     const next: CachedLedgerIndex = { revision, rateRevision, ignoreLegacyRates, locale, rows };
     aggregateIndexCache.delete(cacheKey);
     while (aggregateIndexCache.size >= MAX_AGGREGATE_INDEX_CACHE_ENTRIES) {
@@ -414,7 +467,9 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
     seven.setDate(seven.getDate() - 6);
     const thirty = new Date(today);
     thirty.setDate(thirty.getDate() - 29);
-    const periods = [period(), period(), period(), period()];
+    const customRange = options.customRange;
+    const periodCount = customRange ? 5 : 4;
+    const periods = Array.from({ length: periodCount }, () => period());
     const periodEnvCounters = periods.map(() => ({
         localTokens: 0,
         sshTokens: 0,
@@ -423,8 +478,25 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         localUsd: 0,
         sshUsd: 0,
     }));
-    const models = periods.map(() => new Map<string, any>());
+    interface AggModelBucket {
+        model: string;
+        thinking_effort?: ThinkingEffortLevel;
+        input_tokens: number;
+        output_tokens: number;
+        cached_tokens: number;
+        cache_write_tokens: number;
+        total_tokens: number;
+        request_count: number;
+        estimated_usd: number;
+        unpriced_tokens: number;
+        speedTracker: WeightedSpeedTracker;
+    }
+    const models = periods.map(() => new Map<string, AggModelBucket>());
+    const effortModels = periods.map(() => new Map<string, AggModelBucket>());
+    const periodSpeedTrackers = periods.map(() => new WeightedSpeedTracker());
     const daily = new Map<string, any>(), hourly = new Map<string, any>();
+    const customDaily = customRange ? new Map<string, DailyTokenUsage>() : null;
+    const customHourly = customRange?.isSingleDay ? new Map<string, HourlyTokenUsage>() : null;
     const accounts = new Map<string, AvailableAccountUsageOption>();
     accounts.set('all', { id: 'all', label: bt('usage.all_accounts'), type: 'all', total_tokens: 0, request_count: 0 });
     for (const account of options.accounts)
@@ -463,6 +535,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         let locked: ApiPricing | null = rowItem.lockedPrice;
         let existingUsd: number | null = rowItem.lockedUsd;
         let hasRawLock = rowItem.hasRawLock;
+        let hasLegacyDryLock = false;
         if (dryRunLocks) {
             const dry = dryRunLocks.get(event.event_key);
             if (dry) {
@@ -473,6 +546,8 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 const legacyDry = dryRunLocks.get(event.legacy_event_key);
                 if (legacyDry) {
                     locked = JSON.parse(legacyDry.unit_price) as ApiPricing;
+                    if (existingUsd === null && legacyDry.usd !== undefined) existingUsd = Number(legacyDry.usd);
+                    hasLegacyDryLock = true;
                 }
             }
         }
@@ -498,7 +573,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         const cost = canReuseLocked && !event.source_id && existingUsd !== null && existingUsd !== undefined
             ? Number(existingUsd)
             : calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, price, cw);
-        if (allowWriteLock && (!hasRawLock || zeroSentinel || lockedMissingCw || existingUsd === null || Number(existingUsd) !== cost)) {
+        if (allowWriteLock && !(dryRunLocks && hasLegacyDryLock && canReuseLocked) && (!hasRawLock || zeroSentinel || lockedMissingCw || existingUsd === null || Number(existingUsd) !== cost)) {
             const { intervals: _intervals, ...compactPrice } = price as any;
             const compactJson = JSON.stringify(compactPrice);
             if (dryRunLocks) {
@@ -528,17 +603,20 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         const list: IndexedLedgerRow[] = [];
         for (const row of db.prepare('SELECT e.payload FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate()) {
             const event = JSON.parse(String(row.payload)) as LedgerEvent;
-            event.model = resolveDatabaseModelFullName(event.model, null);
+            hydrateIndexedLedgerEvent(event);
             const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
             const evEnv = normalizeEventEnvironment(event);
             const dryEntry = event.event_key ? dryRunLocks?.get(event.event_key) : undefined;
             const hasRawLock = Boolean(dryEntry);
             let lockedPrice: ApiPricing | null = dryEntry ? JSON.parse(dryEntry.unit_price) as ApiPricing : null;
+            let lockedUsd = dryEntry && dryEntry.usd !== null && dryEntry.usd !== undefined ? Number(dryEntry.usd) : null;
             if (!lockedPrice && !options.ignoreLegacyRates && event.legacy_event_key) {
                 const lr = dryRunLocks?.get(event.legacy_event_key);
-                if (lr && lr.unit_price) lockedPrice = JSON.parse(lr.unit_price) as ApiPricing;
+                if (lr && lr.unit_price) {
+                    lockedPrice = JSON.parse(lr.unit_price) as ApiPricing;
+                    if (lockedUsd === null && lr.usd !== null && lr.usd !== undefined) lockedUsd = Number(lr.usd);
+                }
             }
-            const lockedUsd = dryEntry && dryEntry.usd !== null && dryEntry.usd !== undefined ? Number(dryEntry.usd) : null;
             list.push({
                 event,
                 evEnv,
@@ -548,6 +626,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 hasRawLock,
             });
         }
+        list.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
         return list;
     };
 
@@ -616,17 +695,58 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             if (!matchesEnv)
                 continue;
 
+            const addToModelMap = (
+                map: Map<string, AggModelBucket>,
+                bucketKey: string,
+                thinkingEffort?: ThinkingEffortLevel
+            ) => {
+                let bucket = map.get(bucketKey);
+                if (!bucket) {
+                    bucket = {
+                        model: event.model,
+                        ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                        total_tokens: 0,
+                        request_count: 0,
+                        estimated_usd: 0,
+                        unpriced_tokens: 0,
+                        speedTracker: new WeightedSpeedTracker(),
+                    };
+                    map.set(bucketKey, bucket);
+                }
+                for (const key of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
+                    bucket[key] += event[key] ?? 0;
+                bucket.request_count++;
+                bucket.estimated_usd += cost ?? 0;
+                if (cost === null)
+                    bucket.unpriced_tokens += event.total_tokens;
+                bucket.speedTracker.add(event);
+            };
+            const inCustomRange = Boolean(
+                customRange &&
+                event.timestamp_seconds > 0 &&
+                event.timestamp_seconds >= customRange.startSec &&
+                event.timestamp_seconds < customRange.endExclusiveSec
+            );
             const tomorrowStartSeconds = tomorrow.getTime() / 1000;
-            const flags = [event.timestamp_seconds >= today.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
+            const flags = [
+                event.timestamp_seconds >= today.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
                 event.timestamp_seconds >= seven.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
-                event.timestamp_seconds >= thirty.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds, true];
-            for (let index = 0; index < 4; index++)
+                event.timestamp_seconds >= thirty.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
+                true,
+                ...(customRange ? [inCustomRange] : []),
+            ];
+            for (let index = 0; index < periodCount; index++)
                 if (flags[index]) {
                     const result = periods[index]!;
                     for (const key of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
                         result.totals[key] = (result.totals[key] ?? 0) + (event[key] ?? 0);
                     result.totals.request_count++;
                     result.estimated_usd += cost ?? 0;
+                    periodSpeedTrackers[index]!.add(event);
                     const envBucket = periodEnvCounters[index]!;
                     if (evEnv.kind === 'ssh') {
                         envBucket.sshTokens += event.total_tokens;
@@ -637,34 +757,36 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                         envBucket.localRequests += 1;
                         envBucket.localUsd += cost ?? 0;
                     }
-                    const model = models[index]!.get(event.model) ?? { model: event.model, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0, estimated_usd: 0, unpriced_tokens: 0 };
-                    for (const key of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
-                        model[key] += event[key] ?? 0;
-                    model.request_count++;
-                    model.estimated_usd += cost ?? 0;
-                    if (cost === null)
-                        model.unpriced_tokens += event.total_tokens;
-                    models[index]!.set(event.model, model);
+                    addToModelMap(models[index]!, event.model);
+                    const effort = event.thinking_effort;
+                    addToModelMap(effortModels[index]!, `${event.model}\0${effort ?? ''}`, effort);
                 }
             if (event.timestamp_seconds <= 0) {
                 unknownCount++;
                 unknownTokens += event.total_tokens;
                 continue;
             }
+            const addTrend = (map: Map<string, any>, key: string, attribute: string) => {
+                const value = map.get(key) ?? { [attribute]: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 };
+                for (const column of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
+                    value[column] += event[column] ?? 0;
+                value.request_count++;
+                map.set(key, value);
+            };
+            const eventDate = new Date(event.timestamp_seconds * 1000);
+            const eventDay = formatLocalDate(eventDate);
+            if (inCustomRange && customDaily) {
+                addTrend(customDaily, eventDay, 'date');
+                if (customHourly) {
+                    addTrend(customHourly, `${eventDay} ${String(eventDate.getHours()).padStart(2, '0')}:00`, 'hour');
+                }
+            }
             // 次日零点之后的轻微未来时钟偏移事件仍保留在 all_time 中，但不写入 daily_trends，防止 7/30 天趋势切片右移一天
             if (event.timestamp_seconds < tomorrowStartSeconds) {
                 if (event.timestamp_seconds < minPositiveTs) minPositiveTs = event.timestamp_seconds;
-                const date = new Date(event.timestamp_seconds * 1000), day = formatLocalDate(date);
-                const addTrend = (map: Map<string, any>, key: string, attribute: string) => {
-                    const value = map.get(key) ?? { [attribute]: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 };
-                    for (const column of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
-                        value[column] += event[column] ?? 0;
-                    value.request_count++;
-                    map.set(key, value);
-                };
-                addTrend(daily, day, 'date');
+                addTrend(daily, eventDay, 'date');
                 if (flags[0])
-                    addTrend(hourly, `${day} ${String(date.getHours()).padStart(2, '0')}:00`, 'hour');
+                    addTrend(hourly, `${eventDay} ${String(eventDate.getHours()).padStart(2, '0')}:00`, 'hour');
             }
         }
         if (writeTxOpened) {
@@ -705,17 +827,17 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         receiptSyncTimes
     );
 
-    for (let index = 0; index < 4; index++) {
-        const result = periods[index]!;
-        const envCounter = periodEnvCounters[index]!;
-        result.by_model = [...models[index]!.values()].map(model => {
+    const finalizeModelMap = (map: Map<string, AggModelBucket>): ModelTokenUsage[] =>
+        [...map.values()].map(({ speedTracker, thinking_effort, ...model }) => {
             const isPriced = model.unpriced_tokens === 0;
             const isPartial = model.unpriced_tokens > 0 && model.unpriced_tokens < model.total_tokens;
             const matchedPricingKey = matchPricingKeys(model.model, extraPriceKeys);
             const entry = options.prices[model.model] ?? options.prices[matchedPricingKey];
             const price = resolvePricingForTimestamp(entry, now, model.model);
+            const speed = speedTracker.summary();
             return {
                 ...model,
+                ...(thinking_effort ? { thinking_effort } : {}),
                 estimated_usd: Math.round(model.estimated_usd * 1e8) / 1e8,
                 priced: isPriced,
                 ...(isPartial ? { partiallyPriced: true } : {}),
@@ -724,8 +846,34 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                     pricingStatus: price ? priceStatus(price, now * 1000) : 'historical',
                     pricingProvenance: price?.provenance ?? null,
                 } : {}),
+                avg_output_tps: speed.avg_output_tps,
+                median_output_tps: speed.median_output_tps,
+                speed_sample_count: speed.speed_sample_count,
+                speed_output_tokens: speed.speed_output_tokens,
+                speed_duration_seconds: speed.speed_duration_seconds,
             };
-        }).sort((a, b) => b.total_tokens - a.total_tokens);
+        }).sort((a, b) =>
+            b.total_tokens - a.total_tokens ||
+            a.model.localeCompare(b.model) ||
+            (a.thinking_effort ?? '').localeCompare(b.thinking_effort ?? '')
+        );
+
+    for (let index = 0; index < periodCount; index++) {
+        const result = periods[index]!;
+        const envCounter = periodEnvCounters[index]!;
+        const periodSpeed = periodSpeedTrackers[index]!.summary();
+        result.totals.avg_output_tps = periodSpeed.avg_output_tps;
+        result.totals.median_output_tps = periodSpeed.median_output_tps;
+        result.totals.speed_sample_count = periodSpeed.speed_sample_count;
+        result.totals.speed_output_tokens = periodSpeed.speed_output_tokens;
+        result.totals.speed_duration_seconds = periodSpeed.speed_duration_seconds;
+        result.avg_output_tps = periodSpeed.avg_output_tps;
+        result.median_output_tps = periodSpeed.median_output_tps;
+        result.speed_sample_count = periodSpeed.speed_sample_count;
+        result.speed_output_tokens = periodSpeed.speed_output_tokens;
+        result.speed_duration_seconds = periodSpeed.speed_duration_seconds;
+        result.by_model = finalizeModelMap(models[index]!);
+        result.by_model_effort = finalizeModelMap(effortModels[index]!);
         result.priced_models = result.by_model.filter(model => model.priced).length;
         result.unpriced_models = result.by_model.length - result.priced_models;
         result.estimated_usd = Math.round(result.estimated_usd * 1e8) / 1e8;
@@ -753,18 +901,46 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         if (!daily.has(key))
             daily.set(key, { date: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
     }
+    if (customRange && customDaily && customRange.dayCount <= 366) {
+        const [sy, sm, sd] = customRange.startDate.split('-').map(Number);
+        const cur = new Date(sy!, sm! - 1, sd!, 0, 0, 0, 0);
+        for (let i = 0; i < customRange.dayCount; i++) {
+            const key = formatLocalDate(cur);
+            if (!customDaily.has(key)) {
+                customDaily.set(key, { date: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
+            }
+            cur.setDate(cur.getDate() + 1);
+        }
+    }
     const accountId = selectedAccountId;
-    const snapshot: LedgerSnapshot = { revision, generatedAt: now, accountId, environmentId: selectedEnvId, rateRevision };
+    const snapshot: LedgerSnapshot = {
+        revision,
+        generatedAt: now,
+        accountId,
+        environmentId: selectedEnvId,
+        rateRevision,
+        ...(customRange ? { customRange } : {}),
+        ...(liveFileSet && liveFileSet.size > 0 ? { liveFiles: [...liveFileSet].sort() } : {}),
+    };
+    const tzOffset = today.getTimezoneOffset();
+    const customHashPart = customRange ? [`custom:${customRange.startDate}:${customRange.endDate}`] : [];
     const hashInput = selectedEnvId === 'all'
-        ? [revision, accountId, formatLocalDate(today), options.prices]
-        : [revision, accountId, selectedEnvId, formatLocalDate(today), options.prices];
+        ? [revision, rateRevision, accountId, formatLocalDate(today), tzOffset, options.prices, ...customHashPart]
+        : [revision, rateRevision, accountId, selectedEnvId, formatLocalDate(today), tzOffset, options.prices, ...customHashPart];
     const hash = createHash('sha256').update(JSON.stringify(hashInput)).digest('hex').slice(0, 20);
     snapshot.snapshotId = hash;
     if (!dryRunLocks) {
         db.prepare('INSERT INTO snapshot_pins VALUES(?,?,?) ON CONFLICT(snapshot_id) DO UPDATE SET expires=excluded.expires').run(hash, revision, Date.now() + 600000);
     }
     const receipts = db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(l.usd),0) AS usd FROM rate_locks l LEFT JOIN events e ON e.event_key=l.event_key LEFT JOIN event_aliases a ON a.legacy_key=l.event_key WHERE e.event_key IS NULL AND a.legacy_key IS NULL').get();
-    return { unattributed_requests: unattributedRequests, unattributed_tokens: unattributedTokens, historical_amount_receipts: { unmatchedCount: Number(receipts?.count ?? 0), unmatchedUsd: Number(receipts?.usd ?? 0) }, today: periods[0]!, last_7_days: periods[1]!, last_30_days: periods[2]!, all_time: periods[3]!, daily_trends: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)), today_hourly: [...hourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)),
+    return { unattributed_requests: unattributedRequests, unattributed_tokens: unattributedTokens, historical_amount_receipts: { unmatchedCount: Number(receipts?.count ?? 0), unmatchedUsd: Number(receipts?.usd ?? 0) }, today: periods[0]!, last_7_days: periods[1]!, last_30_days: periods[2]!, all_time: periods[3]!,
+        ...(customRange ? {
+            custom: periods[4]!,
+            custom_range: customRange,
+            custom_daily_trends: customDaily ? [...customDaily.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
+            ...(customRange.isSingleDay && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
+        } : {}),
+        daily_trends: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)), today_hourly: [...hourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)),
         available_accounts: [...accounts.values()], selected_account_id: accountId,
         available_environments: availableEnvironments, selected_environment_id: selectedEnvId,
         environment_breakdown: periods[3]!.environment_breakdown,
@@ -773,16 +949,51 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         databases_scanned: 0, generations_scanned: 0, skipped_large_records: 0, generated_at: now, snapshot_id: hash,
         availability: unknownCount ? 'partial' : 'complete', ledger_snapshot: snapshot, healed_unpriced_count: healedUnpricedCount };
 }
-export function createModelQueryMatcher(rawQuery: string): (candidate: string) => boolean {
-    const qLower = rawQuery.trim().toLowerCase();
+function parseModelQueryEffort(rawQuery: string): {
+    qLower: string;
+    qNorm: string;
+    qCleanNorm: string;
+    standaloneEffort?: ThinkingEffortLevel;
+    explicitEffort?: ThinkingEffortLevel;
+} {
+    const qTrim = rawQuery.trim();
+    const qLower = qTrim.toLowerCase();
     const qNorm = qLower ? normalizeModelId(rawQuery) : '';
     const qCleanNorm = qNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
-    return (candidate: string): boolean => {
+    const standaloneEffort = qTrim ? normalizeThinkingEffort(qTrim) : undefined;
+    const explicitEffort = !standaloneEffort && qTrim ? extractThinkingEffort(qTrim) : undefined;
+    return { qLower, qNorm, qCleanNorm, standaloneEffort, explicitEffort };
+}
+
+export function createModelQueryMatcher(rawQuery: string): (candidate: string, candidateEffort?: string | null) => boolean {
+    const { qLower, qNorm, qCleanNorm, standaloneEffort, explicitEffort } = parseModelQueryEffort(rawQuery);
+    return (candidate: string, candidateEffort?: string | null): boolean => {
         if (!qLower) return true;
         const candLower = candidate.toLowerCase();
         const resolvedLower = resolveDatabaseModelFullName(candidate, null).toLowerCase();
         const candNorm = normalizeModelId(candidate);
         const resolvedNorm = normalizeModelId(resolvedLower);
+        const candEffort = normalizeThinkingEffort(candidateEffort) ?? extractThinkingEffort(candidate);
+
+        if (standaloneEffort) {
+            if (candEffort === standaloneEffort) return true;
+            return candLower.includes(qLower) || resolvedLower.includes(qLower);
+        }
+
+        if (explicitEffort) {
+            if (candEffort !== explicitEffort) return false;
+            const candBaseNorm = candNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
+            const resolvedBaseNorm = resolvedNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
+            const baseTarget = qCleanNorm || qNorm;
+            if (!baseTarget) return true;
+            return (
+                candBaseNorm.includes(baseTarget) ||
+                resolvedBaseNorm.includes(baseTarget) ||
+                candNorm.includes(qNorm) ||
+                resolvedNorm.includes(qNorm)
+            );
+        }
+
         if (candLower.includes(qLower) || resolvedLower.includes(qLower)) return true;
         if (qNorm && (candNorm.includes(qNorm) || resolvedNorm.includes(qNorm))) return true;
         if (qCleanNorm && (candNorm.includes(qCleanNorm) || resolvedNorm.includes(qCleanNorm))) return true;
@@ -799,6 +1010,8 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     targetEmail?: string;
     accountId?: string;
     environmentId?: string;
+    customRange?: CustomDateRange;
+    liveFiles?: string[];
 }) {
     const { snapshot } = options;
     if (!snapshot.snapshotId || !db.prepare('SELECT 1 AS pinned FROM snapshot_pins WHERE snapshot_id=? AND expires>=?').get(snapshot.snapshotId, Date.now()))
@@ -806,6 +1019,10 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     db.prepare('UPDATE snapshot_pins SET expires=? WHERE snapshot_id=?').run(Date.now() + 600000, snapshot.snapshotId);
     if (db.prepare('SELECT 1 AS changed FROM rate_changes WHERE version>? AND min_event_seq<=? LIMIT 1').get(snapshot.rateRevision, snapshot.revision))
         throw Error(bt('usage.err.rates_changed_reexport'));
+    const effectiveCustomRange = options.period === 'custom' ? (options.customRange ?? snapshot.customRange) : undefined;
+    if (options.period === 'custom' && !effectiveCustomRange) {
+        throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
+    }
     const snapshotAccId = snapshot.accountId && snapshot.accountId.trim() ? snapshot.accountId.trim() : 'all';
     const requestedAccId = options.accountId && options.accountId.trim() ? options.accountId.trim() : undefined;
     if (snapshotAccId !== 'all' && requestedAccId && requestedAccId !== snapshotAccId) {
@@ -827,40 +1044,73 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     const end = new Date(snapshot.generatedAt * 1000);
     end.setHours(24, 0, 0, 0);
     const rawQuery = options.query ?? '';
-    const qLower = rawQuery.trim().toLowerCase();
-    const qNorm = qLower ? normalizeModelId(rawQuery) : '';
-    const qCleanNorm = qNorm.replace(THINKING_EFFORT_OR_LATEST_SUFFIX_RE, '');
+    const { qLower, qCleanNorm, standaloneEffort, explicitEffort } = parseModelQueryEffort(rawQuery);
     const modelMatchesQuery = createModelQueryMatcher(rawQuery);
     const aliasMatchSet = new Set<string>();
+    const exactModelEffortPairs: Array<{ modelLower: string; effortLower: string }> = [];
+    const exactPairSeen = new Set<string>();
+    const requiresExactEffortPairs = Boolean(explicitEffort || standaloneEffort);
     if (qLower) {
-        for (const candidate of [...getEffectiveModelAliasKeys(), ...Object.keys(DEFAULT_API_PRICES)]) {
-            if (modelMatchesQuery(candidate)) {
-                aliasMatchSet.add(candidate.toLowerCase());
-                aliasMatchSet.add(resolveDatabaseModelFullName(candidate, null).toLowerCase());
-                const norm = normalizeModelId(candidate);
-                if (norm) aliasMatchSet.add(norm);
+        if (!requiresExactEffortPairs) {
+            for (const candidate of [...getEffectiveModelAliasKeys(), ...Object.keys(DEFAULT_API_PRICES)]) {
+                if (modelMatchesQuery(candidate)) {
+                    aliasMatchSet.add(candidate.toLowerCase());
+                    aliasMatchSet.add(resolveDatabaseModelFullName(candidate, null).toLowerCase());
+                    const norm = normalizeModelId(candidate);
+                    if (norm) aliasMatchSet.add(norm);
+                }
+            }
+            if (modelMatchesQuery('未知模型') || modelMatchesQuery('Unknown Model')) {
+                aliasMatchSet.add('未知模型');
+                aliasMatchSet.add('unknown model');
             }
         }
-        if (modelMatchesQuery('未知模型') || modelMatchesQuery('Unknown Model')) {
-            aliasMatchSet.add('未知模型');
-            aliasMatchSet.add('unknown model');
-        }
-        for (const row of db.prepare("SELECT DISTINCT json_extract(payload,'$.model') AS m FROM event_revisions WHERE seq<=?").all(snapshot.revision)) {
-            if (typeof row.m === 'string' && row.m && modelMatchesQuery(row.m)) {
+        for (const row of db.prepare("SELECT DISTINCT json_extract(payload,'$.model') AS m, COALESCE(json_extract(payload,'$.thinking_effort'), '') AS eff FROM event_revisions WHERE seq<=?").all(snapshot.revision)) {
+            if (typeof row.m !== 'string' || !row.m) continue;
+            const rawEff = typeof row.eff === 'string' ? row.eff : '';
+            if (!modelMatchesQuery(row.m, rawEff || undefined)) continue;
+            if (requiresExactEffortPairs) {
+                const pairKey = `${row.m.toLowerCase()}\0${rawEff.toLowerCase()}`;
+                if (!exactPairSeen.has(pairKey) && exactModelEffortPairs.length < 500) {
+                    exactPairSeen.add(pairKey);
+                    exactModelEffortPairs.push({ modelLower: row.m.toLowerCase(), effortLower: rawEff.toLowerCase() });
+                }
+            } else if (aliasMatchSet.size < 500) {
                 aliasMatchSet.add(row.m.toLowerCase());
-                if (aliasMatchSet.size >= 500) break;
             }
         }
     }
     const aliasMatches = [...aliasMatchSet];
     const likePatterns = ['%' + rawQuery.replace(/[\\%_]/g, '\\$&') + '%'];
-    if (qCleanNorm && qCleanNorm !== qLower) {
+    if (!requiresExactEffortPairs && qCleanNorm && qCleanNorm !== qLower) {
         likePatterns.push('%' + qCleanNorm.replace(/[\\%_]/g, '\\$&') + '%');
     }
     const likeClauses = likePatterns.map(() => "json_extract(r.payload,'$.model') LIKE ? ESCAPE '\\'").join(' OR ');
-    const modelClause = aliasMatches.length > 0
-        ? `(${likeClauses} OR lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')}))`
-        : `(${likeClauses})`;
+    let modelClause: string;
+    const modelClauseParams: Array<string | number> = [];
+    if (requiresExactEffortPairs) {
+        if (exactModelEffortPairs.length === 0) {
+            modelClause = '1=0';
+        } else {
+            modelClause = `(${exactModelEffortPairs.map(() => "(lower(json_extract(r.payload,'$.model'))=? AND lower(COALESCE(json_extract(r.payload,'$.thinking_effort'),''))=?)").join(' OR ')})`;
+            for (const pair of exactModelEffortPairs) {
+                modelClauseParams.push(pair.modelLower, pair.effortLower);
+            }
+        }
+    } else {
+        const parts = [likeClauses];
+        modelClauseParams.push(...likePatterns);
+        if (aliasMatches.length > 0) {
+            parts.push(`lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')})`);
+            modelClauseParams.push(...aliasMatches);
+        }
+        modelClause = `(${parts.join(' OR ')})`;
+    }
+    const effectiveLiveFiles = [...new Set(
+        (options.liveFiles ?? snapshot.liveFiles ?? []).filter(
+            (f): f is string => typeof f === 'string' && f.trim().length > 0
+        )
+    )];
     const conditions = [
         'r.seq<=?',
         'NOT EXISTS(SELECT 1 FROM event_revisions n WHERE n.event_key=r.event_key AND n.seq>r.seq AND n.seq<=?)',
@@ -871,10 +1121,18 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     const params: Array<string | number> = [
         snapshot.revision,
         snapshot.revision,
-        ...likePatterns,
-        ...aliasMatches,
+        ...modelClauseParams,
     ];
-    if (options.period !== 'all') {
+    if (effectiveLiveFiles.length > 0) {
+        conditions.push(
+            `(NULLIF(COALESCE(json_extract(r.payload,'$.source_id'),''),'') IS NOT NULL OR COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN (${effectiveLiveFiles.map(() => '?').join(',')}))`
+        );
+        params.push(...effectiveLiveFiles);
+    }
+    if (options.period === 'custom' && effectiveCustomRange) {
+        conditions.push('r.timestamp>0 AND r.timestamp>=? AND r.timestamp<?');
+        params.push(effectiveCustomRange.startSec, effectiveCustomRange.endExclusiveSec);
+    } else if (options.period !== 'all') {
         conditions.push('r.timestamp>=? AND r.timestamp<?');
         params.push(start.getTime() / 1000, end.getTime() / 1000);
     }
@@ -896,12 +1154,42 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     }
     const where = conditions.join(' AND ');
     const total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_revisions r WHERE ${where}`).get(...params)?.count);
-    const rows = db.prepare(`SELECT r.payload,l.unit_price FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset).map(row => {
+    const selectLegacyLock = db.prepare('SELECT unit_price, usd FROM rate_locks WHERE event_key=?');
+    const rows = db.prepare(`SELECT r.payload,l.unit_price,l.usd FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset).map(row => {
         const event = JSON.parse(String(row.payload)) as LedgerEvent;
-        event.model = resolveDatabaseModelFullName(event.model, null);
-        const price = row.unit_price ? JSON.parse(String(row.unit_price)) as ApiPricing : null;
-        const cost = event.timestamp_seconds > 0 ? calculateLockedEventUsd(event, price) : null;
+        const rawModel = event.model;
+        const thinkingEffort =
+            normalizeThinkingEffort(event.thinking_effort) ??
+            (rawModel ? extractThinkingEffort(rawModel) : undefined);
+        event.model = resolveDatabaseModelFullName(rawModel, null);
+        let price = row.unit_price ? JSON.parse(String(row.unit_price)) as ApiPricing : null;
+        let existingUsd = row.usd !== null && row.usd !== undefined && Number.isFinite(Number(row.usd)) ? Number(row.usd) : null;
+        if (!price && event.legacy_event_key) {
+            const leg = selectLegacyLock.get(event.legacy_event_key) as { unit_price?: string; usd?: number } | undefined;
+            if (leg?.unit_price) {
+                price = JSON.parse(String(leg.unit_price)) as ApiPricing;
+                if (existingUsd === null && leg.usd !== null && leg.usd !== undefined && Number.isFinite(Number(leg.usd))) {
+                    existingUsd = Number(leg.usd);
+                }
+            }
+        }
+        const cw = event.cache_write_tokens ?? 0;
+        const lockedMissingCw = Boolean(
+            price &&
+            cw > 0 &&
+            (() => {
+                const eff = resolveContextTierPricing(price, event.input_tokens + event.cached_tokens + cw);
+                return !Number.isFinite(eff.cacheWrite) || eff.cacheWrite! < 0;
+            })()
+        );
+        const cost = event.timestamp_seconds > 0
+            ? (!event.source_id && existingUsd !== null && price && !isUnpricedZeroSentinel(price) && !lockedMissingCw
+                ? existingUsd
+                : calculateLockedEventUsd(event, price))
+            : null;
         const env = normalizeEventEnvironment(event);
+        const outputTpsRaw = computeEventOutputTps(event);
+        const outputTps = outputTpsRaw !== null ? roundOutputTps(outputTpsRaw) : null;
         const {
             event_key: _key,
             source_id: _source,
@@ -909,10 +1197,13 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             db_file: _dbFile,
             trajectory_id: _traj,
             execution: _exec,
+            thinking_effort: _rawEffort,
             ...publicEvent
         } = event;
         return {
             ...publicEvent,
+            ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
+            ...(outputTps !== null ? { output_tps: outputTps } : {}),
             environment_kind: env.kind,
             environment_id: env.id,
             environment_label: env.label,

@@ -8,6 +8,7 @@ export function safeRoute(value:unknown):string {
   if(value==='/fixture')return value;
   if(/^\/customizations(?:\/installed)?$/.test(value))return value;
   if(/^\/settings(?:\/[a-z-]+)?$/.test(value)||value==='/settings-standalone')return '/settings';
+  if(/^\/feeds(?:\/.*)?$/.test(value))return '/feeds';
   return ['/','/history','/sidecars','/automations'].includes(value)?value:'/other';
 }
 export function scopedKey(key:string,kind:string,route:string){return `@ui:${safeRoute(route)}|${UI_KINDS.has(kind)?kind:'label'}|${key}`;}
@@ -15,7 +16,7 @@ export function decodeScopedKey(value:string){const match=value.match(/^@ui:([^|
 export function pendingIdentity(item:PendingItem){return item.translationKey??item.key;}
 
 export function describeContext(scope:{route:string;kind:string}){
-  const routeKeys:Record<string,string>={'/':'candidate.route.home','/settings':'candidate.route.settings','/history':'candidate.route.history','/customizations':'candidate.route.customizations','/customizations/installed':'candidate.route.installed','/sidecars':'candidate.route.automations','/automations':'candidate.route.automations','/other':'candidate.route.other','/fixture':'candidate.route.fixture'};
+  const routeKeys:Record<string,string>={'/':'candidate.route.home','/settings':'candidate.route.settings','/history':'candidate.route.history','/customizations':'candidate.route.customizations','/customizations/installed':'candidate.route.installed','/sidecars':'candidate.route.automations','/automations':'candidate.route.automations','/feeds':'candidate.route.feeds','/other':'candidate.route.other','/fixture':'candidate.route.fixture'};
   const kindKeys:Record<string,string>={button:'candidate.kind.button',heading:'candidate.kind.heading',tooltip:'candidate.kind.tooltip',placeholder:'candidate.kind.placeholder',menuitem:'candidate.kind.menuitem',tab:'candidate.kind.tab',label:'candidate.kind.label',description:'candidate.kind.description',attribute:'candidate.kind.attribute',option:'candidate.kind.option',toast:'candidate.kind.toast',template:'candidate.kind.template'};
   return `${bt(routeKeys[scope.route]??'candidate.route.default')} · ${bt(kindKeys[scope.kind]??'candidate.kind.default')}`;
 }

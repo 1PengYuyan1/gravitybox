@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import {
+  WIN_RELEASE_BUILD_META_REL,
   sourceDigest,
   windowsSourceDigest,
   includeDictionaryPath,
@@ -14,11 +15,115 @@ import {
   verifySha256Sidecar,
   fileSha256,
 } from './release-integrity.mjs';
-import { buildInfoPayload, describeValidationScope, resolvePackagingScope } from './release-scope.mjs';
+import { VALIDATION_SCOPE_ALL, buildInfoPayload, describeValidationScope, resolvePackagingScope } from './release-scope.mjs';
 import { scanDirectoryForPrivacy } from './check-privacy.mjs';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
+
+export { WIN_RELEASE_BUILD_META_REL };
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/** Records the release binary hashes bound to the exact windowsSourceDigest used to build them. */
+export async function writeWinReleaseBuildMeta({
+  projectRoot = root,
+  windowsDigest,
+  winHelperBin,
+  winDesktopBin,
+}) {
+  if (!SHA256_HEX_RE.test(String(windowsDigest ?? ''))) {
+    throw new Error('写入 Windows 构建记录失败：缺少有效的 windowsDigest');
+  }
+  const [winHelperSha256, desktopBinarySha256] = await Promise.all([
+    fileSha256(winHelperBin),
+    fileSha256(winDesktopBin),
+  ]);
+  const metaPath = join(projectRoot, WIN_RELEASE_BUILD_META_REL);
+  await mkdir(dirname(metaPath), { recursive: true });
+  const payload = {
+    windowsDigest,
+    winHelperSha256,
+    desktopBinarySha256,
+    at: new Date().toISOString(),
+  };
+  await writeFile(metaPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  return payload;
+}
+
+/**
+ * Fail-closed verification for `--skip-build`: refuses to mark a package `verified: true` unless
+ * both release `.exe` binaries match `.cache/win-release-build.meta.json` bound to the current
+ * `windowsSourceDigest` (and any non-null hashes recorded in `verification`).
+ */
+export async function verifyWinSkipBuildBinaries({
+  projectRoot = root,
+  currentWindowsDigest,
+  winHelperBin,
+  winDesktopBin,
+  verification = null,
+}) {
+  if (!existsSync(winHelperBin)) {
+    throw new Error(`--skip-build 缺少 Win32 Helper 产物：${winHelperBin}`);
+  }
+  if (!existsSync(winDesktopBin)) {
+    throw new Error(`--skip-build 缺少 Windows 桌面端产物：${winDesktopBin}`);
+  }
+  const metaPath = join(projectRoot, WIN_RELEASE_BUILD_META_REL);
+  if (!existsSync(metaPath)) {
+    throw new Error(
+      `--skip-build 缺少 ${WIN_RELEASE_BUILD_META_REL} 校验记录，无法确认 release 二进制与当前源码匹配，拒绝标记 verified: true；请移除 --skip-build 重新编译`
+    );
+  }
+  let meta;
+  try {
+    meta = JSON.parse(await readFile(metaPath, 'utf8'));
+  } catch (error) {
+    throw new Error(`--skip-build 无法解析 ${WIN_RELEASE_BUILD_META_REL}：${error?.message ?? error}`);
+  }
+  if (
+    !meta ||
+    meta.windowsDigest !== currentWindowsDigest ||
+    !SHA256_HEX_RE.test(String(meta.winHelperSha256 ?? '')) ||
+    !SHA256_HEX_RE.test(String(meta.desktopBinarySha256 ?? ''))
+  ) {
+    throw new Error(
+      '--skip-build 拒绝复用陈旧二进制：构建记录 windowsDigest 与当前源码指纹不一致，禁止标记 verified: true；请移除 --skip-build 重新编译'
+    );
+  }
+  const [actualWinHelperSha256, actualDesktopSha256] = await Promise.all([
+    fileSha256(winHelperBin),
+    fileSha256(winDesktopBin),
+  ]);
+  if (
+    actualWinHelperSha256 !== meta.winHelperSha256 ||
+    actualDesktopSha256 !== meta.desktopBinarySha256
+  ) {
+    throw new Error(
+      '--skip-build 二进制哈希与构建记录不符，拒绝标记 verified: true；请移除 --skip-build 重新编译'
+    );
+  }
+  if (
+    verification?.winHelperSha256 &&
+    actualWinHelperSha256 !== verification.winHelperSha256
+  ) {
+    throw new Error(
+      '--skip-build Win32 Helper 哈希与 .cache/verified-release.json 记录不符，拒绝标记 verified: true'
+    );
+  }
+  if (
+    verification?.desktopBinarySha256 &&
+    actualDesktopSha256 !== verification.desktopBinarySha256
+  ) {
+    throw new Error(
+      '--skip-build Windows 桌面端二进制哈希与 .cache/verified-release.json 记录不符，拒绝标记 verified: true'
+    );
+  }
+  return {
+    winHelperSha256: actualWinHelperSha256,
+    desktopBinarySha256: actualDesktopSha256,
+    meta,
+  };
+}
 
 /** Filters Finder/Explorer metadata and asset attribution manifests out of packaged resources. */
 export function includePackagedWinAssetPath(relativePath) {
@@ -222,7 +327,7 @@ async function main() {
       artifacts: null,
     };
     scope = {
-      mode: 'full',
+      mode: VALIDATION_SCOPE_ALL,
       targetAppVersions: supportedVersions,
       historicalUnverified: [],
     };
@@ -250,34 +355,55 @@ async function main() {
   const winAppCargo = join(winAppDir, 'src-tauri', 'Cargo.toml');
   const winDesktopBin = join(winAppDir, 'src-tauri', 'target', 'release', 'gravitybox-desktop.exe');
 
-  if (!skipBuild || !existsSync(winHelperBin)) {
-    process.stdout.write('[package-win] 构建 gravitybox-win-helper.exe (release)...\n');
-    await run('cargo', ['build', '--release'], {
-      cwd: dirname(winHelperManifest),
-      maxBuffer: 16e6,
-      windowsHide: true,
+  if (skipBuild && !skipVerifyStamp) {
+    await verifyWinSkipBuildBinaries({
+      projectRoot: root,
+      currentWindowsDigest,
+      winHelperBin,
+      winDesktopBin,
+      verification,
     });
-  }
-  if (!existsSync(winHelperBin)) {
-    throw new Error(`缺少 Win32 Helper 产物：${winHelperBin}`);
-  }
+  } else {
+    let builtAny = false;
+    if (!skipBuild || !existsSync(winHelperBin)) {
+      process.stdout.write('[package-win] 构建 gravitybox-win-helper.exe (release)...\n');
+      await run('cargo', ['build', '--release'], {
+        cwd: dirname(winHelperManifest),
+        maxBuffer: 16e6,
+        windowsHide: true,
+      });
+      builtAny = true;
+    }
+    if (!existsSync(winHelperBin)) {
+      throw new Error(`缺少 Win32 Helper 产物：${winHelperBin}`);
+    }
 
-  if (!skipBuild || !existsSync(winDesktopBin)) {
-    process.stdout.write('[package-win] 构建 Windows 桌面端前端与 Tauri release 二进制...\n');
-    const feBuild = npmExecSpec(['run', 'build']);
-    await run(feBuild.binary, feBuild.args, {
-      cwd: winAppDir,
-      maxBuffer: 16e6,
-      windowsHide: true,
-    });
-    await run('cargo', ['build', '--release', '--manifest-path', winAppCargo], {
-      cwd: winAppDir,
-      maxBuffer: 16e6,
-      windowsHide: true,
-    });
-  }
-  if (!existsSync(winDesktopBin)) {
-    throw new Error(`缺少 Windows 桌面端产物：${winDesktopBin}`);
+    if (!skipBuild || !existsSync(winDesktopBin)) {
+      process.stdout.write('[package-win] 构建 Windows 桌面端前端与 Tauri release 二进制...\n');
+      const feBuild = npmExecSpec(['run', 'build']);
+      await run(feBuild.binary, feBuild.args, {
+        cwd: winAppDir,
+        maxBuffer: 16e6,
+        windowsHide: true,
+      });
+      await run('cargo', ['build', '--release', '--manifest-path', winAppCargo], {
+        cwd: winAppDir,
+        maxBuffer: 16e6,
+        windowsHide: true,
+      });
+      builtAny = true;
+    }
+    if (!existsSync(winDesktopBin)) {
+      throw new Error(`缺少 Windows 桌面端产物：${winDesktopBin}`);
+    }
+    if (!skipBuild && builtAny) {
+      await writeWinReleaseBuildMeta({
+        projectRoot: root,
+        windowsDigest: currentWindowsDigest,
+        winHelperBin,
+        winDesktopBin,
+      });
+    }
   }
 
   const { outputDir, stageDir, appDir, resourcesDir, zipPath, installerPath } = resolveWindowsPackagePaths({

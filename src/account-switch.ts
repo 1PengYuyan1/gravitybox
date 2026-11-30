@@ -1,6 +1,7 @@
 import { type ApplicationChannel, type ApplicationTarget, applicationTarget } from './application-target.js';
 import { sampleAntigravityProcesses, type AntigravityProcessClassification } from './antigravity-processes.js';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { readFile, mkdir, lstat, unlink, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
@@ -100,6 +101,7 @@ interface DatabaseTransactionBackend {
 // stdin, so neither tokens nor database values appear in command arguments or diagnostics.
 class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
   private child;
+  private readonly stdoutDecoder = new StringDecoder('utf8');
   private output = '';
   private pending?: { marker: string; resolve: (s: string) => void; reject: (e: Error) => void };
   private failed = false;
@@ -112,7 +114,7 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
     this.child.on('error', () => this.fail());
     this.child.on('exit', () => this.fail());
     this.child.stdout.on('data', chunk => {
-      this.output += chunk.toString();
+      this.output += Buffer.isBuffer(chunk) ? this.stdoutDecoder.write(chunk) : String(chunk);
       if (this.output.length > 4_000_000) return this.fail();
       const marker = this.pending?.marker;
       if (marker && this.output.includes(marker)) {
@@ -120,6 +122,10 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
         this.output = this.output.slice(this.output.indexOf(marker) + marker.length).trimStart();
         const pending = this.pending!; this.pending = undefined; pending.resolve(reply);
       }
+    });
+    this.child.stdout.on('end', () => {
+      const tail = this.stdoutDecoder.end();
+      if (tail) this.output += tail;
     });
   }
   private fail() { this.failed = true; this.pending?.reject(new Error(bt('switch.err.db_tx_failed'))); this.pending = undefined; }
@@ -653,11 +659,40 @@ export class AccountSwitchService {
     snapshots: CliSnapshot[] | undefined,
     fallbackJournal?: Journal
   ): Promise<{ syncedPaths: string[]; warnings: string[] }> {
-    if (!snapshots || snapshots.length === 0) {
-      if (fallbackJournal) {
-        const fallbackPayload = await this.resolveRollbackCliPayload(fallbackJournal);
-        return await this.syncExistingCliCredentials(fallbackPayload);
+    if (Array.isArray(snapshots)) {
+      if (snapshots.length === 0) {
+        return { syncedPaths: [], warnings: [] };
       }
+    } else if (fallbackJournal) {
+      const fallbackPayload = await this.resolveRollbackCliPayload(fallbackJournal);
+      if (!fallbackPayload) return { syncedPaths: [], warnings: [] };
+      const indexSnap = (fallbackJournal.files || []).find(f => isNonSensitiveIndexFile(f.path));
+      const afterIndex = indexSnap?.after ? tryParseJsonRecord(indexSnap.after) : null;
+      const afterAcc = Array.isArray(afterIndex?.accounts)
+        ? afterIndex.accounts.find((a: any) => a?.id === afterIndex.current_account_id)
+        : null;
+      const switchedToEmail = typeof afterAcc?.email === 'string' ? afterAcc.email.trim().toLowerCase() : '';
+      if (!switchedToEmail) return { syncedPaths: [], warnings: [] };
+      const syncedPaths: string[] = [];
+      const warnings: string[] = [];
+      for (const cliPath of this.getCliCredentialPaths()) {
+        try {
+          const info = await lstat(cliPath).catch((err: NodeJS.ErrnoException) => (err?.code === 'ENOENT' ? null : Promise.reject(err)));
+          if (!info || !info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) continue;
+          const cur = tryParseJsonRecord(await readFile(cliPath, 'utf8'));
+          const curEmail = String(cur?.token?.email ?? cur?.id_token_email ?? '').trim().toLowerCase();
+          if (curEmail !== switchedToEmail) {
+            warnings.push(`${cliPath}: skipped restore due to external CLI credential change`);
+            continue;
+          }
+          await atomicText(cliPath, fallbackPayload.endsWith('\n') ? fallbackPayload : `${fallbackPayload}\n`);
+          syncedPaths.push(cliPath);
+        } catch (error) {
+          warnings.push(sanitizeError((error as Error)?.message ?? String(error)));
+        }
+      }
+      return { syncedPaths, warnings };
+    } else {
       return { syncedPaths: [], warnings: [] };
     }
     const syncedPaths: string[] = [];
@@ -897,11 +932,13 @@ export class AccountSwitchService {
         if (firstError === null) firstError = error;
       }
     }
-    try {
-      if (keychainBefore === null) await this.keychain.deletePassword('gemini', 'antigravity');
-      else await this.keychain.writePassword('gemini', 'antigravity', keychainBefore);
-    } catch (error) {
-      if (firstError === null) firstError = error;
+    if (!matchesKeychainBefore) {
+      try {
+        if (keychainBefore === null) await this.keychain.deletePassword('gemini', 'antigravity');
+        else await this.keychain.writePassword('gemini', 'antigravity', keychainBefore);
+      } catch (error) {
+        if (firstError === null) firstError = error;
+      }
     }
     if (firstError !== null) throw firstError;
   }
@@ -954,9 +991,10 @@ export class AccountSwitchService {
         const filesWithDigest: SavedFile[] = files.map(f => ({ ...f, afterDigest: sha256(f.after) }));
         const cliPayload = buildGoOauthPayload(acc);
         const cliSnapshots = await this.snapshotExistingCliCredentials(cliPayload, acc);
-        journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, ...(cliSnapshots.length ? { cliSnapshots } : {}), keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
+        const preparedJournal: Journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, cliSnapshots, keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
         if (previous) await this.archivePreviousJournal(previous);
-        await atomicJson(this.journalPath, journal);
+        await atomicJson(this.journalPath, preparedJournal);
+        journal = preparedJournal;
         await this.guardStopped();
         if (transaction) await transaction.replace(after);
         await this.keychain.writePassword('gemini', 'antigravity', keychainAfter);

@@ -1,9 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
 import { backendRequest } from '../lib/tauri';
-import { monitoredScopeChoices, monitoredScopeSubtitle } from '../lib/quota';
+import {
+  monitoredScopeChoices,
+  monitoredScopeSubtitle,
+  normalizeMonitoredAlias,
+} from '../lib/quota';
 
 export function AccountPolicyModal({
   open,
@@ -12,7 +16,16 @@ export function AccountPolicyModal({
   open: boolean;
   onClose: () => void;
 }) {
-  const { t, locale, autoSwitchConfig, fetchAutoSwitch, showToast } = useApp();
+  const {
+    t,
+    locale,
+    accounts,
+    activeAccountId,
+    autoSwitchConfig,
+    fetchAutoSwitch,
+    showToast,
+    maskText,
+  } = useApp();
   const [strategy, setStrategy] = useState('priority');
   const [monitoredModel, setMonitoredModel] = useState('all');
   const [reserve, setReserve] = useState('10');
@@ -20,19 +33,35 @@ export function AccountPolicyModal({
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
+  const prevOpenRef = useRef(false);
+  const initialRawMonitoredRef = useRef('');
+  const userChangedMonitoredRef = useRef(false);
+
+  const activeAccount =
+    accounts.find((a) => a.id === activeAccountId) ?? accounts[0] ?? null;
+
   useEffect(() => {
-    if (open) {
+    if (open && !prevOpenRef.current) {
+      const rawMonitored = (autoSwitchConfig.monitored_model ?? '').trim();
+      initialRawMonitoredRef.current = rawMonitored;
+      userChangedMonitoredRef.current = false;
       setStrategy(autoSwitchConfig.strategy || 'priority');
-      setMonitoredModel(autoSwitchConfig.monitored_model || 'all');
+      setMonitoredModel(normalizeMonitoredAlias(rawMonitored));
       setReserve(String(autoSwitchConfig.reserve_percentage ?? 10));
       setCandidateMin(String(autoSwitchConfig.candidate_min_percentage ?? 30));
       setError('');
     }
+    prevOpenRef.current = open;
   }, [open, autoSwitchConfig]);
 
-  const choices = monitoredScopeChoices(locale);
+  const choices = monitoredScopeChoices(
+    locale,
+    activeAccount,
+    initialRawMonitoredRef.current,
+  );
 
   const handleSave = async () => {
+    if (saving) return;
     const low = Number.parseInt(reserve.trim(), 10);
     if (!Number.isInteger(low) || low < 1 || low > 98) {
       setError(t('policy.error.reserve_range'));
@@ -50,13 +79,17 @@ export function AccountPolicyModal({
     setError('');
     setSaving(true);
     try {
+      const effectiveMonitored =
+        !userChangedMonitoredRef.current && initialRawMonitoredRef.current
+          ? initialRawMonitoredRef.current
+          : monitoredModel;
       await backendRequest({
         command: 'auto_switch_set',
         config: {
           reserve_percentage: low,
           candidate_min_percentage: min,
           strategy,
-          monitored_model: monitoredModel,
+          monitored_model: effectiveMonitored,
         },
       });
       await fetchAutoSwitch();
@@ -70,7 +103,14 @@ export function AccountPolicyModal({
   };
 
   return (
-    <Modal open={open} onClose={onClose} maxWidth={520}>
+    <Modal
+      open={open}
+      onClose={() => {
+        if (!saving) onClose();
+      }}
+      maxWidth={520}
+      ariaLabelledBy="gb-policy-modal-title"
+    >
       <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <div
@@ -85,7 +125,9 @@ export function AccountPolicyModal({
           >
             <RefreshCw size={15} />
           </div>
-          <h3 style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>{t('policy.title')}</h3>
+          <h3 id="gb-policy-modal-title" style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
+            {t('policy.title')}
+          </h3>
         </div>
 
         <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -99,6 +141,8 @@ export function AccountPolicyModal({
             <select
               className="gb-select"
               style={{ width: 176 }}
+              aria-label={t('policy.strategy.a11y')}
+              disabled={saving}
               value={strategy}
               onChange={(e) => setStrategy(e.target.value)}
             >
@@ -113,14 +157,19 @@ export function AccountPolicyModal({
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t('policy.row.monitored.title')}</div>
               <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {monitoredScopeSubtitle(monitoredModel, locale)}
+                {monitoredScopeSubtitle(monitoredModel, locale, activeAccount)}
               </div>
             </div>
             <select
               className="gb-select"
               style={{ width: 176 }}
+              aria-label={t('policy.model.a11y')}
+              disabled={saving}
               value={monitoredModel}
-              onChange={(e) => setMonitoredModel(e.target.value)}
+              onChange={(e) => {
+                userChangedMonitoredRef.current = true;
+                setMonitoredModel(e.target.value);
+              }}
             >
               {choices.map((c) => (
                 <option key={c.key} value={c.key}>
@@ -146,6 +195,8 @@ export function AccountPolicyModal({
                 max={98}
                 className="gb-input tabular"
                 style={{ width: 68, textAlign: 'center' }}
+                aria-label={t('policy.reserve.a11y')}
+                disabled={saving}
                 value={reserve}
                 onChange={(e) => setReserve(e.target.value)}
               />
@@ -169,6 +220,8 @@ export function AccountPolicyModal({
                 max={100}
                 className="gb-input tabular"
                 style={{ width: 68, textAlign: 'center' }}
+                aria-label={t('policy.candidate.a11y')}
+                disabled={saving}
                 value={candidateMin}
                 onChange={(e) => setCandidateMin(e.target.value)}
               />
@@ -180,9 +233,11 @@ export function AccountPolicyModal({
         <div className="gb-divider" />
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <div style={{ fontSize: 11.5, color: 'var(--danger)', flex: 1 }}>{error}</div>
+          <div style={{ fontSize: 11.5, color: 'var(--danger)', flex: 1 }}>
+            {error ? maskText(error) : ''}
+          </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="gb-btn" onClick={onClose}>
+            <button type="button" className="gb-btn" disabled={saving} onClick={onClose}>
               {t('common.cancel')}
             </button>
             <button

@@ -1,12 +1,13 @@
-import { open, lstat, readFile, unlink, link, rename } from 'node:fs/promises';
+import { open, lstat, readFile, readdir, unlink, link, rename } from 'node:fs/promises';
 import { readFileSync, renameSync, unlinkSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bt } from './i18n.js';
-import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, unlinkWithRetry } from './platform/index.js';
+import { atomicRenameWithRetry, isOwnedByCurrentUser, isWindows, normalizePathForCompare, unlinkWithRetry } from './platform/index.js';
 
 const context = new AsyncLocalStorage<Map<string, string>>();
 const active = new Map<string, string>();
@@ -15,6 +16,45 @@ export type ProcessLease = { release(): Promise<void>; releaseSync(): void };
 
 const statLockFile = (lockPath: string) => (isWindows() ? lstat(lockPath, { bigint: true }) : lstat(lockPath));
 
+const ORPHAN_LOCK_CLEANUP_AGE_MS = 10 * 60_000;
+
+/** Best-effort removal of stale `.orphan-*` and `.rel-*` lock remnants older than `maxAgeMs`. */
+export async function cleanupStaleOrphanLocks(
+  lockPath: string,
+  maxAgeMs = ORPHAN_LOCK_CLEANUP_AGE_MS,
+): Promise<number> {
+  const dir = dirname(lockPath);
+  const lockBase = basename(lockPath);
+  const orphanPrefix = `${lockBase}.orphan-`;
+  const relPrefix = `${lockBase}.rel-`;
+  const now = Date.now();
+  let removed = 0;
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(orphanPrefix) && !name.startsWith(relPrefix)) continue;
+    const candidate = resolve(dir, name);
+    const info = await statLockFile(candidate).catch(() => null);
+    if (!info || !info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser({ uid: Number(info.uid) })) {
+      continue;
+    }
+    if (now - Number(info.mtimeMs) <= maxAgeMs) continue;
+    try {
+      if (isWindows()) {
+        await unlinkWithRetry(candidate, { maxRetries: 2, baseDelayMs: 15 });
+      } else {
+        await unlink(candidate);
+      }
+      removed++;
+    } catch {}
+  }
+  return removed;
+}
+
 /** Same-user exclusive lease. Only a provably dead owner may be reclaimed. */
 export async function acquireProcessLease(path: string, timeoutMs = 15000, busyMessage = bt('lock.busy')): Promise<ProcessLease> {
   const deadline = Date.now() + timeoutMs, nonce = randomUUID();
@@ -22,11 +62,14 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
     try {
       if (isWindows()) {
         const file = await open(path, 'wx', 0o600);
+        let committed = false;
         try {
           await file.writeFile(JSON.stringify({ pid: process.pid, nonce }));
           await file.sync();
+          committed = true;
         } finally {
           await file.close().catch(() => {});
+          if (!committed) await unlinkWithRetry(path).catch(() => {});
         }
       } else {
         const temporary=path+'.'+nonce+'.tmp',file=await open(temporary,'wx',0o600);
@@ -34,6 +77,7 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
         finally {await file.close().catch(()=>{});await unlink(temporary).catch(()=>{});}
       }
       const owns = (text: string) => { try { return JSON.parse(text).nonce === nonce; } catch { return false; } };
+      void cleanupStaleOrphanLocks(path).catch(() => {});
       return {
         async release() {
           try {
@@ -112,23 +156,38 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
         let dead = false;
         try { process.kill(pid, 0); } catch (failure) {
           const killCode = (failure as NodeJS.ErrnoException).code;
-          dead = killCode === 'ESRCH' || (isWindows() && killCode === 'EPERM' && Date.now() - Number(info.mtimeMs) > 60_000);
+          dead = killCode === 'ESRCH';
         }
         if (dead) {
-          const reclaimPath=path+'.reclaim';
+          const reclaimPath = path + '.reclaim';
           let reclaim;
-          try { reclaim=await open(reclaimPath,'wx',0o600);await reclaim.writeFile(JSON.stringify({pid:process.pid,nonce}));await reclaim.sync(); } catch(failure) {
-            if((failure as NodeJS.ErrnoException).code!=='EEXIST')throw failure;
+          let reclaimCommitted = false;
+          try {
+            reclaim = await open(reclaimPath, 'wx', 0o600);
+            await reclaim.writeFile(JSON.stringify({ pid: process.pid, nonce }));
+            await reclaim.sync();
+            reclaimCommitted = true;
+          } catch (failure) {
+            if (reclaim) {
+              await reclaim.close().catch(() => {});
+              if (!reclaimCommitted) await unlinkWithRetry(reclaimPath).catch(() => {});
+            }
+            if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure;
             // Acquire/release the recovery lease through the same stale-owner protocol.
-            const cleanup=await acquireProcessLease(reclaimPath,Math.max(1,deadline-Date.now()));await cleanup.release();continue;
+            const cleanup = await acquireProcessLease(reclaimPath, Math.max(1, deadline - Date.now()));
+            await cleanup.release();
+            continue;
           }
-          if(reclaim) {
+          if (reclaim) {
             try {
               const check = await statLockFile(path).catch(() => null);
               if (check?.ino === info.ino && check.dev === info.dev && await readFile(path, 'utf8').catch(() => '') === text) {
                 await unlinkWithRetry(path).catch(() => {});
               }
-            } finally { await reclaim.close(); await unlinkWithRetry(reclaimPath).catch(()=>{}); }
+            } finally {
+              await reclaim.close().catch(() => {});
+              await unlinkWithRetry(reclaimPath).catch(() => {});
+            }
             continue;
           }
         }
@@ -144,11 +203,12 @@ export async function withProcessLease<T>(
   action: () => Promise<T>,
   options?: { timeoutMs?: number; busyMessage?: string }
 ): Promise<T> {
-  const inherited = context.getStore()?.get(path);
-  if (inherited && active.get(path) === inherited) return action();
+  const lockKey = normalizePathForCompare(resolve(path));
+  const inherited = context.getStore()?.get(lockKey);
+  if (inherited && active.get(lockKey) === inherited) return action();
   const lease = await acquireProcessLease(path, options?.timeoutMs, options?.busyMessage), id = randomUUID();
-  active.set(path, id);
-  const next = new Map(context.getStore()); next.set(path, id);
+  active.set(lockKey, id);
+  const next = new Map(context.getStore()); next.set(lockKey, id);
   try { return await context.run(next, action); }
-  finally { active.delete(path); await lease.release(); }
+  finally { active.delete(lockKey); await lease.release(); }
 }

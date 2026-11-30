@@ -484,3 +484,107 @@ test('Controller 冷启动：SSH 排 index 0 不阻塞本地窗口、延迟桥�
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('B-04: Controller 持续 pending 的远端 SSH 窗口 30 次封顶停止空转，URL 变更重置，且不饿死本地重试', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-ctrl-b04-'));
+  const fakeAppDir = join(dir, 'Antigravity.app');
+  await mkdir(join(fakeAppDir, 'Contents/Resources'), { recursive: true });
+  await writeFile(join(fakeAppDir, 'Contents/Resources/app.asar'), 'mock-asar');
+
+  const keyPath = join(dir, 'k.pem');
+  const certPath = join(dir, 'c.pem');
+  await execFileAsync(resolveOpensslBin(), [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', keyPath, '-out', certPath, '-days', '1', '-subj', '/CN=127.0.0.1',
+  ]);
+  const [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+  const httpsServer = createHttpsServer({ key, cert }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': req.url === '/main.js' ? 'application/javascript' : 'text/html' });
+    res.end(req.url === '/main.js' ? 'console.log("Settings");' : '<!doctype html><html><body></body></html>');
+  });
+  await new Promise((r) => httpsServer.listen(0, '127.0.0.1', r));
+  const localOriginPort = httpsServer.address().port;
+
+  let remoteUrl = 'https://127.0.0.1:41111/';
+  let includeSecondLocal = false;
+  const dictionary = dictionaryFromEntries({ Settings: '设置' });
+  const mockServer = createMultiWindowMockCdpServer({
+    dictVersion: dictionary.version,
+    targets: () => [
+      {
+        id: 'ssh-stuck',
+        url: remoteUrl,
+        browserContextId: 'ctx-remote-stuck',
+        mainWorldSshRemote: () => ({ ready: false }),
+      },
+      {
+        id: 'local-primary',
+        url: `https://127.0.0.1:${localOriginPort}/`,
+        browserContextId: 'ctx-local-1',
+      },
+      ...(includeSecondLocal
+        ? [{
+            id: 'local-secondary',
+            url: `https://127.0.0.1:${localOriginPort}/`,
+            browserContextId: 'ctx-local-2',
+          }]
+        : []),
+    ],
+  });
+  await new Promise((r) => mockServer.server.listen(0, '127.0.0.1', r));
+  const cdpPort = mockServer.server.address().port;
+
+  const localBundleHash = createHash('sha256').update('console.log("Settings");').digest('hex');
+  SUPPORTED_BUNDLES.set('2.99.2-test', localBundleHash);
+
+  let ctrl;
+  try {
+    ctrl = new Controller({
+      appPath: fakeAppDir,
+      profile: dir,
+      dictionary,
+      hudEnabled: false,
+      discoverEndpoint: async () => ({
+        port: cdpPort,
+        pid: 101,
+        browserURL: `ws://127.0.0.1:${cdpPort}/devtools/browser/mock`,
+        appVersion: '2.99.2-test',
+        legacyPatch: false,
+      }),
+      inspectPage: async (url) => (url.includes(`:${localOriginPort}`) ? 'local' : 'unlisted'),
+      verifyRemoteWindow: async ({ cdp }) => {
+        const probe = await probeMainWorldSshRemote(cdp, 400);
+        if (!probe.ready) return { status: 'pending', reason: 'bridge_not_ready' };
+        return { status: 'rejected', reason: 'unexpected_ready' };
+      },
+      onStatus: () => {},
+    });
+    const probeCount = () =>
+      mockServer.evaluatedCalls.filter((c) => c.targetId === 'ssh-stuck' && c.expr.includes('window.sshRemote')).length;
+
+    await ctrl.start();
+    assert.equal(ctrl.status.windows, 1);
+    for (let i = 0; i < 34; i++) {
+      await ctrl.sync();
+    }
+    // 允许定时器余波后依然封顶 30 次，绝不再第 31 轮清零重来
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(probeCount(), 30, '持续 pending 远端窗口必须在 30 次后永久封顶停止重试');
+
+    // 远端耗尽期间新增本地窗口仍须正常工作，不被 hasPendingRemoteProbe / sshProbeRetries 拖累
+    includeSecondLocal = true;
+    await ctrl.sync();
+    assert.equal(ctrl.status.windows, 2, '远端重试耗尽后新增本地窗口必须正常挂载');
+
+    // 远端窗口 URL 变更（导航/重连）应重置计数器并重新探测
+    remoteUrl = 'https://127.0.0.1:41112/';
+    await ctrl.sync();
+    assert.equal(probeCount(), 31, '远端 URL 变化后必须重置探测上限并重新发起探测');
+  } finally {
+    SUPPORTED_BUNDLES.delete('2.99.2-test');
+    await ctrl?.stop();
+    await mockServer.close();
+    await new Promise((r) => httpsServer.close(() => r()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

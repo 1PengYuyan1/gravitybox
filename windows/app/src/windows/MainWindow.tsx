@@ -38,6 +38,7 @@ export function MainWindow() {
     reachable,
     status,
     openAntigravity,
+    maskText,
     toast,
     clearToast,
     confirmDialog,
@@ -123,6 +124,7 @@ export function MainWindow() {
               className="gb-btn gb-btn-ghost gb-icon-btn"
               style={{ width: 24, height: 24 }}
               title={locale === 'en' ? 'Toggle Light/Dark Theme' : '切换浅色/深色主题'}
+              aria-label={locale === 'en' ? 'Toggle Light/Dark Theme' : '切换浅色/深色主题'}
               onClick={() => void setThemeMode(isDark ? 'light' : 'dark')}
             >
               {isDark ? <Sun size={13} /> : <Moon size={13} />}
@@ -152,21 +154,22 @@ export function MainWindow() {
         </div>
       </main>
 
-      <ToastBanner toast={toast} onClose={clearToast} />
+      <ToastBanner toast={toast} onClose={clearToast} maskText={maskText} />
 
       {/* Global Confirmation Dialog */}
       <Modal
         open={Boolean(confirmDialog)}
         onClose={() => confirmDialog?.resolve(false)}
         maxWidth={430}
+        ariaLabelledBy="gb-main-confirm-title"
       >
         {confirmDialog && (
           <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <h3 style={{ margin: 0, fontSize: 15.5, fontWeight: 700, lineHeight: 1.35 }}>
-              {confirmDialog.title}
+            <h3 id="gb-main-confirm-title" style={{ margin: 0, fontSize: 15.5, fontWeight: 700, lineHeight: 1.35 }}>
+              {maskText(confirmDialog.title)}
             </h3>
             <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5, whiteSpace: 'pre-line' }}>
-              {confirmDialog.body}
+              {maskText(confirmDialog.body)}
             </div>
             <div className="gb-divider" />
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>

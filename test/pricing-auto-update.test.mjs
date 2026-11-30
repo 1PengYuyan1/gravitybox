@@ -2353,7 +2353,7 @@ test('P1-15: 2 位数版本别名生成、预入库优先采用上游上下文�
 
   const catalog = { names: {}, capacities: {}, prices: {}, aliases: {}, feedModels: [] };
   applyStagedNewModels(catalog, [staged], nowMs);
-  assert.equal(catalog.capacities['gemini-10-nova'], 4_000_000, '预入库应优先采用上游 4M 上下文窗口');
+  assert.equal(catalog.capacities['gemini-10-nova'], 200_000, 'IT-03/CE-01: 预入库必须将第三方 4M 上下文窗口封顶至 Antigravity 宿主 200K 上限');
 
   // 3) applyVerifiedPriceUpdate: 无 intervals 但 baseProv.validFrom >= todayStartIso 时就地更新，禁止产生 validFrom > validUntil 倒挂区间
   const sameDayNoIvCatalog = {

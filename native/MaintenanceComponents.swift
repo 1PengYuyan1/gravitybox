@@ -173,10 +173,16 @@ final class MaintenanceInfoButton: NSButton {
         if isActivePopover || isHighlighted {
             contentTintColor = Design.blue
         } else if hovered {
-            contentTintColor = Design.blue.withAlphaComponent(0.86)
+            contentTintColor = Design.dynamicAlpha(Design.blue, 0.86, 0.86)
         } else {
-            contentTintColor = Design.secondary.withAlphaComponent(0.68)
+            contentTintColor = Design.dynamicAlpha(Design.secondary, 0.68, 0.68)
         }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTint()
+        needsDisplay = true
     }
 
     override func updateTrackingAreas() {

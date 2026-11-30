@@ -62,12 +62,38 @@ fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let mut bytes = std::mem::take(&mut self.0).into_bytes();
+            zeroize_bytes(&mut bytes);
+        }
+    }
+}
+
 /// Strip Win32 extended-length verbatim prefixes (`\\?\` and `\\?\UNC\`) so external
 /// processes (Node.js v22, `explorer.exe`, Win32 helper, Windows Run registry) never receive
 /// `\\?\D:\...` paths that break Node's internal `realpathSync`/`lstat`.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 8
+        && &bytes[..4] == br"\\?\"
+        && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+        && bytes[7] == b'\\'
+    {
         PathBuf::from(format!(r"\\{}", &raw[8..]))
     } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
         PathBuf::from(stripped)
@@ -216,7 +242,7 @@ pub fn is_valid_auth_token(token: &str) -> bool {
 
 /// Strictly validate `pipeName` matches `\\.\pipe\gravitybox-<stateHash16>-<random16>` bound to `state_dir`.
 pub fn is_valid_session_pipe_name(pipe_name: &str, state_dir: &Path) -> bool {
-    if pipe_name.contains('\0') {
+    if !pipe_name.is_ascii() || pipe_name.contains('\0') {
         return false;
     }
     let expected_prefix = format!(
@@ -229,6 +255,25 @@ pub fn is_valid_session_pipe_name(pipe_name: &str, state_dir: &Path) -> bool {
     let prefix_part = &pipe_name[..expected_prefix.len()];
     let random_part = &pipe_name[expected_prefix.len()..];
     prefix_part.eq_ignore_ascii_case(&expected_prefix) && is_ascii_hex_lower_or_upper(random_part)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_compatible_integrity_rid(server_rid: u32, current_rid: u32) -> bool {
+    server_rid >= current_rid
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn exe_file_name_matches(exe_path: &str, expected_exe: &str) -> bool {
+    let trimmed_path = exe_path.trim();
+    let trimmed_exp = expected_exe.trim();
+    if trimmed_path.is_empty() || trimmed_exp.is_empty() {
+        return false;
+    }
+    let file_name = trimmed_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed_path);
+    file_name.eq_ignore_ascii_case(trimmed_exp)
 }
 
 /// Read and strictly validate `<stateDir>/ipc-session.json` against `state_dir`.
@@ -266,13 +311,23 @@ pub fn read_ipc_session(state_dir: &Path) -> Result<Option<WindowsIpcSession>, P
     let parsed_res = serde_json::from_str::<Value>(&raw);
     let mut raw_bytes = raw.into_bytes();
     zeroize_bytes(&mut raw_bytes);
-    let parsed: Value = match parsed_res {
+    let mut parsed: Value = match parsed_res {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
-    let Some(obj) = parsed.as_object() else {
+    let Some(obj) = parsed.as_object_mut() else {
         return Ok(None);
     };
+
+    // Move `authToken` out of the intermediate JSON tree immediately into a zeroizing guard so
+    // no plaintext copy lingers in `parsed` on either success or early validation failure.
+    let auth_token = match obj.remove("authToken") {
+        Some(Value::String(s)) => ZeroizingString(s),
+        _ => return Ok(None),
+    };
+    if !is_valid_auth_token(auth_token.as_str()) {
+        return Ok(None);
+    }
 
     let schema = obj.get("schema").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     if schema != 1 {
@@ -285,11 +340,6 @@ pub fn read_ipc_session(state_dir: &Path) -> Result<Option<WindowsIpcSession>, P
         .map(str::trim)
         .unwrap_or("");
     if !is_valid_session_pipe_name(pipe_name, state_dir) {
-        return Ok(None);
-    }
-
-    let auth_token = obj.get("authToken").and_then(|v| v.as_str()).unwrap_or("");
-    if !is_valid_auth_token(auth_token) {
         return Ok(None);
     }
 
@@ -310,7 +360,7 @@ pub fn read_ipc_session(state_dir: &Path) -> Result<Option<WindowsIpcSession>, P
     Ok(Some(WindowsIpcSession {
         schema,
         pipe_name: pipe_name.to_string(),
-        auth_token: auth_token.to_string(),
+        auth_token: auth_token.into_inner(),
         pid,
         created_at,
     }))
@@ -330,7 +380,8 @@ mod win_impl {
         WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, IsValidSid, TokenUser, TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetLengthSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+        IsValidSid, TokenIntegrityLevel, TokenUser, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
@@ -338,8 +389,8 @@ mod win_impl {
     };
     use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, ResetEvent,
-        WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        ResetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 
@@ -435,34 +486,156 @@ mod win_impl {
             let base = self.buf.as_ptr() as usize;
             let end = base.checked_add(self.byte_len)?;
             let p = sid as usize;
-            if p < base || p >= end {
+            if p < base || p.checked_add(8)? > end {
                 return None;
             }
             if unsafe { IsValidSid(sid) } == 0 {
+                return None;
+            }
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            if sid_len < 8 || p.checked_add(sid_len)? > end {
                 return None;
             }
             Some(sid)
         }
     }
 
-    fn verify_same_user_sid(server_pid: u32) -> Result<bool, u32> {
-        let self_user = TokenUserBuffer::from_process(unsafe { GetCurrentProcess() })?;
+    fn process_integrity_rid(process_handle: HANDLE) -> Option<u32> {
+        let mut token_raw: HANDLE = null_mut();
+        let ok = unsafe { OpenProcessToken(process_handle, TOKEN_QUERY, &mut token_raw) };
+        if ok == 0 {
+            return None;
+        }
+        let token = OwnedHandle::new(token_raw)?;
+
+        let mut needed: u32 = 0;
+        let probe_ok = unsafe {
+            GetTokenInformation(token.0, TokenIntegrityLevel, null_mut(), 0, &mut needed)
+        };
+        if probe_ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        let needed_usize = needed as usize;
+        if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > MAX_TOKEN_USER_BYTES {
+            return None;
+        }
+
+        let words = needed_usize.div_ceil(size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let alloc_bytes = buf.len() * size_of::<usize>();
+        let mut actual: u32 = 0;
+        let read_ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenIntegrityLevel,
+                buf.as_mut_ptr() as *mut c_void,
+                alloc_bytes as u32,
+                &mut actual,
+            )
+        };
+        if read_ok == 0 {
+            return None;
+        }
+        let actual_usize = actual as usize;
+        if actual_usize < size_of::<TOKEN_MANDATORY_LABEL>() || actual_usize > alloc_bytes {
+            return None;
+        }
+        let tml = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+        let sid = tml.Label.Sid;
+        if sid.is_null() {
+            return None;
+        }
+        let base = buf.as_ptr() as usize;
+        let end = base.checked_add(actual_usize)?;
+        let p = sid as usize;
+        if p < base || p.checked_add(8)? > end || unsafe { IsValidSid(sid) } == 0 {
+            return None;
+        }
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        if sid_len < 8 || p.checked_add(sid_len)? > end {
+            return None;
+        }
+        let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+        if count_ptr.is_null() {
+            return None;
+        }
+        let count = unsafe { *count_ptr } as u32;
+        if count == 0 {
+            return None;
+        }
+        let rid_ptr = unsafe { GetSidSubAuthority(sid, count - 1) };
+        if rid_ptr.is_null() {
+            return None;
+        }
+        Some(unsafe { *rid_ptr })
+    }
+
+    fn query_process_exe_path(handle: HANDLE) -> Option<String> {
+        let mut cap: usize = 1024;
+        loop {
+            let mut buf = vec![0u16; cap];
+            let mut len = buf.len() as u32;
+            let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+            if ok != 0 {
+                return Some(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_INSUFFICIENT_BUFFER && cap < 32_768 {
+                cap = (cap * 2).min(32_768);
+                continue;
+            }
+            return None;
+        }
+    }
+
+    fn verify_pipe_server_identity(
+        server_pid: u32,
+        expected_exe: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let self_proc = unsafe { GetCurrentProcess() };
+        let self_user = TokenUserBuffer::from_process(self_proc)
+            .map_err(|_| "无法验证本机管道服务端用户身份，已拒绝连接")?;
         let Some(self_sid) = self_user.sid_ptr() else {
-            return Ok(false);
+            return Err("无法验证本机管道服务端用户身份，已拒绝连接");
         };
         let Some(server_proc) = OwnedHandle::new(unsafe {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid)
         }) else {
-            return Ok(false);
+            return Err("无法验证本机管道服务端进程身份，已拒绝连接");
         };
-        let server_user = match TokenUserBuffer::from_process(server_proc.0) {
-            Ok(u) => u,
-            Err(_) => return Ok(false),
-        };
+
+        // 1. Same Windows user SID
+        let server_user = TokenUserBuffer::from_process(server_proc.0)
+            .map_err(|_| "本机管道服务端用户身份不匹配，已拒绝连接")?;
         let Some(server_sid) = server_user.sid_ptr() else {
-            return Ok(false);
+            return Err("本机管道服务端用户身份不匹配，已拒绝连接");
         };
-        Ok(unsafe { EqualSid(self_sid, server_sid) != 0 })
+        if unsafe { EqualSid(self_sid, server_sid) } == 0 {
+            return Err("本机管道服务端用户身份不匹配，已拒绝连接");
+        }
+
+        // 2. Compatible integrity level (reject Low-IL / AppContainer squatters)
+        let Some(self_rid) = process_integrity_rid(self_proc) else {
+            return Err("本机管道服务端完整性级别校验失败，已拒绝连接");
+        };
+        let Some(server_rid) = process_integrity_rid(server_proc.0) else {
+            return Err("本机管道服务端完整性级别校验失败，已拒绝连接");
+        };
+        if !is_compatible_integrity_rid(server_rid, self_rid) {
+            return Err("本机管道服务端完整性级别不匹配，已拒绝连接");
+        }
+
+        // 3. Expected executable image filename (production requires `node.exe`)
+        if let Some(exp_exe) = expected_exe {
+            let Some(exe_path) = query_process_exe_path(server_proc.0) else {
+                return Err("本机管道服务端程序镜像校验失败，已拒绝连接");
+            };
+            if !exe_file_name_matches(&exe_path, exp_exe) {
+                return Err("本机管道服务端程序镜像不匹配，已拒绝连接");
+            }
+        }
+
+        Ok(())
     }
 
     pub(super) fn to_wide_null(s: &str) -> Vec<u16> {
@@ -482,11 +655,13 @@ mod win_impl {
     }
 
     /// Connect to the Named Pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and
-    /// immediately verify BOTH `GetNamedPipeServerProcessId == session.pid` AND same Windows user
-    /// SID (`EqualSid`) BEFORE sending any bytes (including `authToken`).
+    /// immediately verify `GetNamedPipeServerProcessId == session.pid`, same Windows user SID
+    /// (`EqualSid`), compatible integrity level (`server_il >= current_il`), and expected
+    /// executable image name (`node.exe`) BEFORE sending any bytes (including `authToken`).
     fn open_pipe_verified(
         session: &WindowsIpcSession,
         deadline: Instant,
+        expected_exe: Option<&str>,
     ) -> Result<OwnedHandle, PipeError> {
         let wide = to_wide_null(&session.pipe_name);
         let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
@@ -563,16 +738,14 @@ mod win_impl {
                 retryable: false,
             });
         }
-        match verify_same_user_sid(server_pid) {
-            Ok(true) => Ok(pipe),
-            _ => {
-                drop(pipe);
-                Err(PipeError {
-                    message: "本机管道服务端用户身份不匹配，已拒绝连接".to_string(),
-                    retryable: false,
-                })
-            }
+        if let Err(msg) = verify_pipe_server_identity(server_pid, expected_exe) {
+            drop(pipe);
+            return Err(PipeError {
+                message: msg.to_string(),
+                retryable: false,
+            });
         }
+        Ok(pipe)
     }
 
     fn cancel_and_drain_overlapped(pipe: &OwnedHandle, ov: &OVERLAPPED) {
@@ -644,7 +817,7 @@ mod win_impl {
                         retryable: false,
                     });
                 }
-                let res = unsafe { GetOverlappedResult(pipe.0, &ov, &mut written, 0) };
+                let res = unsafe { GetOverlappedResult(pipe.0, &ov, &mut written, 1) };
                 if res == 0 || written == 0 {
                     return Err(PipeError {
                         message: "本机请求未能完整发送".to_string(),
@@ -697,23 +870,28 @@ mod win_impl {
                     break;
                 }
                 let n = (read_bytes as usize).min(buf.len());
-                reply.extend_from_slice(&buf[..n]);
+                let chunk = &buf[..n];
+                let has_nl = chunk.contains(&b'\n');
+                reply.extend_from_slice(chunk);
                 if reply.len() > MAX_REPLY_BYTES {
                     return Err(PipeError {
                         message: "后台响应超出大小限制".to_string(),
                         retryable: false,
                     });
                 }
-                if reply.contains(&b'\n') {
+                if has_nl {
                     break;
                 }
                 continue;
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_MORE_DATA {
+                let mut has_nl = false;
                 if read_bytes > 0 {
                     let n = (read_bytes as usize).min(buf.len());
-                    reply.extend_from_slice(&buf[..n]);
+                    let chunk = &buf[..n];
+                    has_nl = chunk.contains(&b'\n');
+                    reply.extend_from_slice(chunk);
                 }
                 if reply.len() > MAX_REPLY_BYTES {
                     return Err(PipeError {
@@ -721,7 +899,7 @@ mod win_impl {
                         retryable: false,
                     });
                 }
-                if reply.contains(&b'\n') {
+                if has_nl {
                     break;
                 }
                 continue;
@@ -742,25 +920,24 @@ mod win_impl {
                         retryable: false,
                     });
                 }
-                let res = unsafe { GetOverlappedResult(pipe.0, &ov, &mut read_bytes, 0) };
+                let res = unsafe { GetOverlappedResult(pipe.0, &ov, &mut read_bytes, 1) };
                 if res == 0 {
                     let ov_err = unsafe { GetLastError() };
                     if ov_err == ERROR_MORE_DATA && read_bytes > 0 {
                         let n = (read_bytes as usize).min(buf.len());
-                        reply.extend_from_slice(&buf[..n]);
+                        let chunk = &buf[..n];
+                        let has_nl = chunk.contains(&b'\n');
+                        reply.extend_from_slice(chunk);
                         if reply.len() > MAX_REPLY_BYTES {
                             return Err(PipeError {
                                 message: "后台响应超出大小限制".to_string(),
                                 retryable: false,
                             });
                         }
-                        if reply.contains(&b'\n') {
+                        if has_nl {
                             break;
                         }
                         continue;
-                    }
-                    if !reply.is_empty() && reply.contains(&b'\n') {
-                        break;
                     }
                     return Err(PipeError {
                         message: "后台响应无效或连接已中断".to_string(),
@@ -771,14 +948,16 @@ mod win_impl {
                     break;
                 }
                 let n = (read_bytes as usize).min(buf.len());
-                reply.extend_from_slice(&buf[..n]);
+                let chunk = &buf[..n];
+                let has_nl = chunk.contains(&b'\n');
+                reply.extend_from_slice(chunk);
                 if reply.len() > MAX_REPLY_BYTES {
                     return Err(PipeError {
                         message: "后台响应超出大小限制".to_string(),
                         retryable: false,
                     });
                 }
-                if reply.contains(&b'\n') {
+                if has_nl {
                     break;
                 }
                 continue;
@@ -794,13 +973,14 @@ mod win_impl {
         Ok(reply)
     }
 
-    pub fn send_authenticated_request(
+    pub(super) fn send_authenticated_request_with_exe(
         session: &WindowsIpcSession,
         payload: &Value,
         timeout: Duration,
+        expected_exe: Option<&str>,
     ) -> Result<Value, PipeError> {
         let deadline = Instant::now() + timeout;
-        let pipe = open_pipe_verified(session, deadline)?;
+        let pipe = open_pipe_verified(session, deadline, expected_exe)?;
 
         let event_handle = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
         let Some(event) = OwnedHandle::new(event_handle) else {
@@ -864,6 +1044,18 @@ mod win_impl {
         }
 
         Ok(value)
+    }
+
+    pub fn send_authenticated_request(
+        session: &WindowsIpcSession,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<Value, PipeError> {
+        #[cfg(not(test))]
+        let expected_exe = Some("node.exe");
+        #[cfg(test)]
+        let expected_exe = None;
+        send_authenticated_request_with_exe(session, payload, timeout, expected_exe)
     }
 }
 
@@ -935,6 +1127,40 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"D:\AI\GravityBox")),
             PathBuf::from(r"D:\AI\GravityBox")
         );
+        // VC-P0-01: Multi-byte UTF-8 paths where byte index 8 lands inside a CJK character must never panic
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"D:\软件\GravityBox")),
+            PathBuf::from(r"D:\软件\GravityBox")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\文档\export.json")),
+            PathBuf::from(r"C:\文档\export.json")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\D:\软件\GravityBox")),
+            PathBuf::from(r"D:\软件\GravityBox")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\服务器\共享\文档.json")),
+            PathBuf::from(r"\\服务器\共享\文档.json")
+        );
+
+        // Non-ASCII 53-byte pipeName crossing byte boundary 37 must return false without panicking
+        let non_ascii_53 = format!("{}中{}", "a".repeat(36), "b".repeat(14));
+        assert_eq!(non_ascii_53.len(), 53);
+        assert!(!is_valid_session_pipe_name(
+            &non_ascii_53,
+            Path::new(r"D:\软件\GravityBox")
+        ));
+
+        // VC-P1-22: Integrity level comparison & executable image name matching
+        assert!(!is_compatible_integrity_rid(0x1000, 0x2000)); // Low < Medium
+        assert!(is_compatible_integrity_rid(0x2000, 0x2000)); // Medium >= Medium
+        assert!(is_compatible_integrity_rid(0x3000, 0x2000)); // High >= Medium
+        assert!(exe_file_name_matches(r"C:\Program Files\nodejs\node.exe", "node.exe"));
+        assert!(exe_file_name_matches(r"C:\App\NODE.EXE", "node.exe"));
+        assert!(!exe_file_name_matches(r"C:\evil\node.exe\malware.exe", "node.exe"));
+        assert!(!exe_file_name_matches(r"C:\App\fake-node.exe", "node.exe"));
 
         let args1 = vec![
             "GravityBox.exe".to_string(),
@@ -1189,6 +1415,63 @@ mod tests {
             "client must NEVER write authToken or any byte when server PID mismatches"
         );
         drop(bad_srv);
+
+        // Case 3 (VC-P1-22): Mismatched expected executable image must reject BEFORE sending authToken
+        let exe_rand = format!("{:016x}", ((stamp ^ 0xa55a_a55a_a55a_a55a) & 0xffff_ffff_ffff_ffff) as u64);
+        let exe_pipe_name = format!(r"\\.\pipe\gravitybox-{}-{}", hash16, exe_rand);
+        let exe_pipe_w = win_impl::to_wide_null(&exe_pipe_name);
+        let raw_exe_srv = unsafe {
+            CreateNamedPipeW(
+                exe_pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null(),
+            )
+        };
+        let exe_srv = win_impl::OwnedHandle::new(raw_exe_srv).expect("create exe test pipe");
+        let exe_srv_raw = exe_srv.0 as usize;
+        let exe_received = Arc::new(AtomicBool::new(false));
+        let exe_received_flag = Arc::clone(&exe_received);
+        let exe_thread = std::thread::spawn(move || {
+            let h = exe_srv_raw as windows_sys::Win32::Foundation::HANDLE;
+            let connected = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+            if connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
+                let mut buf = [0u8; 256];
+                let mut n: u32 = 0;
+                let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) };
+                if ok != 0 && n > 0 {
+                    exe_received_flag.store(true, Ordering::SeqCst);
+                }
+                unsafe {
+                    DisconnectNamedPipe(h);
+                }
+            }
+        });
+        let exe_session = WindowsIpcSession {
+            schema: 1,
+            pipe_name: exe_pipe_name,
+            auth_token: token,
+            pid: self_pid,
+            created_at: "2026-11-23T00:00:00.000Z".to_string(),
+        };
+        let exe_err = win_impl::send_authenticated_request_with_exe(
+            &exe_session,
+            &json!({ "command": "ping" }),
+            Duration::from_secs(3),
+            Some("node.exe"),
+        )
+        .expect_err("mismatched expected_exe must be rejected");
+        assert!(!exe_err.retryable);
+        exe_thread.join().unwrap();
+        assert!(
+            !exe_received.load(Ordering::SeqCst),
+            "client must NEVER write authToken when server executable mismatches"
+        );
+        drop(exe_srv);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -851,10 +851,10 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     assert.equal(instA.shadow.querySelector('#val-ctx-peak').textContent, '226K tok (已压缩 1 次)');
     assert.equal(instA.shadow.querySelector('#val-ctx-model').textContent, 'Gemini 3.8 Flash');
 
-    // 验证浅色主题显式声明时，即使系统 matchMedia 为 dark 也不得误判为深色
+    // 验证浅色主题显式声明时，即使系统 matchMedia 为 dark 也不得误判为深色（HR-10: 显式写入 data-theme="light"）
     doc.body.className = 'theme-standalone light light-theme theme-light';
     instA.syncTheme();
-    assert.equal(instA.host.hasAttribute('data-theme'), false, '显式浅色主题下不得被系统深色偏好覆盖为 dark');
+    assert.equal(instA.host.getAttribute('data-theme'), 'light', '显式浅色主题下应显式写入 data-theme="light" 且不得被系统深色偏好覆盖为 dark');
     doc.body.className = 'theme-standalone dark dark-theme theme-dark';
     instA.syncTheme();
     assert.equal(instA.host.getAttribute('data-theme'), 'dark');
@@ -1081,8 +1081,8 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     for (let i = 0; i < 50; i++) {
       refreshedInstA.mount(paneA.composer);
     }
-    // paneA (4 listeners: resize/pointerdown/keydown/blur) + paneB (4 listeners) = 8
-    assert.equal(windowListeners.size, 8, '50 次重挂载后全局监听器数量恒定为 8，无任何累积泄漏');
+    // paneA (5 listeners: resize/scroll/pointerdown/keydown/blur, HR-09 新增捕获阶段 scroll) + paneB (5 listeners) = 10
+    assert.equal(windowListeners.size, 10, '50 次重挂载后全局监听器数量恒定为 10，无任何累积泄漏');
 
     manager.dispose();
     assert.equal(manager.state().instanceCount, 0);
@@ -1934,7 +1934,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     assert.equal(sr.querySelector('#val-turn-dur').textContent, '13秒', 'tickTurnClock 不得因双时钟误差把 13秒 闪回 12秒');
 
     // 2. 模拟前端模型钟先走到 16.8s (17秒)，随后旧模型步落盘完成但宿主耗时仅 15.9s（completedBase 前进且差值 >0.6s），切工具或继续模型步均不可向回跌落
-    inst.modelClockAnchor.anchorMs = Date.now() - 4400; // 12.4 + 4.4 = 16.8s -> 17秒
+    inst.modelClockAnchor.anchorMs = performance.now() - 4400; // 12.4 + 4.4 = 16.8s -> 17秒
     inst.tickTurnClock();
     assert.equal(sr.querySelector('#val-model-dur').textContent, '17秒');
     inst.updateMetrics({
@@ -2139,9 +2139,9 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     composer.setAttribute('data-testid', 'agent-input-box');
     container.appendChild(composer);
     const prevDoc = globalThis.document;
-    const prevNow = Date.now;
-    let fakeNow = 1_700_000_000_000;
-    Date.now = () => fakeNow;
+    const prevPerfNow = performance.now;
+    let fakeNow = 100_000;
+    performance.now = () => fakeNow;
     try {
       inst.mount(composer);
       assert.equal(inst.hostMountedInDom, true);
@@ -2186,7 +2186,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       inst.tickTurnClock();
       assert.equal(inst.turnClockTimer, null);
     } finally {
-      Date.now = prevNow;
+      performance.now = prevPerfNow;
       globalThis.document = prevDoc;
       inst.dispose();
     }
@@ -2198,9 +2198,9 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     const composer = new FakeElement('div');
     composer.setAttribute('data-testid', 'agent-input-box');
     container.appendChild(composer);
-    const prevNow = Date.now;
-    let fakeNow = 1_700_000_100_000;
-    Date.now = () => fakeNow;
+    const prevPerfNow = performance.now;
+    let fakeNow = 200_000;
+    performance.now = () => fakeNow;
     try {
       inst.mount(composer);
       // 1. 首轮刚启动 (<2s) 且模型/工具均为 0：允许 generating 乐观走表到 1.6s，随后 turns 0->1 且 backendSec=0.8s 不回退
@@ -2263,7 +2263,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       assert.equal(inst.shadow.querySelector('#val-model-dur').textContent, modelBeforeWait);
       assert.equal(inst.shadow.querySelector('#val-tool-dur').textContent, toolBeforeWait);
     } finally {
-      Date.now = prevNow;
+      performance.now = prevPerfNow;
       inst.dispose();
     }
   });
@@ -3522,7 +3522,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       assert.equal(inst.turnHighWaterMark?.seconds, 0);
 
       // 模拟时钟向前推进 45 秒后触发 tickTurnClock：0 秒起步轮次也必须推进 turnHighWaterMark
-      const pastMs = Date.now() - 45_000;
+      const pastMs = performance.now() - 45_000;
       inst.turnClockAnchor.anchorMs = pastMs;
       inst.modelClockAnchor.anchorMs = pastMs;
       inst.tickTurnClock();
@@ -3542,8 +3542,8 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       assert.ok(inst.turnClockAnchor, '重挂后必须保留 turnClockAnchor');
       assert.ok(inst.modelClockAnchor, '重挂后必须保留 modelClockAnchor');
       const liveTurnAfterRemount =
-        inst.turnClockAnchor.baseSeconds + (Date.now() - inst.turnClockAnchor.anchorMs) / 1000;
-      const liveModelAfterRemount = inst.getLiveClockSeconds(inst.modelClockAnchor, Date.now());
+        inst.turnClockAnchor.baseSeconds + Math.max(0, (performance.now() - inst.turnClockAnchor.anchorMs) / 1000);
+      const liveModelAfterRemount = inst.getLiveClockSeconds(inst.modelClockAnchor, performance.now());
       assert.ok(liveTurnAfterRemount >= 44, `重挂后本轮用时不得归零倒退，实际=${liveTurnAfterRemount}`);
       assert.ok(liveModelAfterRemount >= 44, `重挂后模型用时不得归零倒退，实际=${liveModelAfterRemount}`);
       assert.ok(
@@ -3586,7 +3586,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     });
 
     // 模拟已运行 15 秒并再次收到 remote_unbridged 流式快照：卡片 #val-turn-dur 不得被抹成 '—'
-    inst.turnClockAnchor.anchorMs = Date.now() - 15_000;
+    inst.turnClockAnchor.anchorMs = performance.now() - 15_000;
     inst.tickTurnClock();
     inst.updateMetrics({
       conversationId: 'conv-ssh-p13',
@@ -3674,7 +3674,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     assert.match(popSession.getAttribute('data-exact-summary') || '', /compactions=3/, '初始渲染应含 compactions=3');
 
     // 模拟 3 秒后 tickTurnClock 推进模型时钟
-    inst.modelClockAnchor.anchorMs = Date.now() - 3_000;
+    inst.modelClockAnchor.anchorMs = performance.now() - 3_000;
     inst.tickTurnClock();
     const afterTick = popSession.getAttribute('data-exact-summary') || '';
     assert.match(afterTick, /turns=4; steps=12;/);

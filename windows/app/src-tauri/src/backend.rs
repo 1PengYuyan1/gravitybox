@@ -9,7 +9,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -17,6 +17,89 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const RESTART_BUDGET_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RESTARTS_PER_WINDOW: u32 = 5;
+
+struct RestartBudget {
+    window_start: Instant,
+    count: u32,
+}
+
+impl RestartBudget {
+    fn new() -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+        }
+    }
+}
+
+/// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// ONLY assigned to the embedded GravityBox Node backend child process so abnormal host exits
+/// cannot leave an orphaned `node.exe` locking the install directory. NEVER attached to
+/// `Antigravity.exe`.
+#[cfg(windows)]
+struct BackendJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for BackendJobGuard {}
+#[cfg(windows)]
+unsafe impl Sync for BackendJobGuard {}
+
+#[cfg(windows)]
+impl BackendJobGuard {
+    fn new_kill_on_close() -> Option<Self> {
+        use std::mem::size_of;
+        use std::ptr::null;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                CloseHandle(job);
+            }
+            return None;
+        }
+        Some(Self(job))
+    }
+
+    fn assign_child(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        unsafe {
+            let _ = AssignProcessToJobObject(self.0, child.as_raw_handle() as _);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BackendJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeTarget {
@@ -34,6 +117,11 @@ pub struct BackendManager {
     is_booting: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     owns_process: Arc<AtomicBool>,
+    restart_budget: Mutex<RestartBudget>,
+    #[cfg(windows)]
+    job: Option<BackendJobGuard>,
+    #[cfg(test)]
+    disable_runtime_target: bool,
 }
 
 impl BackendManager {
@@ -53,6 +141,11 @@ impl BackendManager {
             is_booting: Arc::new(AtomicBool::new(false)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             owns_process: Arc::new(AtomicBool::new(false)),
+            restart_budget: Mutex::new(RestartBudget::new()),
+            #[cfg(windows)]
+            job: BackendJobGuard::new_kill_on_close(),
+            #[cfg(test)]
+            disable_runtime_target: false,
         }
     }
 
@@ -70,6 +163,10 @@ impl BackendManager {
     }
 
     pub(crate) fn resolve_runtime_target(&self) -> Option<RuntimeTarget> {
+        #[cfg(test)]
+        if self.disable_runtime_target {
+            return None;
+        }
         // 1. Check production bundled runtime (Tauri resource_dir or executable directory).
         // Always strip Win32 `\\?\` verbatim prefixes so Node.js v22 never receives `\\?\D:\...`
         // (which triggers `EISDIR: illegal operation on a directory, lstat 'D:'`).
@@ -122,7 +219,15 @@ impl BackendManager {
             for anc in start.ancestors().take(8) {
                 let candidate_main = strip_verbatim_prefix(&anc.join("dist").join("main.js"));
                 let candidate_pkg = anc.join("package.json");
-                if candidate_main.is_file() && candidate_pkg.is_file() {
+                let candidate_tauri_conf = anc
+                    .join("windows")
+                    .join("app")
+                    .join("src-tauri")
+                    .join("tauri.conf.json");
+                if candidate_main.is_file()
+                    && candidate_pkg.is_file()
+                    && candidate_tauri_conf.is_file()
+                {
                     let node_exe = std::env::var("GRAVITYBOX_NODE_PATH")
                         .ok()
                         .filter(|s| !s.trim().is_empty())
@@ -176,27 +281,76 @@ impl BackendManager {
         .is_ok()
     }
 
-    /// Ensure the Node 22 GravityBox backend daemon is running.
-    /// If an external backend is already listening on the Named Pipe (e.g., `npm run dev:backend`),
-    /// attaches to it without spawning a duplicate.
-    pub fn ensure_started(&self) -> Result<(), String> {
-        let _start_guard = self.start_lock.lock().unwrap();
+    fn consume_restart_budget(&self) -> Result<u32, String> {
+        let mut budget = self
+            .restart_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if budget.window_start.elapsed() > RESTART_BUDGET_WINDOW {
+            budget.window_start = Instant::now();
+            budget.count = 0;
+        }
+        if budget.count >= MAX_RESTARTS_PER_WINDOW {
+            return Err(
+                "后端在 60 秒内重启次数已达上限，已暂停自动重启。请排查日志后点击「重新连接」。"
+                    .to_string(),
+            );
+        }
+        budget.count += 1;
+        Ok(budget.count)
+    }
+
+    fn reset_restart_budget(&self) {
+        let mut budget = self
+            .restart_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        budget.window_start = Instant::now();
+        budget.count = 0;
+    }
+
+    fn peek_restart_count_in_window(&self) -> u32 {
+        let mut budget = self
+            .restart_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if budget.window_start.elapsed() > RESTART_BUDGET_WINDOW {
+            budget.window_start = Instant::now();
+            budget.count = 0;
+        }
+        budget.count
+    }
+
+    /// Internal locked start routine (PE-07): caller MUST hold `self.start_lock` and pass
+    /// `&MutexGuard<'_, ()>`. Never re-acquires `self.start_lock`.
+    fn ensure_started_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        allow_budget_bypass: bool,
+    ) -> Result<(), String> {
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Ok(());
+            return Err("应用正在退出，跳过后端启动".to_string());
         }
         if self.ping() {
             return Ok(());
         }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，跳过后端启动".to_string());
+        }
 
         // Check if our owned child is already running
         {
-            let mut guard = self.child.lock().unwrap();
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut c) = *guard {
                 if let Ok(None) = c.try_wait() {
                     return Ok(());
                 }
                 *guard = None;
             }
+        }
+
+        if !allow_budget_bypass {
+            self.consume_restart_budget()?;
         }
 
         let target = self.resolve_runtime_target().ok_or_else(|| {
@@ -237,14 +391,23 @@ impl BackendManager {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，跳过后端启动".to_string());
+        }
+
         self.is_booting.store(true, Ordering::SeqCst);
         let child_proc = cmd.spawn().map_err(|e| {
             self.is_booting.store(false, Ordering::SeqCst);
             format!("无法启动 GravityBox Node 后端 ({}): {}", target.node_exe.display(), e)
         })?;
 
+        #[cfg(windows)]
+        if let Some(ref job) = self.job {
+            job.assign_child(&child_proc);
+        }
+
         {
-            let mut guard = self.child.lock().unwrap();
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(child_proc);
         }
         self.owns_process.store(true, Ordering::SeqCst);
@@ -252,7 +415,7 @@ impl BackendManager {
         // Wait briefly for the Named Pipe to become reachable (non-fatal if still warming up)
         let wait_deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < wait_deadline {
-            if self.ping() {
+            if self.shutting_down.load(Ordering::SeqCst) || self.ping() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(80));
@@ -262,13 +425,19 @@ impl BackendManager {
         Ok(())
     }
 
-    /// Background supervisor that detects unexpected backend crashes and restarts automatically.
+    /// Ensure the Node 22 GravityBox backend daemon is running.
+    /// If an external backend is already listening on the Named Pipe (e.g., `npm run dev:backend`),
+    /// attaches to it without spawning a duplicate.
+    pub fn ensure_started(&self) -> Result<(), String> {
+        let guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_started_locked(&guard, false)
+    }
+
+    /// Background supervisor that detects unexpected backend crashes and restarts automatically
+    /// using the shared 60s / 5-attempt circuit breaker.
     pub fn spawn_watchdog(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
         std::thread::spawn(move || {
-            let mut restart_window_start = Instant::now();
-            let mut restarts_in_window: u32 = 0;
-
             loop {
                 std::thread::sleep(Duration::from_millis(1500));
                 if mgr.shutting_down.load(Ordering::SeqCst) {
@@ -279,7 +448,7 @@ impl BackendManager {
                 }
 
                 let exited = {
-                    let mut guard = mgr.child.lock().unwrap();
+                    let mut guard = mgr.child.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut c) = *guard {
                         match c.try_wait() {
                             Ok(Some(_status)) => {
@@ -295,17 +464,13 @@ impl BackendManager {
                 };
 
                 if exited && !mgr.shutting_down.load(Ordering::SeqCst) {
-                    if restart_window_start.elapsed() > Duration::from_secs(60) {
-                        restart_window_start = Instant::now();
-                        restarts_in_window = 0;
-                    }
-                    if restarts_in_window >= 5 {
-                        // Prevent hot restart loop; user can manually reconnect
+                    let count = mgr.peek_restart_count_in_window();
+                    if count >= MAX_RESTARTS_PER_WINDOW {
+                        // Prevent hot restart loop; user can manually reconnect via restart()
                         std::thread::sleep(Duration::from_secs(10));
                         continue;
                     }
-                    restarts_in_window += 1;
-                    let backoff_ms = 600u64 * (1u64 << (restarts_in_window - 1).min(4));
+                    let backoff_ms = 600u64 * (1u64 << count.min(4));
                     std::thread::sleep(Duration::from_millis(backoff_ms));
                     if !mgr.shutting_down.load(Ordering::SeqCst) {
                         let _ = mgr.ensure_started();
@@ -315,18 +480,24 @@ impl BackendManager {
         });
     }
 
+    pub(crate) fn command_timeout(command: &str) -> Duration {
+        match command {
+            "stop" => Duration::from_secs(30),
+            "account_switch" | "account_switch_rollback" | "auto_switch_execute" => {
+                Duration::from_secs(65)
+            }
+            "status" | "ping" | "task_list" => Duration::from_secs(8),
+            _ => Duration::from_secs(45),
+        }
+    }
+
     /// Send an NDJSON command over the Windows Named Pipe with retry/backoff matching `native/Backend.swift`.
     pub fn request(&self, payload: Value) -> Result<Value, String> {
         let command = payload
             .get("command")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let timeout = match command {
-            "stop" => Duration::from_secs(30),
-            "account_switch" => Duration::from_secs(65),
-            "status" | "ping" | "task_list" => Duration::from_secs(8),
-            _ => Duration::from_secs(45),
-        };
+        let timeout = Self::command_timeout(command);
 
         let booting = self.is_booting.load(Ordering::SeqCst) || self.owns_process.load(Ordering::SeqCst);
         let max_attempts: usize = if booting { 10 } else { 3 };
@@ -342,7 +513,8 @@ impl BackendManager {
                     if !retryable || attempt + 1 >= max_attempts {
                         break;
                     }
-                    // On first connection failure, try ensuring backend is started if not shutting down
+                    // On first connection failure, try ensuring backend is started under shared
+                    // 60s/5-attempt circuit breaker if not shutting down.
                     if attempt == 1 && !self.shutting_down.load(Ordering::SeqCst) && command != "stop" {
                         let _ = self.ensure_started();
                     }
@@ -357,25 +529,9 @@ impl BackendManager {
             .unwrap_or_else(|| "后台尚未连接。请稍候，或点击重新连接。".to_string()))
     }
 
-    pub fn restart(&self) -> Result<(), String> {
-        let was_owned = self.owns_process.load(Ordering::SeqCst);
-        self.stop_owned_child();
-        if !was_owned {
-            let _ = send_session_ndjson_request(
-                &self.state_dir,
-                &json!({ "command": "stop" }),
-                Duration::from_millis(1500),
-            );
-            let deadline = Instant::now() + Duration::from_millis(1800);
-            while self.ping() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-        self.shutting_down.store(false, Ordering::SeqCst);
-        self.ensure_started()
-    }
-
-    fn stop_owned_child(&self) {
+    /// Internal locked child shutdown routine (PE-07): caller MUST hold `self.start_lock`.
+    /// Never re-acquires `self.start_lock`.
+    fn stop_owned_child_locked(&self, _guard: &MutexGuard<'_, ()>) {
         let owns = self.owns_process.swap(false, Ordering::SeqCst);
         if owns {
             let _ = send_session_ndjson_request(
@@ -386,7 +542,7 @@ impl BackendManager {
             let deadline = Instant::now() + Duration::from_millis(1800);
             loop {
                 let still_running = {
-                    let mut guard = self.child.lock().unwrap();
+                    let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut c) = *guard {
                         match c.try_wait() {
                             Ok(Some(_)) => {
@@ -408,7 +564,7 @@ impl BackendManager {
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
-            let mut guard = self.child.lock().unwrap();
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mut c) = guard.take() {
                 let _ = c.kill();
                 let _ = c.wait();
@@ -416,9 +572,35 @@ impl BackendManager {
         }
     }
 
+    pub fn restart(&self) -> Result<(), String> {
+        let guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，无法重启后端".to_string());
+        }
+        let was_owned = self.owns_process.load(Ordering::SeqCst);
+        self.reset_restart_budget();
+        self.stop_owned_child_locked(&guard);
+        if !was_owned {
+            let _ = send_session_ndjson_request(
+                &self.state_dir,
+                &json!({ "command": "stop" }),
+                Duration::from_millis(1500),
+            );
+            let deadline = Instant::now() + Duration::from_millis(1800);
+            while self.ping() && Instant::now() < deadline {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err("应用正在退出，无法重启后端".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        self.ensure_started_locked(&guard, true)
+    }
+
     pub fn graceful_stop(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        self.stop_owned_child();
+        let guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_owned_child_locked(&guard);
     }
 }
 
@@ -496,5 +678,76 @@ mod tests {
         assert_eq!(helper, resources.join("gravitybox-win-helper.exe"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn command_timeout_aligns_switch_rollback_and_auto_switch_to_65s() {
+        assert_eq!(BackendManager::command_timeout("account_switch"), Duration::from_secs(65));
+        assert_eq!(
+            BackendManager::command_timeout("account_switch_rollback"),
+            Duration::from_secs(65)
+        );
+        assert_eq!(
+            BackendManager::command_timeout("auto_switch_execute"),
+            Duration::from_secs(65)
+        );
+        assert_eq!(BackendManager::command_timeout("stop"), Duration::from_secs(30));
+        assert_eq!(BackendManager::command_timeout("status"), Duration::from_secs(8));
+        assert_eq!(BackendManager::command_timeout("usage_summary"), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn restart_budget_trips_after_five_attempts_and_resets_cleanly() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = strip_verbatim_prefix(&std::env::temp_dir())
+            .join(format!("gb-budget-test-{}-{}", std::process::id(), stamp));
+        let mut mgr = BackendManager::new_with_options(dir.clone(), None, true);
+        mgr.disable_runtime_target = true;
+        for expected in 1..=MAX_RESTARTS_PER_WINDOW {
+            assert_eq!(mgr.consume_restart_budget().unwrap(), expected);
+        }
+        assert!(mgr.consume_restart_budget().is_err());
+        mgr.reset_restart_budget();
+        assert_eq!(mgr.consume_restart_budget().unwrap(), 1);
+        drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_and_graceful_stop_never_deadlock_pe07() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = strip_verbatim_prefix(&std::env::temp_dir())
+            .join(format!("gb-pe07-test-{}-{}", std::process::id(), stamp));
+        let mut raw_mgr = BackendManager::new_with_options(dir.clone(), None, true);
+        // Isolate from repo-level `dist/main.js` in CI so this test never spawns a real `node` process
+        raw_mgr.disable_runtime_target = true;
+        assert!(raw_mgr.resolve_runtime_target().is_none());
+        let mgr = Arc::new(raw_mgr);
+
+        // Direct restart() when no runtime target exists must return promptly without self-deadlock
+        assert!(mgr.restart().is_err());
+
+        // Concurrent restart() + graceful_stop() must both terminate without deadlock
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let t1 = std::thread::spawn(move || {
+            let _ = m1.restart();
+        });
+        let t2 = std::thread::spawn(move || {
+            m2.graceful_stop();
+        });
+        t1.join().expect("restart thread must not panic or deadlock");
+        t2.join().expect("graceful_stop thread must not panic or deadlock");
+        // After graceful_stop(), restart() must fail closed rather than reviving shutting_down
+        assert!(mgr.restart().is_err());
+
+        drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,6 +4,9 @@ import { GoogleAccountLogin } from './account-oauth.js';
 import { AccountSwitchService } from './account-switch.js';
 import { AccountsManager, accountCredentialReadiness, accountErrorCode, cleanAndLocalizeRefreshError, computeStandbyRefreshStatus, getGoogleClientId, getGoogleClientSecret, hasExpiredQuotaWindow, type Account, type QuotaData } from './accounts.js';
 import { UsageStatsManager } from './usage.js';
+import { getModelMappingEpoch } from './model-catalog.js';
+import { closeSqliteReadPool } from './sqlite-read.js';
+import { parseLocalDateRange } from './usage-speed.js';
 import {
   buildPricingCatalogPayloadSnapshot,
   readInstalledAppBundleVersion,
@@ -43,6 +46,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DictionaryStore, loadDictionary, dictionaryFromEntries, validateEntries, validateTemplateRules, resolveDictionaryForLocale } from './dictionary.js';
+import { DictionaryFeedManager } from './dictionary-feed.js';
 import { bt, getActiveLocale, setActiveLocale, resolveInitialRuntimeLanguage, resolveLocale } from './i18n.js';
 import { Controller, type AssistantStatus, type RemoteSessionState } from './controller.js';
 import {
@@ -62,7 +66,8 @@ import { acquireProcessLease, type ProcessLease } from './process-lock.js';
 import { createHash } from 'node:crypto';
 import { IdempotencyStore, canonicalPayload } from './ipc-idempotency.js';
 export { canonicalPayload } from './ipc-idempotency.js';
-import { loadProxyConfigFromStateDir, redactProxyUrl, resolveEffectiveProxy, setRuntimeProxyConfig } from './proxy.js';
+import { createProxyFetch, loadProxyConfigFromStateDir, redactProxyUrl, resolveEffectiveProxy, setRuntimeProxyConfig } from './proxy.js';
+import { APP_VERSION } from './version.js';
 import {
   appProcesses,
   classifyWindowsProcesses,
@@ -307,10 +312,10 @@ export async function buildDashboardAggregate(deps: DashboardAggregateDeps): Pro
         }
 
         const quotaOverview = sourceAcc ? deps.getAccountQuotaOverview(sourceAcc, { nowMs: dashboardNowMs }) : null;
-        // 有账号但套餐缺失/空串时回落到“待确认”；完全无账号时才保留 FREE 的既有语义。
+        // 套餐缺失或无账号时统一回落到“待确认”，避免瞬态空值误显示为 FREE。
         const activeTier = (!isLiveVerified && liveAccountEmail && !currentAccountId)
           ? resolveUnsavedLiveSubscriptionTier(liveLs, quotaOverview)
-          : (quotaOverview ? normalizeSubscriptionTier(quotaOverview.subscriptionTier) : 'FREE');
+          : (quotaOverview ? normalizeSubscriptionTier(quotaOverview.subscriptionTier) : normalizeSubscriptionTier(''));
 
         const resetTimeStr = formatResetTime(quotaOverview?.resetTime);
 
@@ -417,6 +422,250 @@ export async function buildDashboardAggregate(deps: DashboardAggregateDeps): Pro
   return { accounts, usage, accountsError, usageError };
 }
 
+export const GITHUB_LATEST_RELEASE_URL = 'https://api.github.com/repos/Enzoo404/gravitybox/releases/latest';
+export const GITHUB_RELEASES_PAGE_URL = 'https://github.com/Enzoo404/gravitybox/releases';
+
+export interface ReleaseUpdateCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  publishedAt: string | null;
+  error: string | null;
+}
+
+function normalizeReleaseVersion(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.trim();
+  if (/^v/i.test(cleaned)) cleaned = cleaned.slice(1).trim();
+  const dashIdx = cleaned.indexOf('-');
+  if (dashIdx >= 0) cleaned = cleaned.slice(0, dashIdx);
+  return /^\d+(?:\.\d+){1,3}$/.test(cleaned) ? cleaned : '';
+}
+
+function isNewerSemver(remoteVer: string, currentVer: string): boolean {
+  const r = remoteVer.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const c = currentVer.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const len = Math.max(r.length, c.length, 3);
+  for (let i = 0; i < len; i++) {
+    const rv = r[i] ?? 0;
+    const cv = c[i] ?? 0;
+    if (rv !== cv) return rv > cv;
+  }
+  return false;
+}
+
+function sanitizeHttpsGitHubReleaseUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return GITHUB_RELEASES_PAGE_URL;
+  const trimmed = raw.trim();
+  if (!trimmed) return GITHUB_RELEASES_PAGE_URL;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      (parsed.hostname === 'github.com' || parsed.hostname.endsWith('.github.com'))
+    ) {
+      return parsed.href;
+    }
+  } catch {}
+  return GITHUB_RELEASES_PAGE_URL;
+}
+
+const GITHUB_RELEASE_ALLOWED_HOSTS = new Set(['api.github.com', 'github.com']);
+const MAX_RELEASE_CHECK_REDIRECTS = 3;
+
+function isAllowedHttpsGitHubReleaseEndpoint(url: URL): boolean {
+  return (
+    url.protocol === 'https:' &&
+    !url.username &&
+    !url.password &&
+    GITHUB_RELEASE_ALLOWED_HOSTS.has(url.hostname.toLowerCase())
+  );
+}
+
+function isRedirectStatusCode(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+/** 受控只读 GitHub Release 更新检查：严格 HTTPS-only、禁止降级重定向、超时 8s、零遥测、自动遵循受控代理配置。 */
+export async function checkLatestGitHubRelease(options?: {
+  currentVersion?: string;
+  fetchImpl?: typeof globalThis.fetch;
+  timeoutMs?: number;
+}): Promise<ReleaseUpdateCheckResult> {
+  const currentVersion = normalizeReleaseVersion(options?.currentVersion ?? APP_VERSION) || APP_VERSION;
+  const timeoutMs = Math.max(500, Math.min(8_000, Math.floor(options?.timeoutMs ?? 8_000)));
+  const buildFailure = (error: string): ReleaseUpdateCheckResult => ({
+    ok: false,
+    currentVersion,
+    latestVersion: null,
+    hasUpdate: false,
+    releaseUrl: GITHUB_RELEASES_PAGE_URL,
+    publishedAt: null,
+    error,
+  });
+
+  let currentUrl = new URL(GITHUB_LATEST_RELEASE_URL);
+  if (!isAllowedHttpsGitHubReleaseEndpoint(currentUrl)) {
+    return buildFailure('HTTPS GitHub endpoint required');
+  }
+  const fetchFn = options?.fetchImpl ?? createProxyFetch({ timeoutMs, maxResponseBytes: 512 * 1024 });
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    let response: Response | undefined;
+    for (let hop = 0; hop <= MAX_RELEASE_CHECK_REDIRECTS; hop++) {
+      response = await fetchFn(currentUrl.href, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'GravityBox',
+        },
+        signal,
+      });
+
+      if (response.url) {
+        let finalUrl: URL;
+        try {
+          finalUrl = new URL(response.url);
+        } catch {
+          void response.body?.cancel?.().catch(() => {});
+          return buildFailure('HTTPS GitHub endpoint required');
+        }
+        if (!isAllowedHttpsGitHubReleaseEndpoint(finalUrl)) {
+          void response.body?.cancel?.().catch(() => {});
+          return buildFailure('HTTPS GitHub endpoint required');
+        }
+      }
+
+      if (!isRedirectStatusCode(response.status)) {
+        break;
+      }
+
+      const location = response.headers.get('location')?.trim() ?? '';
+      void response.body?.cancel?.().catch(() => {});
+      if (!location) {
+        return buildFailure(`HTTP ${response.status}`);
+      }
+      if (hop >= MAX_RELEASE_CHECK_REDIRECTS) {
+        return buildFailure('Too many redirects');
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        return buildFailure('Invalid redirect URL');
+      }
+      if (!isAllowedHttpsGitHubReleaseEndpoint(nextUrl)) {
+        return buildFailure('HTTPS GitHub redirect required');
+      }
+      currentUrl = nextUrl;
+    }
+
+    if (!response) {
+      return buildFailure('Too many redirects');
+    }
+    if (!response.ok) {
+      return buildFailure(`HTTP ${response.status}`);
+    }
+    const body = await response.json() as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.draft === true || body.prerelease === true) {
+      return buildFailure(bt('main.response_invalid_format'));
+    }
+    const latestVersion = normalizeReleaseVersion(body.tag_name ?? body.name);
+    if (!latestVersion) {
+      return buildFailure(bt('main.response_invalid_format'));
+    }
+    const releaseUrl = sanitizeHttpsGitHubReleaseUrl(body.html_url);
+    const publishedAt = typeof body.published_at === 'string' && body.published_at.trim()
+      ? body.published_at.trim()
+      : null;
+    return {
+      ok: true,
+      currentVersion,
+      latestVersion,
+      hasUpdate: isNewerSemver(latestVersion, currentVersion),
+      releaseUrl,
+      publishedAt,
+      error: null,
+    };
+  } catch (error) {
+    return buildFailure(sanitizeErrorMessage(error));
+  }
+}
+
+export function sendIpcRequestToEndpoint(
+  endpoint: string,
+  requestPayload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<any> {
+  return new Promise((resolveReply, reject) => {
+    const client = createConnection(endpoint);
+    let buffer = '';
+    let received = 0;
+    let settled = false;
+    const decoder = new StringDecoder('utf8');
+    const finishResolve = (value: any) => {
+      if (!settled) {
+        settled = true;
+        resolveReply(value);
+      }
+    };
+    const finishReject = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    };
+    client.setTimeout(timeoutMs, () => {
+      client.destroy();
+      finishReject(new Error(bt('main.request_timeout')));
+    });
+    client.on('connect', () => client.write(JSON.stringify(requestPayload) + '\n'));
+    client.on('data', bytes => {
+      // CLI 必须与 socket 服务端一样按 UTF-8 流解码：多字节中文可能跨 chunk 边界，
+      // 逐 chunk toString() 会产生 U+FFFD 并损坏 coverage_report/dictionary_export 的 JSON。
+      received += bytes.length;
+      if (received > 4_000_000) {
+        client.destroy();
+        finishReject(new Error(bt('main.response_too_large')));
+        return;
+      }
+      buffer += decoder.write(bytes);
+      if (buffer.includes('\n')) {
+        client.end();
+        try {
+          finishResolve(JSON.parse(buffer.split('\n')[0]!));
+        } catch {
+          finishReject(new Error(bt('main.response_invalid_format')));
+        }
+      }
+    });
+    client.on('end', () => {
+      buffer += decoder.end();
+      if (!settled) {
+        const line = buffer.trim();
+        if (line) {
+          try {
+            finishResolve(JSON.parse(line));
+            return;
+          } catch {}
+        }
+        finishReject(new Error(bt('main.response_invalid_format')));
+      }
+    });
+    client.on('close', () => {
+      if (!settled) {
+        finishReject(new Error(bt('main.assistant_not_running')));
+      }
+    });
+    client.on('error', () => finishReject(new Error(bt('main.assistant_not_running'))));
+  });
+}
+
 export async function request(command: string): Promise<any> {
   const argv = process.argv.slice(2);
   const targetStateDir = resolve(cliOption(argv, '--state-dir', defaultGravityBoxStateDir())!);
@@ -426,21 +675,8 @@ export async function request(command: string): Promise<any> {
   }
   await validateIpcEndpointForClient(target.endpoint);
   const requestPayload = target.authToken ? { command, authToken: target.authToken } : { command };
-  return new Promise((resolveReply, reject) => {
-    const client = createConnection(target.endpoint); let buffer = ''; let received = 0;
-    const decoder = new StringDecoder('utf8');
-    client.setTimeout(['status', 'ping', 'task_list', 'proxy_get'].includes(command) ? 8000 : 120000, () => { client.destroy(); reject(new Error(bt('main.request_timeout'))); });
-    client.on('connect', () => client.write(JSON.stringify(requestPayload) + '\n'));
-    client.on('data', bytes => {
-      // CLI 必须与 socket 服务端一样按 UTF-8 流解码：多字节中文可能跨 chunk 边界，
-      // 逐 chunk toString() 会产生 U+FFFD 并损坏 coverage_report/dictionary_export 的 JSON。
-      received += bytes.length;
-      if (received > 4_000_000) { client.destroy(); reject(new Error(bt('main.response_too_large'))); return; }
-      buffer += decoder.write(bytes);
-      if (buffer.includes('\n')) { client.end(); try { resolveReply(JSON.parse(buffer.split('\n')[0]!)); } catch { reject(new Error(bt('main.response_invalid_format'))); } }
-    });
-    client.on('error', () => reject(new Error(bt('main.assistant_not_running'))));
-  });
+  const timeoutMs = ['status', 'ping', 'task_list', 'proxy_get', 'release_update_check'].includes(command) ? 8000 : 120000;
+  return sendIpcRequestToEndpoint(target.endpoint, requestPayload, timeoutMs);
 }
 async function run() {
   const projectRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -484,12 +720,14 @@ async function run() {
   let configuredHudEnabled: unknown;
   let configuredAppLanguage: unknown;
   let configuredAutoPricingSync: unknown;
+  let configuredAutoDictionarySync: unknown;
   try {
     const parsedCfg = JSON.parse(readFileSync(join(stateDir, 'config.json'), 'utf8'));
     configuredChannel = parsedCfg.applicationChannel;
     configuredHudEnabled = parsedCfg.hudEnabled;
     configuredAppLanguage = parsedCfg.appLanguage;
     configuredAutoPricingSync = parsedCfg.autoPricingSyncEnabled;
+    configuredAutoDictionarySync = parsedCfg.autoDictionarySyncEnabled;
   }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error(bt('main.channel_config_unreadable')); }
   loadProxyConfigFromStateDir(stateDir);
@@ -524,7 +762,11 @@ async function run() {
   let lastLiveSnapshotDedupKey = '';
   async function persistLiveIdeModelsIfPresent(live: Parameters<typeof sanitizeLiveIdeModelsSnapshot>[0]): Promise<void> {
     if (!live?.quota?.models?.length) return;
+    const epochBefore = getModelMappingEpoch();
     registerObservedModelsFromSource(live.quota.models);
+    if (getModelMappingEpoch() !== epochBefore) {
+      usageManager.invalidateUnresolvedModelCache();
+    }
     const appVersion = await readInstalledAppBundleVersion(target.appPath);
     const snapshot = sanitizeLiveIdeModelsSnapshot(live, appVersion);
     if (!snapshot) return;
@@ -671,6 +913,19 @@ async function run() {
   process.once('exit', () => backendLease?.releaseSync());
   process.once('SIGTERM', earlySignalExit);
   process.once('SIGINT', earlySignalExit);
+  let stopping = false;
+  let storeHandle: DictionaryStore | undefined;
+  let controllerHandle: Controller | undefined;
+  let tasksHandle: Tasks | undefined;
+  let serverHandle: ReturnType<typeof createServer> | undefined;
+  let cleanupIpcHandle: (() => Promise<void>) | undefined;
+  let startupPricingSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicPricingSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let startupDictionarySyncTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicDictionarySyncTimer: ReturnType<typeof setInterval> | undefined;
+  let startupQuotaRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let periodicQuotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  let periodicRemoteSyncTimer: ReturnType<typeof setInterval> | undefined;
   try {
   // Preserve the original config once before migrating the retired channel.
   if (configuredChannel === 'insiders') {
@@ -724,6 +979,30 @@ async function run() {
   setActiveLocale(initialLang.resolvedLocale);
   const initialDictInfo = await resolveDictionaryForLocale(baseDir, initialLang.resolvedLocale);
   const store = new DictionaryStore(initialDictInfo.baseDir, userDir);
+  storeHandle = store;
+  let applyChain = Promise.resolve();
+  let writeChain = Promise.resolve();
+  let cacheChain = Promise.resolve();
+  let latestRemoteDictEntries: Record<string, string> | null = null;
+  const dictionaryFeed = new DictionaryFeedManager({
+    stateDir,
+    baseDir,
+    testBaseUrl: process.env.GRAVITYBOX_DICTIONARY_FEED_TEST_BASE_URL,
+    onApplied: async (entries) => {
+      latestRemoteDictEntries = entries;
+      await store.setRemoteLayer(store.baseDir === baseDir ? entries : null);
+      await applyChain;
+      await controllerHandle?.refreshBundleVerification();
+      await writeChain.catch(() => {});
+    },
+  });
+  const hydratedRemoteDict = await dictionaryFeed.hydrateOnStartup(
+    typeof configuredAutoDictionarySync === 'boolean' ? configuredAutoDictionarySync : false
+  );
+  latestRemoteDictEntries = hydratedRemoteDict.entries;
+  if (hydratedRemoteDict.entries && initialDictInfo.baseDir === baseDir) {
+    store.setInitialRemoteLayer(hydratedRemoteDict.entries);
+  }
   let fallback;
   try {
     const cachedRaw = JSON.parse(await readFile(join(channelStateDir, 'last-valid-dictionary.json'), 'utf8'));
@@ -734,8 +1013,6 @@ async function run() {
   }
   catch { fallback = await loadDictionary(initialDictInfo.baseDir); }
   await store.start(fallback);
-  let stopping = false;
-  let writeChain = Promise.resolve();
   let statusTasks:Tasks|undefined;
   let syncRemoteTargetStateAndMaybeTriggerSync: () => void = () => {};
   const environmentRegistry = new EnvironmentRegistry();
@@ -787,9 +1064,10 @@ async function run() {
     if (!Number.isInteger(port) || !origin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error(bt('main.fixture_invalid'));
     fixture = { port, origin };
   }
+  const isAutoQuotaRefreshEnabled = () => [5, 10, 15, 30, 60].includes(accountsManager.getConfiguredQuotaRefreshMinutes());
   const expiredWindowRefreshAt = new Map<string, number>();
   function scheduleExpiredQuotaCorrection(targetId: string | null, quota: QuotaData | null | undefined, nowMs: number = Date.now()): void {
-    if (stopping || fixture) return;
+    if (stopping || fixture || !isAutoQuotaRefreshEnabled()) return;
     if (!hasExpiredQuotaWindow(quota, nowMs)) return;
     const key = targetId || '__live_unsaved__';
     const lastAttempt = expiredWindowRefreshAt.get(key) ?? 0;
@@ -803,7 +1081,6 @@ async function run() {
         .catch(() => {});
     }
   }
-  let applyChain = Promise.resolve();
   const shortcutEnabled = !!fixture;
   let initiallyPaused = initialLang.resolvedLocale === 'en' || !initialDictInfo.hasTargetDictionary;
   let hudEnabled = typeof configuredHudEnabled === 'boolean' ? configuredHudEnabled : true;
@@ -846,6 +1123,7 @@ async function run() {
     reloadDictionary: async () => { await store.reload(); await applyChain; if (store.lastError) throw new Error(store.lastError); },
     onStatus,
   });
+  controllerHandle = controller;
   let lastConnectedRemoteEnvs = new Map<string, { hostLabel: string; state: string; email: string }>();
   const lastRemoteHeartbeatAtMs = new Map<string, number>();
   const remoteLastSyncedAtSec = new Map<string, number>();
@@ -876,8 +1154,11 @@ async function run() {
     },
     resolveMatchedLocalAccountId: matchCachedAccountId,
     getBillingPrices: () => usageManager.getBillingPricingTable(),
+    // 远端配额刷新统一交由首次探测、按配置周期的 maybeScheduleAutoQuotaRefresh 及手动刷新负责，
+    // 避免每 45 秒一次的用量同步身份复核绕过刷新周期或在「仅手动」模式下后台拉取配额。
+    includeQuotaInIdentityProbe: false,
     onIdentityObserved: info => {
-      if (info.live.quota?.models?.length) {
+      if (info.quotaIncluded !== false && info.live.quota?.models?.length) {
         registerObservedModelsFromSource(info.live.quota.models);
       }
       controller.applyObservedRemoteIdentity({
@@ -885,6 +1166,7 @@ async function run() {
         remoteKey: info.remoteKey,
         live: info.live,
         observedAtMs: info.observedAtMs,
+        quotaIncluded: info.quotaIncluded,
         matchAccountId: matchCachedAccountId,
         getQuotaOverview: (quota, nowMs) => accountsManager.getAccountQuotaOverview({ quota }, { nowMs }),
       });
@@ -1111,14 +1393,16 @@ async function run() {
       accountsManager.getAccountQuotaOverview({ quota }, { nowMs });
 
     const nowMs = Date.now();
+    const autoRefreshEnabled = isAutoQuotaRefreshEnabled();
     let sessions: RemoteSessionState[];
     if (options?.nonBlocking) {
       sessions = controller.getRemoteSessionsSnapshot(nowMs);
       const needsBgProbe = sessions.some(
-        s => s.state === 'connected' && (!s.observedAt || nowMs - s.observedAt >= 30_000)
+        s => s.state === 'connected' && (!s.observedAt || (autoRefreshEnabled && nowMs - s.observedAt >= 30_000))
       );
       if (needsBgProbe) {
         void controller.probeRemoteSessions({
+          onlyUnobserved: !autoRefreshEnabled,
           matchAccountId,
           getQuotaOverview,
         }).then(probed => {
@@ -1132,6 +1416,7 @@ async function run() {
     } else {
       sessions = await controller.probeRemoteSessions({
         force: options?.force,
+        onlyUnobserved: !options?.force && !autoRefreshEnabled,
         remoteKey: options?.remoteKey,
         environmentId: options?.environmentId,
         matchAccountId,
@@ -1152,7 +1437,7 @@ async function run() {
 
     return buildUnifiedEnvironmentSnapshot({ nowMs, remoteSessionsOverride: sessions }).remoteSessions;
   }
-  const tasks = new Tasks(stateDir, () => onStatus(controller.snapshot()));statusTasks=tasks; await tasks.start();
+  const tasks = new Tasks(stateDir, () => onStatus(controller.snapshot()));statusTasks=tasks;tasksHandle=tasks; await tasks.start();
   usageManager.setOnPricingUpdated(() => {
     onStatus(controller.snapshot());
     void controller.refreshHudForPricingChange().catch(() => {});
@@ -1165,7 +1450,10 @@ async function run() {
     setActiveLocale(resolved);
     usageManager.invalidateCache();
     const nextDictInfo = await resolveDictionaryForLocale(baseDir, resolved);
-    await store.setBaseDir(nextDictInfo.baseDir);
+    await store.setBaseDir(
+      nextDictInfo.baseDir,
+      nextDictInfo.baseDir === baseDir ? latestRemoteDictEntries : null
+    );
     const shouldTranslate = resolved !== 'en' && nextDictInfo.hasTargetDictionary;
     await saveRuntimePreferences({ language: requested, translationEnabled: shouldTranslate });
     if (!shouldTranslate) cancelRunningDeepScan();
@@ -1175,7 +1463,6 @@ async function run() {
     });
     return shouldTranslate;
   };
-  let cacheChain = Promise.resolve();
   const cache = () => { const value = store.current; cacheChain = cacheChain.catch(() => {}).then(() => atomicJson(join(channelStateDir, 'last-valid-dictionary.json'), value)); cacheChain.catch(() => {}); };
   cache();
   if (store.lastError) controller.dictionaryError(store.lastError);
@@ -1242,17 +1529,61 @@ async function run() {
     if (live?.email && !currentId) return null;
     return accountsManager.selectBestAccount(config, { currentId, currentEmail: detectedEmail ?? undefined, currentQuota: live?.quota });
   }
+  let shutdownPromise: Promise<void> | null = null;
+  const runShutdownCleanup = (options?: { releaseLease?: boolean }) => {
+    if (shutdownPromise) return shutdownPromise;
+    stopping = true;
+    if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
+    if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
+    if (startupDictionarySyncTimer) clearTimeout(startupDictionarySyncTimer);
+    if (periodicDictionarySyncTimer) clearInterval(periodicDictionarySyncTimer);
+    if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
+    if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
+    try { serverHandle?.close(); } catch {}
+    shutdownPromise = (async () => {
+      try {
+        await accountLogin.close().catch(() => {});
+        await tasks.stop().catch(() => {});
+        try { store.close(); } catch {}
+        await controller.stop().catch(() => {});
+        await remoteSyncCoordinator.shutdown(2000).catch(() => {});
+        await usageManager.shutdown(3000).catch(() => {});
+        await closeSqliteReadPool().catch(() => {});
+        await liveSnapshotWriteChain.catch(() => {});
+        await writeChain.catch(() => {});
+        await cacheChain.catch(() => {});
+      } finally {
+        await cleanupIpc();
+        if (options?.releaseLease !== false) {
+          await backendLease?.release().catch(() => {});
+        }
+      }
+    })();
+    return shutdownPromise;
+  };
   const server = createServer(client => {
     // 首行请求接收前采用 10s 短超时；解析出合法指令后再切换至 120s 长操作超时
     client.setTimeout(10_000, () => client.destroy());
     let input = ''; let received = 0; let handled = false; let parsed: any; let ownsIdempotency=false;
-    const reply = (value: unknown) => {
-      if(ownsIdempotency){ownsIdempotency=false;idempotencyStore.complete(String(parsed.idempotencyKey),value);}
-      if (client.destroyed) return;
+    const reply = (value: unknown, onFlushed?: () => void) => {
+      if (ownsIdempotency) {
+        ownsIdempotency = false;
+        const key = String(parsed.idempotencyKey);
+        if (value && typeof value === 'object' && (value as { ok?: unknown }).ok === false) {
+          idempotencyStore.fail(key, value);
+        } else {
+          idempotencyStore.complete(key, value);
+        }
+      }
+      if (client.destroyed) {
+        onFlushed?.();
+        return;
+      }
       const withId = (parsed?.id !== undefined && typeof value === 'object' && value !== null)
         ? { id: parsed.id, ...(value as any), ...(parsed.requestId !== undefined ? { requestId: parsed.requestId } : {}) }
         : { ...(value as any), ...(parsed?.requestId !== undefined ? { requestId: parsed.requestId } : {}) };
-      client.end(JSON.stringify(withId) + '\n');
+      client.end(JSON.stringify(withId) + '\n', onFlushed);
     };
     client.on('error', () => {});
     const decoder = new StringDecoder('utf8');
@@ -1298,7 +1629,7 @@ async function run() {
         (async () => {
           let activeAccountEmail = '';
           let activeFiveHourQuota: number | null = null;
-          let activeSubscriptionTier = 'FREE';
+          let activeSubscriptionTier = normalizeSubscriptionTier('');
           let liveAccountEmail: string | null = null;
           let accountsRevision = '';
           const statusNowMs = Date.now();
@@ -1558,7 +1889,10 @@ async function run() {
                 quotaSourceEnvironmentId: fused.quotaSourceEnvironmentId,
                 activeRemoteEnvIds: fused.activeRemoteEnvIds,
               });
-              return { id: acc.id, ...(projected ?? {}) };
+              return {
+                id: acc.id,
+                ...(projected ?? {}),
+              };
             }));
             accountsWithQuota.sort((a, b) => {
               const aActive = a.id === effectiveActiveId ? 1 : 0;
@@ -1618,35 +1952,33 @@ async function run() {
           let hasRunningTask = false;
           let taskReason = '';
           let maxLsCpu = 0;
-          try {
-            if (isWindows()) {
-              const stableRoots = new Set<string>([target.appPath]);
-              const insidersRoots = new Set<string>();
-              for (const dir of defaultAntigravityInstallDirs()) {
-                stableRoots.add(join(dir, 'Antigravity'));
-                insidersRoots.add(join(dir, 'Antigravity - Insiders'));
-                insidersRoots.add(join(dir, 'Antigravity Insiders'));
-                insidersRoots.add(join(dir, 'Antigravity-Insiders'));
-              }
-              const procs = await appProcesses([...stableRoots, ...insidersRoots]);
-              const classified = classifyWindowsProcesses(procs, target.appPath);
-              uiRunning = classified.uiRunning;
-              insidersRunning = classified.insidersRunning;
-              detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
-              detachedDaemonKinds = classified.detachedDaemonKinds;
-            } else {
-              const classified = await sampleAntigravityProcesses({
-                appPath: target.appPath,
-                checkInsiders: true,
-                insidersPrefix: '/Applications/Antigravity - Insiders.app/Contents/',
-              });
-              uiRunning = classified.uiRunning;
-              insidersRunning = classified.insidersRunning;
-              detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
-              detachedDaemonKinds = classified.detachedDaemonKinds;
-              maxLsCpu = classified.maxLsCpu;
+          if (isWindows()) {
+            const stableRoots = new Set<string>([target.appPath]);
+            const insidersRoots = new Set<string>();
+            for (const dir of defaultAntigravityInstallDirs()) {
+              stableRoots.add(join(dir, 'Antigravity'));
+              insidersRoots.add(join(dir, 'Antigravity - Insiders'));
+              insidersRoots.add(join(dir, 'Antigravity Insiders'));
+              insidersRoots.add(join(dir, 'Antigravity-Insiders'));
             }
-          } catch {}
+            const procs = await appProcesses([...stableRoots, ...insidersRoots]);
+            const classified = classifyWindowsProcesses(procs, target.appPath);
+            uiRunning = classified.uiRunning;
+            insidersRunning = classified.insidersRunning;
+            detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
+            detachedDaemonKinds = classified.detachedDaemonKinds;
+          } else {
+            const classified = await sampleAntigravityProcesses({
+              appPath: target.appPath,
+              checkInsiders: true,
+              insidersPrefix: '/Applications/Antigravity - Insiders.app/Contents/',
+            });
+            uiRunning = classified.uiRunning;
+            insidersRunning = classified.insidersRunning;
+            detachedDaemons = classified.detachedDaemons.map(d => ({ pid: d.pid, kind: d.kind }));
+            detachedDaemonKinds = classified.detachedDaemonKinds;
+            maxLsCpu = classified.maxLsCpu;
+          }
           const stableRunning = uiRunning;
           const appRunning = uiRunning || insidersRunning;
           const detachedDaemonCount = detachedDaemons.length;
@@ -1660,29 +1992,12 @@ async function run() {
               taskReason = cdpState.reason || bt('main.task.active_inference');
             }
           }
-          // Only fall back to active trajectory write + high LS CPU when CDP is not connected to any page.
-          if ((uiRunning || detachedDaemonKinds.includes('language_server')) && !cdpChecked && !hasRunningTask && maxLsCpu >= 20.0) {
-            try {
-              const nowMs = Date.now();
-              const allowedDataDirs = new Set<string>(ALLOWED_DATA_DIRECTORY_NAMES);
-              const entries = await readdir(geminiDir, { withFileTypes: true }).catch(() => [] as any[]);
-              for (const entry of entries) {
-                if (!entry.isDirectory() || !allowedDataDirs.has(entry.name)) continue;
-                const convDir = join(geminiDir, entry.name, 'conversations');
-                const dirSt = await lstat(convDir).catch(() => null);
-                if (!dirSt) continue;
-                const files = (await readdir(convDir).catch(() => [] as string[])).filter(f => f.endsWith('.pb'));
-                for (let i = 0; i < files.length; i += 32) {
-                  const stats = await Promise.all(files.slice(i, i + 32).map(f => lstat(join(convDir, f)).catch(() => null)));
-                  if (stats.some(st => st && nowMs - st.mtimeMs < 3000)) {
-                    hasRunningTask = true;
-                    taskReason = bt('main.task.active_session');
-                    break;
-                  }
-                }
-                if (hasRunningTask) break;
-              }
-            } catch {}
+          // Only fall back to active trajectory write when CDP is not connected to any page.
+          if ((uiRunning || detachedDaemonKinds.includes('language_server')) && !cdpChecked && !hasRunningTask) {
+            if (await detectActivePbConversationWrite(geminiDir, { lsAlive: true, maxLsCpu })) {
+              hasRunningTask = true;
+              taskReason = bt('main.task.active_session');
+            }
           }
           const sshSummary = controller.getActiveSshWindowsSummary();
           reply({
@@ -1701,13 +2016,18 @@ async function run() {
             activeSshWindowsCount: sshSummary.count,
             activeSshHosts: sshSummary.hosts,
           });
-        })().catch(error => reply({ ok: false, state: 'unknown', error: sanitizeErrorMessage(error) }));
+        })().catch(error => reply({ ok: false, state: 'unknown', safe: false, error: sanitizeErrorMessage(error) }));
         return;
       }
       // 只读及自管理锁的配额刷新命令直接并发响应，不阻塞在全局写锁 commandChain 队列后
       const isReadOnlyAutoSwitch = command === 'auto_switch_best' && parsed.execute !== true;
-      if (['proxy_get', 'maintenance_scan', 'maintenance_history', 'account_recovery_info', 'auto_switch_get', 'usage_snapshot_release', 'usage_events', 'usage_summary', 'usage_ledger_review', 'api_pricing_get', 'pricing_sync_status', 'quota_refresh', 'quota_refresh_start', 'remote_quota_refresh'].includes(command) || isReadOnlyAutoSwitch) {
+      if (['proxy_get', 'maintenance_scan', 'maintenance_history', 'account_recovery_info', 'auto_switch_get', 'usage_snapshot_release', 'usage_events', 'usage_summary', 'usage_ledger_review', 'api_pricing_get', 'pricing_sync_status', 'dictionary_sync_status', 'quota_refresh', 'quota_refresh_start', 'remote_quota_refresh', 'release_update_check'].includes(command) || isReadOnlyAutoSwitch) {
         (async () => {
+          if (command === 'release_update_check') {
+            const result = await checkLatestGitHubRelease();
+            reply(result);
+            return;
+          }
           if (command === 'proxy_get') {
             const resolved = await resolveEffectiveProxy({ forceRefreshSystem: parsed.force === true });
             reply({
@@ -1832,6 +2152,7 @@ async function run() {
             }
           }
           if (command === 'pricing_sync_status') { await syncActiveOfficialModelsToUsageManager(); reply({ ok: true, status: await usageManager.getPricingSyncStatus() }); return; }
+          if (command === 'dictionary_sync_status') { reply({ ok: true, status: dictionaryFeed.getStatus() }); return; }
           if (command === 'usage_ledger_review') { reply({ ok: true, review: await usageManager.ledgerReview() }); return; }
           if (command === 'maintenance_scan') { reply(await cacheMaintenance.scan({ retentionDays: parsed.retentionDays })); return; }
           if (command === 'maintenance_history') { reply({ ok: true, snapshots: await cacheMaintenance.history() }); return; }
@@ -1853,7 +2174,12 @@ async function run() {
           }
           if (command === 'usage_snapshot_release') { usageManager.releaseSnapshot(String(parsed.snapshotId ?? '')); reply({ ok: true }); return; }
           if (command === 'usage_events') {
-            const period = ['today', '7d', '30d', 'all'].includes(String(parsed.period)) ? String(parsed.period) : 'today';
+            const period = ['today', '7d', '30d', 'all', 'custom'].includes(String(parsed.period)) ? String(parsed.period) : 'today';
+            const hasSnapshotId = typeof parsed.snapshotId === 'string' && parsed.snapshotId.trim().length > 0;
+            const hasExplicitDates = parsed.startDate !== undefined || parsed.endDate !== undefined;
+            const customRange = period === 'custom' && (hasExplicitDates || !hasSnapshotId)
+              ? parseLocalDateRange(parsed.startDate, parsed.endDate)
+              : undefined;
             const force = Boolean(parsed.force);
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;
@@ -1874,13 +2200,18 @@ async function run() {
                 parsed.pinSnapshot === true,
                 force,
                 targetAccountId,
-                targetEnvironmentId
+                targetEnvironmentId,
+                customRange
               ),
             });
             return;
           }
           if (command === 'usage_summary') {
             const force = Boolean(parsed.force);
+            const rawPeriod = parsed.period;
+            const customRange = rawPeriod === 'custom'
+              ? parseLocalDateRange(parsed.startDate, parsed.endDate)
+              : undefined;
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;
             await syncActiveAccountToUsageManager().catch(() => {});
@@ -1889,7 +2220,7 @@ async function run() {
             } else {
               syncRemoteTargetStateAndMaybeTriggerSync();
             }
-            const usage = await usageManager.getUsageSummary(force, targetAccountId, targetEnvironmentId);
+            const usage = await usageManager.getUsageSummary(force, targetAccountId, targetEnvironmentId, customRange);
             if (usage.generated_at && usage.generated_at > 0) {
               cachedLocalUsageSyncedAtSec = usage.generated_at;
             }
@@ -1897,7 +2228,7 @@ async function run() {
               availableEnvironments: usage.available_environments,
             });
             reply(
-              projectUsagePeriodSummary(usage, parsed.period, {
+              projectUsagePeriodSummary(usage, rawPeriod, {
                 includeAllPeriods:
                   (!targetAccountId || targetAccountId === 'all') &&
                   (!targetEnvironmentId || targetEnvironmentId === 'all'),
@@ -1934,6 +2265,28 @@ async function run() {
             const res=await usageManager.syncRemotePricing(parsed.feedUrl,true);
             const catalogPayload=await buildPricingCatalogPayload();
             reply({ok:true,...res,...catalogPayload,status:await usageManager.getPricingSyncStatus()});
+            return;
+          }
+          if (command === 'dictionary_sync_set') {
+            const enabled = parsed.enabled === true;
+            await dictionaryFeed.setAutoSyncEnabled(enabled);
+            if (enabled) maybeScheduleAutoDictionarySync('enabled');
+            reply({ ok: true, status: dictionaryFeed.getStatus() });
+            return;
+          }
+          if (command === 'dictionary_sync_check') {
+            // 安全红线：严禁从 IPC 接受外部 feedUrl，仅允许内置官方白名单源或受控测试环境变量
+            const res = await dictionaryFeed.syncNow({ force: true });
+            await writeChain.catch(() => {});
+            await cacheChain.catch(() => {});
+            reply({ ok: true, ...res, status: dictionaryFeed.getStatus() });
+            return;
+          }
+          if (command === 'dictionary_sync_clear') {
+            const syncStatus = await dictionaryFeed.clearRemoteCache();
+            await writeChain.catch(() => {});
+            await cacheChain.catch(() => {});
+            reply({ ok: true, status: syncStatus });
             return;
           }
           if (command === 'proxy_set') {
@@ -2071,8 +2424,8 @@ async function run() {
           if (command === 'account_oauth_cancel') { reply({ ok: true, ...accountLogin.cancel(String(parsed.id || '')) }); return; }
           if (command === 'account_add_token_start') {
             const refreshToken = String(parsed.refreshToken || '');
-            const taskId = tasks.begin('account-add', bt('main.task.account_add_title'), async (_signal, _progress, commit) => {
-              commit();
+            const taskId = tasks.begin('account-add', bt('main.task.account_add_title'), async (signal, _progress, _commit) => {
+              signal.throwIfAborted();
               const acc = await accountsManager.addAccountWithRefreshToken(refreshToken);
               return { ok: true, message: bt('main.task.account_add_done', { email: acc.email }) };
             });
@@ -2170,26 +2523,18 @@ async function run() {
           else if (command === 'toggle') {if(!fixture)throw new Error(bt('main.shortcut_removed'));await controller.toggleLanguage();}
           else if (command === 'reload') await store.reload();
           else if (command === 'stop') {
-            stopping = true;
-            clearTimeout(startupPricingSyncTimer);
-            clearInterval(periodicPricingSyncTimer);
-            clearTimeout(startupQuotaRefreshTimer);
-            clearInterval(periodicQuotaRefreshTimer);
-            clearInterval(periodicRemoteSyncTimer);
-            server.close();
-            try {
-              await accountLogin.close().catch(() => {});
-              await tasks.stop().catch(() => {});
-              try { store.close(); } catch {}
-              await controller.stop().catch(() => {});
-              await writeChain.catch(() => {});
-              await cacheChain.catch(() => {});
-              reply({ ok: true, status: controller.snapshot() });
-            } finally {
-              await cleanupIpc();
+            await runShutdownCleanup({ releaseLease: false });
+            let finalized = false;
+            let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+            const finalizeExit = async () => {
+              if (finalized) return;
+              finalized = true;
+              if (fallbackTimer) clearTimeout(fallbackTimer);
               await backendLease?.release().catch(() => {});
-              setTimeout(() => process.exit(0), 100);
-            }
+              process.exit(0);
+            };
+            fallbackTimer = setTimeout(() => { void finalizeExit(); }, 500);
+            reply({ ok: true, status: controller.snapshot() }, () => { void finalizeExit(); });
             return;
           }
           else throw new Error(bt('main.unknown_command'));
@@ -2199,6 +2544,7 @@ async function run() {
       });
     });
   });
+  serverHandle = server;
   let autoPricingSyncInFlight: Promise<void> | null = null;
   maybeScheduleAutoPricingSync = (reason, unpricedKeys) => {
     if (stopping || !usageManager.isAutoRemotePricingSyncEnabled()) return;
@@ -2224,65 +2570,88 @@ async function run() {
       autoPricingSyncInFlight = null;
     });
   };
-  const startupPricingSyncTimer = setTimeout(() => maybeScheduleAutoPricingSync('startup'), 3_000);
+  startupPricingSyncTimer = setTimeout(() => maybeScheduleAutoPricingSync('startup'), 3_000);
   startupPricingSyncTimer.unref();
-  const periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
+  periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
   periodicPricingSyncTimer.unref();
+  let autoDictionarySyncInFlight: Promise<void> | null = null;
+  let maybeScheduleAutoDictionarySync: (reason: 'startup' | 'timer' | 'enabled') => void = () => {};
+  maybeScheduleAutoDictionarySync = () => {
+    if (stopping || fixture || !dictionaryFeed.isAutoSyncEnabled()) return;
+    if (process.env.GRAVITYBOX_DISABLE_AUTO_DICTIONARY_NETWORK === '1') return;
+    if (!dictionaryFeed.isAutoSyncDue()) return;
+    if (autoDictionarySyncInFlight) return;
+    autoDictionarySyncInFlight = (async () => {
+      try {
+        await dictionaryFeed.syncNow({ force: false });
+      } catch {}
+    })().finally(() => {
+      autoDictionarySyncInFlight = null;
+    });
+  };
+  startupDictionarySyncTimer = setTimeout(() => maybeScheduleAutoDictionarySync('startup'), 4_000);
+  startupDictionarySyncTimer.unref();
+  periodicDictionarySyncTimer = setInterval(() => maybeScheduleAutoDictionarySync('timer'), 3_600_000);
+  periodicDictionarySyncTimer.unref();
+  const probeOverdueRemoteSessions = async (overdueRemoteKeys: string[]): Promise<void> => {
+    if (overdueRemoteKeys.length === 0 || stopping) return;
+    const idx = await accountsManager.loadIndex().catch(() => null);
+    const matchAccountId = (email: string): string | null => {
+      if (!idx || !email) return null;
+      const targetEmail = email.toLowerCase();
+      return idx.accounts.find(a => a.email.toLowerCase() === targetEmail)?.id ?? null;
+    };
+    const getQuotaOverview = (quota: QuotaData, tsMs: number) =>
+      accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs });
+    const refreshed = await Promise.all(
+      overdueRemoteKeys.map(rk =>
+        controller.probeRemoteSessions({
+          force: true,
+          remoteKey: rk,
+          matchAccountId,
+          getQuotaOverview,
+        }).catch(() => [])
+      )
+    );
+    for (const list of refreshed) {
+      for (const s of list) {
+        if (s.quota?.models?.length) registerObservedModelsFromSource(s.quota.models);
+      }
+    }
+    syncRemoteTargetStateAndMaybeTriggerSync();
+    if (!stopping) onStatus(controller.snapshot());
+  };
   let autoQuotaRefreshCheckInFlight = false;
   let lastAutoQuotaRefreshStartAt = 0;
   let lastAutoQuotaRefreshIntervalMinutes = 0;
-  const preExpirySnapFired = new Set<string>();
   const maybeScheduleAutoQuotaRefresh = () => {
     if (stopping || fixture || process.env.GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH === '1') return;
     if (autoQuotaRefreshCheckInFlight) return;
-    const hasLocalOAuthClient = hasLocalOAuthClientConfigured();
     const minutes = accountsManager.getConfiguredQuotaRefreshMinutes();
     const validInterval = [5, 10, 15, 30, 60].includes(minutes);
+    if (!validInterval) return;
+    const hasLocalOAuthClient = hasLocalOAuthClientConfigured();
     const cooldownMs = minutes * 60_000;
-    const autoIntervalDue = validInterval && !(lastAutoQuotaRefreshIntervalMinutes === minutes && Date.now() - lastAutoQuotaRefreshStartAt < cooldownMs);
+    const autoIntervalDue = !(lastAutoQuotaRefreshIntervalMinutes === minutes && Date.now() - lastAutoQuotaRefreshStartAt < cooldownMs);
     const onlineSshSessions = controller.getRemoteSessionsSnapshot().filter(s => s.state === 'connected');
-    if (!autoIntervalDue && hasLocalOAuthClient && onlineSshSessions.length === 0) return;
+    if (!autoIntervalDue && onlineSshSessions.length === 0) return;
     autoQuotaRefreshCheckInFlight = true;
     void (async () => {
       try {
         const nowMs = Date.now();
         const nowSec = nowMs / 1000;
         const staleMs = accountsManager.getConfiguredQuotaStaleSeconds() * 1000;
-        const sshRefreshIntervalMs = validInterval ? Math.min(cooldownMs, staleMs) : staleMs;
+        const sshRefreshIntervalMs = Math.min(cooldownMs, staleMs);
 
-        // 1. 在线 SSH 主机纳入定时静默配额刷新（即使本机无 OAuth 或未配置本地备用号也独立生效）
+        // 1. 在线 SSH 主机纳入定时静默配额刷新
         const overdueRemoteKeys = onlineSshSessions
           .filter(s => !s.observedAt || nowMs - s.observedAt >= sshRefreshIntervalMs)
           .map(s => s.remoteKey);
         if (overdueRemoteKeys.length > 0 && !stopping) {
-          const idx = await accountsManager.loadIndex().catch(() => null);
-          const matchAccountId = (email: string): string | null => {
-            if (!idx || !email) return null;
-            const targetEmail = email.toLowerCase();
-            return idx.accounts.find(a => a.email.toLowerCase() === targetEmail)?.id ?? null;
-          };
-          const getQuotaOverview = (quota: QuotaData, tsMs: number) =>
-            accountsManager.getAccountQuotaOverview({ quota }, { nowMs: tsMs });
-          const refreshed = await Promise.all(
-            overdueRemoteKeys.map(rk =>
-              controller.probeRemoteSessions({
-                force: true,
-                remoteKey: rk,
-                matchAccountId,
-                getQuotaOverview,
-              }).catch(() => [])
-            )
-          );
-          for (const list of refreshed) {
-            for (const s of list) {
-              if (s.quota?.models?.length) registerObservedModelsFromSource(s.quota.models);
-            }
-          }
-          syncRemoteTargetStateAndMaybeTriggerSync();
-          if (!stopping) onStatus(controller.snapshot());
+          await probeOverdueRemoteSessions(overdueRemoteKeys);
         }
 
-        if (autoIntervalDue && tasks.list().some(t => t.state === 'running')) return;
+        if (!autoIntervalDue || tasks.list().some(t => t.state === 'running')) return;
         const index = await accountsManager.loadIndex();
         const enabledSummaries = index.accounts.filter(acc => !acc.disabled);
         if (enabledSummaries.length === 0) return;
@@ -2311,26 +2680,13 @@ async function run() {
           });
           const lastUpdated = saved.quota?.last_updated ?? 0;
 
-          // Pre-expiry Last-Mile Snap: refresh standby account silently shortly before its harvested access token expires.
-          if (!hasLocalOAuthClient && !isActive && !isRemoteActive) {
-            const exp = saved.token?.expiry_timestamp;
-            const hasValidAccess = Boolean(saved.token?.access_token && saved.token.access_token !== 'pending_refresh');
-            const ttl = typeof exp === 'number' && Number.isFinite(exp) ? exp - nowSec : -1;
-            const snapKey = `${saved.id}:${exp}`;
-            if (hasValidAccess && ttl >= 315 && ttl <= 420 && nowSec - lastUpdated >= 300 && !preExpirySnapFired.has(snapKey)) {
-              if (preExpirySnapFired.size > 500) preExpirySnapFired.clear();
-              preExpirySnapFired.add(snapKey);
-              void accountsManager.refreshQuota(saved.id).catch(() => {});
-            }
-          }
-
-          if (autoIntervalDue && standbyStatus.canBackgroundRefresh) {
+          if (standbyStatus.canBackgroundRefresh) {
             if (!lastUpdated || nowSec - lastUpdated >= intervalSec) {
               hasOverdueAccount = true;
             }
           }
         }
-        if (!autoIntervalDue || !hasOverdueAccount || stopping) return;
+        if (!hasOverdueAccount || stopping) return;
         if (tasks.list().some(t => t.state === 'running')) return;
         lastAutoQuotaRefreshStartAt = Date.now();
         lastAutoQuotaRefreshIntervalMinutes = minutes;
@@ -2340,11 +2696,11 @@ async function run() {
       autoQuotaRefreshCheckInFlight = false;
     });
   };
-  const startupQuotaRefreshTimer = setTimeout(() => maybeScheduleAutoQuotaRefresh(), 5_000);
+  startupQuotaRefreshTimer = setTimeout(() => maybeScheduleAutoQuotaRefresh(), 5_000);
   startupQuotaRefreshTimer.unref();
-  const periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
+  periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
   periodicQuotaRefreshTimer.unref();
-  const periodicRemoteSyncTimer = setInterval(() => {
+  periodicRemoteSyncTimer = setInterval(() => {
     if (stopping || fixture) return;
     syncRemoteTargetStateAndMaybeTriggerSync();
     remoteSyncCoordinator.triggerSync();
@@ -2361,6 +2717,7 @@ async function run() {
       process.umask(previousUmask);
     }
   }
+  cleanupIpcHandle = cleanupIpc;
   server.on('error', error => {
     console.error(`[GravityBox] ${sanitizeError(error?.message ?? bt('main.uncaught_exception'))}`);
   });
@@ -2370,26 +2727,14 @@ async function run() {
     await finalizeIpcEndpointAfterListen(socketPath);
   }
   const stop = async (code = 0) => {
-    if (stopping) return; stopping = true;
-    clearTimeout(startupPricingSyncTimer);
-    clearInterval(periodicPricingSyncTimer);
-    clearTimeout(startupQuotaRefreshTimer);
-    clearInterval(periodicQuotaRefreshTimer);
-    clearInterval(periodicRemoteSyncTimer);
-    server.close();
-    try {
-      await commandChain.catch(() => {});
-      await accountLogin.close().catch(() => {});
-      await tasks.stop().catch(() => {});
-      try { store.close(); } catch {}
-      await controller.stop().catch(() => {});
-      await writeChain.catch(() => {});
-      await cacheChain.catch(() => {});
-    } finally {
-      await cleanupIpc();
-      await backendLease?.release().catch(() => {});
-      process.exit(code);
+    if (stopping) {
+      await shutdownPromise?.catch(() => {});
+      return;
     }
+    stopping = true;
+    await commandChain.catch(() => {});
+    await runShutdownCleanup();
+    process.exit(code);
   };
   process.off('SIGTERM', earlySignalExit); process.off('SIGINT', earlySignalExit);
   process.on('SIGTERM', () => void stop()); process.on('SIGINT', () => void stop());
@@ -2434,13 +2779,83 @@ async function run() {
   await controller.start();
   void syncActiveAccountToUsageManager(true).catch(() => {});
   } catch (error) {
-    if (windowsIpcSession) {
+    stopping = true;
+    if (startupPricingSyncTimer) clearTimeout(startupPricingSyncTimer);
+    if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
+    if (startupDictionarySyncTimer) clearTimeout(startupDictionarySyncTimer);
+    if (periodicDictionarySyncTimer) clearInterval(periodicDictionarySyncTimer);
+    if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
+    if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
+    try { serverHandle?.close(); } catch {}
+    await accountLogin.close().catch(() => {});
+    await tasksHandle?.stop().catch(() => {});
+    try { storeHandle?.close(); } catch {}
+    await controllerHandle?.stop().catch(() => {});
+    await usageManager.shutdown().catch(() => {});
+    await closeSqliteReadPool().catch(() => {});
+    await liveSnapshotWriteChain.catch(() => {});
+    if (cleanupIpcHandle) {
+      await cleanupIpcHandle().catch(() => {});
+    } else if (windowsIpcSession) {
       await cleanupIpcSession(stateDir, process.pid).catch(() => {});
     }
     await backendLease?.release().catch(() => {});
     throw error;
   }
 }
+/**
+ * Read-only `.pb` activity probe used by `account_switch_preflight` when CDP is unavailable.
+ * Combines high-CPU grace window with short-interval size/mtime verification so low-CPU streaming
+ * (both on macOS and Windows) is caught without relying solely on a stale mtime snapshot.
+ */
+export async function detectActivePbConversationWrite(
+  geminiDir: string,
+  options: { lsAlive: boolean; maxLsCpu?: number; nowMs?: number; sampleDelayMs?: number }
+): Promise<boolean> {
+  if (!options.lsAlive) return false;
+  const nowMs = options.nowMs ?? Date.now();
+  const maxLsCpu = options.maxLsCpu ?? 0;
+  const sampleDelayMs = Math.max(20, Math.min(500, Math.floor(options.sampleDelayMs ?? 150)));
+  const allowedDataDirs = new Set<string>(ALLOWED_DATA_DIRECTORY_NAMES);
+  try {
+    const entries = await readdir(geminiDir, { withFileTypes: true }).catch(() => [] as any[]);
+    const candidates: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !allowedDataDirs.has(entry.name)) continue;
+      const convDir = join(geminiDir, entry.name, 'conversations');
+      const dirSt = await lstat(convDir).catch(() => null);
+      if (!dirSt) continue;
+      const files = (await readdir(convDir).catch(() => [] as string[])).filter(f => f.endsWith('.pb'));
+      for (let i = 0; i < files.length; i += 32) {
+        const batchPaths = files.slice(i, i + 32).map(f => join(convDir, f));
+        const stats = await Promise.all(batchPaths.map(p => lstat(p).catch(() => null)));
+        for (let j = 0; j < batchPaths.length; j++) {
+          const st = stats[j];
+          if (!st) continue;
+          const ageMs = nowMs - st.mtimeMs;
+          if (maxLsCpu >= 20.0 && ageMs < 10_000) return true;
+          if (ageMs < 1_500) return true;
+          if (ageMs < 4_000) {
+            candidates.push({ filePath: batchPaths[j]!, mtimeMs: st.mtimeMs, size: st.size });
+          }
+        }
+      }
+    }
+    if (candidates.length === 0) return false;
+    await new Promise<void>((resolve) => setTimeout(resolve, sampleDelayMs));
+    const rechecked = await Promise.all(candidates.slice(0, 16).map(c => lstat(c.filePath).catch(() => null)));
+    for (let k = 0; k < rechecked.length; k++) {
+      const st2 = rechecked[k];
+      const prev = candidates[k]!;
+      if (st2 && (st2.mtimeMs > prev.mtimeMs || st2.size > prev.size)) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
 // 仅作为入口脚本直接运行时启动助手；被测试/工具 import 时只暴露纯函数，避免误启动真实 socket。
 // 同路径与 realpath 双判定：经由符号链接路径启动（npm start/打包安装目录）也必须正常运行。
 function isDirectEntry(): boolean {

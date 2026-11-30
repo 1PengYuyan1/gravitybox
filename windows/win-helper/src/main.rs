@@ -27,6 +27,20 @@ fn emit_json<T: Serialize>(value: &T) {
     let _ = handle.flush();
 }
 
+fn emit_json_sensitive<T: Serialize>(value: &T) {
+    let line = serde_json::to_string(value).unwrap_or_else(|_| {
+        r#"{"ok":false,"code":"SERIALIZE_ERROR","error":"failed to serialize response"}"#
+            .to_string()
+    });
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let _ = handle.write_all(line.as_bytes());
+    let _ = handle.write_all(b"\n");
+    let _ = handle.flush();
+    let mut bytes = line.into_bytes();
+    util::zeroize_bytes(&mut bytes);
+}
+
 fn emit_error(err: &HelperError) {
     let line = err.to_json_line();
     let stdout = io::stdout();
@@ -81,7 +95,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
             let service = service.ok_or_else(|| HelperError::invalid_args("missing --service"))?;
             let account = account.ok_or_else(|| HelperError::invalid_args("missing --account"))?;
             let resp = cred::cred_read(&service, &account)?;
-            emit_json(&resp);
+            emit_json_sensitive(&resp);
             Ok(())
         }
 
@@ -125,7 +139,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                 }
             }
             let resp = network::ls_inspect(exe_filter.as_deref())?;
-            emit_json(&resp);
+            emit_json_sensitive(&resp);
             Ok(())
         }
 

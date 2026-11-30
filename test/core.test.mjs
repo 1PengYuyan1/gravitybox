@@ -27,7 +27,7 @@ test('仅本机且无凭据的调试接口、同一个监听进程', () => {
 });
 test('未知网页、OAuth 页面与非应用标签不允许注入', () => {
   assert.equal(allowedTarget({ type: 'page', url: 'https://127.0.0.1:4321/' }), true);
-  for (const path of ['/history','/sidecars','/sidecars/123','/customizations','/customizations/installed','/c/00000000-0000-0000-0000-000000000000','/customizations/plugins/gdrive','/customizations/marketplaces/official/plugins/gdocs']) assert.equal(allowedTarget({ type: 'page', url: 'https://127.0.0.1:4321'+path }), true);
+  for (const path of ['/feeds','/feeds/123','/history','/sidecars','/sidecars/123','/customizations','/customizations/installed','/c/00000000-0000-0000-0000-000000000000','/customizations/plugins/gdrive','/customizations/marketplaces/official/plugins/gdocs']) assert.equal(allowedTarget({ type: 'page', url: 'https://127.0.0.1:4321'+path }), true);
   for (const url of ['https://accounts.google.com/', 'https://evil.example/', 'https://127.0.0.1.evil:4321/', 'https://127.0.0.1:4321/login', 'https://127.0.0.1/', 'file:///tmp/index.html']) assert.equal(allowedTarget({ type: 'page', url }), false);
   assert.equal(allowedTarget({ type: 'iframe', url: 'https://127.0.0.1:4321/' }), false);
   for (const path of ['/c/not-a-conversation','/api/stream','/browser','/preview','/oauth/callback']) assert.equal(allowedTarget({ type: 'page', url: 'https://127.0.0.1:4321'+path }), false);
@@ -240,12 +240,14 @@ test('Controller 重启恢复：sync 清理无法恢复的未就绪会话，resu
 
     targetsPayload = [];
     controller['reconnectionDelay'] = 30000;
-    controller['unverifiedWindowRetries'] = 12;
+    controller['unverifiedLocalRetries'].set('page-1', 12);
+    controller['pendingRemoteTargets'].set('ssh-1', { url: 'https://127.0.0.1:44139/', tries: 30, exhausted: true });
     controller['paused'] = true;
     await controller.resume();
 
     assert.equal(controller['reconnectionDelay'], 1000);
-    assert.equal(controller['unverifiedWindowRetries'], 0);
+    assert.equal(controller['unverifiedLocalRetries'].size, 0);
+    assert.equal(controller['pendingRemoteTargets'].size, 0);
   } finally {
     await controller.stop();
     server.closeAllConnections?.();

@@ -23,7 +23,7 @@ import {
 import { compareLayers, type Dictionary } from './dictionary.js';
 import { normalizeLocale, translate } from './i18n.js';
 import {
-  isEnglishSource, SUPPORTED_BUNDLES,
+  isEnglishSource, listAllSupportedBundleVersions,
   isSupportedBundleHash,
   fetchBundleFromOrigin,
   fetchRemoteBundleHashViaCdp,
@@ -192,9 +192,8 @@ export class Controller {
   private lastInspectedBundle?: { sha: string; extracted: ExtractedString[] };
   private inspectingBundle = false;
   private adaptiveFullTranslationByBundle = new Map<string, boolean>();
-  private unverifiedWindowRetries = 0;
-  private sshProbeRetries = 0;
-  private pendingRemoteTargets = new Map<string, number>();
+  private unverifiedLocalRetries = new Map<string, number>();
+  private pendingRemoteTargets = new Map<string, { url: string; tries: number; exhausted: boolean }>();
   private localBrowserContextIds = new Set<string>();
   private remoteSessions = new Map<string, RemoteSessionState>();
   private remoteProbeInFlight = new Map<string, Promise<void>>();
@@ -337,7 +336,7 @@ export class Controller {
           if (String(name) === 'DevToolsActivePort' && !this.stopped) {
             clearTimeout(this.reconnection);
             this.reconnectionDelay = 1000;
-            this.unverifiedWindowRetries = 0;
+            this.unverifiedLocalRetries.clear();
             void this.tryConnect().catch(() => this.retry());
           }
         });
@@ -421,7 +420,7 @@ export class Controller {
       this.status.appVersion = this.endpoint.appVersion;
       if(this.options.selectDictionary){const dictionary=await this.options.selectDictionary(this.endpoint.appVersion);this.options.dictionary=dictionary;this.status.dictionaryVersion=dictionary.version;this.status.entries=Object.keys(dictionary.entries).length;this.bootCache.clear();}
       if (this.endpoint.legacyPatch) { this.publish('legacy-blocked', this.t('status.legacy_blocked')); this.retry(30000); return; }
-      this.status.dictionaryBaseVersion = [...SUPPORTED_BUNDLES.keys()].filter(v=>compareLayers(v+'.json',this.endpoint!.appVersion+'.json')<=0).sort((a,b)=>compareLayers(a+'.json',b+'.json')).at(-1)??'base';
+      this.status.dictionaryBaseVersion = listAllSupportedBundleVersions().filter(v=>compareLayers(v+'.json',this.endpoint!.appVersion+'.json')<=0).sort((a,b)=>compareLayers(a+'.json',b+'.json')).at(-1)??'base';
       this.status.unverifiedVersion=!this.effectiveVerifiedStatus();
       const browser = this.browser = new CDP(this.endpoint.browserURL);
       await browser.connect();
@@ -429,11 +428,10 @@ export class Controller {
       browser.on('Target.targetCreated', () => this.scheduleSync());
       browser.on('Target.targetInfoChanged', () => this.scheduleSync());
       browser.on('Target.targetDestroyed', () => this.scheduleSync());
-      browser.on('disconnected', () => { void this.disconnectPages(); this.browser = undefined; this.pendingRemoteTargets.clear(); this.localBrowserContextIds.clear(); if (!this.stopped) { this.reconnectionDelay = 1000; this.unverifiedWindowRetries = 0; this.sshProbeRetries = 0; this.publish('waiting', this.t('status.reconnecting')); this.retry(); } });
+      browser.on('disconnected', () => { void this.disconnectPages(); this.browser = undefined; this.pendingRemoteTargets.clear(); this.unverifiedLocalRetries.clear(); this.localBrowserContextIds.clear(); if (!this.stopped) { this.reconnectionDelay = 1000; this.publish('waiting', this.t('status.reconnecting')); this.retry(); } });
       await browser.send('Target.setDiscoverTargets', { discover: true });
       this.reconnectionDelay = 1000;
-      this.unverifiedWindowRetries = 0;
-      this.sshProbeRetries = 0;
+      this.unverifiedLocalRetries.clear();
       await this.sync();
     } catch (error) {
       this.browser?.close(); this.browser = undefined;
@@ -511,6 +509,9 @@ export class Controller {
       for (const pendingId of [...this.pendingRemoteTargets.keys()]) {
         if (!permittedIds.has(pendingId)) this.pendingRemoteTargets.delete(pendingId);
       }
+      for (const retryId of [...this.unverifiedLocalRetries.keys()]) {
+        if (!permittedIds.has(retryId)) this.unverifiedLocalRetries.delete(retryId);
+      }
 
       for (const [id, session] of this.pages) {
         const target = permitted.find(target => target.id === id);
@@ -581,6 +582,11 @@ export class Controller {
                 this.status.errors.push(this.t('controller.err.window_unverified'));
                 continue;
               }
+              const prevPending = this.pendingRemoteTargets.get(target.id);
+              if (prevPending && prevPending.url === target.url && prevPending.exhausted) {
+                this.status.errors.push(this.t('controller.err.window_unverified'));
+                continue;
+              }
               const socketURL = assertLoopback(target.webSocketDebuggerUrl);
               if (Number(socketURL.port) !== this.endpoint.port) throw new Error(this.t('controller.err.window_port_mismatch'));
               tempCdp = new CDP(socketURL.href);
@@ -603,12 +609,15 @@ export class Controller {
                 tempCdp.close();
                 tempCdp = undefined;
                 if (verification.status === 'pending') {
-                  const tries = (this.pendingRemoteTargets.get(target.id) ?? 0) + 1;
-                  this.pendingRemoteTargets.set(target.id, tries);
-                  if (tries <= 30) {
+                  const tries = (prevPending && prevPending.url === target.url ? prevPending.tries : 0) + 1;
+                  const exhausted = tries >= 30;
+                  this.pendingRemoteTargets.set(target.id, { url: target.url, tries, exhausted });
+                  if (!exhausted) {
                     hasPendingRemoteProbe = true;
                     continue;
                   }
+                  this.status.errors.push(this.t('controller.err.window_unverified'));
+                  continue;
                 }
                 this.pendingRemoteTargets.delete(target.id);
                 this.status.errors.push(this.t('controller.err.window_unverified'));
@@ -724,22 +733,37 @@ export class Controller {
           this.status.errors.push((error as Error).message === this.t('controller.err.unrecognized_structure') ? (error as Error).message : this.t('controller.err.window_inject_failed'));
         }
       }
-      const hasUnreadyPage = [...this.pages.values()].some(session => !session.detaching && session.contextId === undefined);
-      if (!this.stopped && hasPendingRemoteProbe) {
-        if (this.sshProbeRetries < 30) {
-          this.sshProbeRetries++;
-          this.scheduleSync(300);
+      const localRetryTargetIds: string[] = [];
+      for (const target of permitted) {
+        const session = this.pages.get(target.id);
+        if (session) {
+          if (!session.detaching && session.contextId === undefined) {
+            localRetryTargetIds.push(target.id);
+          } else {
+            this.unverifiedLocalRetries.delete(target.id);
+          }
+          continue;
         }
-      } else {
-        this.sshProbeRetries = 0;
+        const pendingInfo = this.pendingRemoteTargets.get(target.id);
+        if (pendingInfo && pendingInfo.url === target.url) {
+          continue;
+        }
+        localRetryTargetIds.push(target.id);
       }
-      if (!this.stopped && !hasPendingRemoteProbe && permitted.length > 0 && (this.pages.size < permitted.length || hasUnreadyPage)) {
-        if (this.unverifiedWindowRetries < 20) {
-          this.unverifiedWindowRetries++;
+      if (!this.stopped && hasPendingRemoteProbe) {
+        this.scheduleSync(300);
+      } else if (!this.stopped && localRetryTargetIds.length > 0) {
+        let shouldScheduleLocalRetry = false;
+        for (const retryId of localRetryTargetIds) {
+          const tries = this.unverifiedLocalRetries.get(retryId) ?? 0;
+          if (tries < 20) {
+            this.unverifiedLocalRetries.set(retryId, tries + 1);
+            shouldScheduleLocalRetry = true;
+          }
+        }
+        if (shouldScheduleLocalRetry) {
           this.scheduleSync(1500);
         }
-      } else if (!hasPendingRemoteProbe) {
-        this.unverifiedWindowRetries = 0;
       }
       const isVerified = this.effectiveVerifiedStatus();
       const defaultMode = this.paused
@@ -840,12 +864,21 @@ export class Controller {
       }
       if(!this.options.fixture&&this.endpoint&&isRemote){
         const activeApp = this.activeAppPath();
+        const isolatedContextId = session.contextId;
+        if (typeof isolatedContextId !== 'number' || !Number.isSafeInteger(isolatedContextId)) {
+          throw new Error(this.t('cdp.connection_closed'));
+        }
         const bundle=await this.bundleCache.read(
           activeApp,
           this.endpoint.pid,
           this.endpoint.appVersion,
           new URL(frame.url).origin,
-          () => fetchRemoteBundleHashViaCdp(session.cdp, session.contextId!),
+          () => {
+            if (session.detaching || session.contextId !== isolatedContextId) {
+              throw new Error(this.t('cdp.connection_closed'));
+            }
+            return fetchRemoteBundleHashViaCdp(session.cdp, isolatedContextId);
+          },
           session.remoteKey ?? 'remote'
         );
         session.bundleSha256=bundle.hash;
@@ -1007,8 +1040,60 @@ export class Controller {
   update(dictionary: Dictionary): Promise<void> {
     return this.enqueueControl(() => this.applyDictionary(dictionary));
   }
+  private recomputeSessionVerifications(): void {
+    if (!this.endpoint) return;
+    this.status.dictionaryBaseVersion =
+      listAllSupportedBundleVersions()
+        .filter(v => compareLayers(v + '.json', this.endpoint!.appVersion + '.json') <= 0)
+        .sort((a, b) => compareLayers(a + '.json', b + '.json'))
+        .at(-1) ?? 'base';
+    if (!this.options.fixture) {
+      for (const session of this.pages.values()) {
+        if (session.bundleSha256) {
+          session.verifiedBundle = isSupportedBundleHash(this.endpoint.appVersion, session.bundleSha256);
+        }
+      }
+    }
+    this.status.unverifiedVersion = !this.effectiveVerifiedStatus();
+  }
+  private syncConnectedModeStatus(): void {
+    if (this.paused || !this.pages.size) return;
+    const isVerified = this.effectiveVerifiedStatus();
+    this.status.mode = isVerified ? 'connected' : 'adaptive';
+    this.status.message = isVerified
+      ? this.t('status.connected_watch')
+      : (this.status.newStringsCount
+          ? this.t('status.connected_adaptive_new', { version: this.endpoint?.appVersion ?? '', count: this.status.newStringsCount })
+          : this.t('status.connected_adaptive', { version: this.endpoint?.appVersion ?? '' }));
+  }
+  refreshBundleVerification(): Promise<void> {
+    return this.enqueueControl(async () => {
+      if (!this.endpoint) return;
+      this.recomputeSessionVerifications();
+      if (!this.observeOnly) {
+        const changedSessions = [...this.pages.values()].filter(session => {
+          if (session.detaching) return false;
+          const nextVerified = this.verifiedBundle(session);
+          const nextFull = this.shouldUseFullTranslation(session);
+          return session.registeredVerifiedBundle !== nextVerified || session.registeredFullTranslation !== nextFull;
+        });
+        if (changedSessions.length > 0) {
+          this.bootCache.clear();
+          await Promise.allSettled(
+            changedSessions.map(async session => {
+              await this.refreshRegistration(session);
+              await this.queueBootstrap(session, false);
+            })
+          );
+        }
+      }
+      this.syncConnectedModeStatus();
+      this.publish();
+    });
+  }
   private async applyDictionary(dictionary: Dictionary) {
     this.options.dictionary = dictionary;
+    this.recomputeSessionVerifications();
     if (this.lastInspectedBundle) {
       const bundleCoverage = computeBundleDictionaryCoverage(this.lastInspectedBundle.extracted, dictionary);
       const highConfidenceAdaptive =
@@ -1025,6 +1110,7 @@ export class Controller {
       await this.queueBootstrap(session);
     }));
     if (results.some(result => result.status === 'rejected')) this.status.errors.push(this.t('controller.err.partial_dict_update'));
+    this.syncConnectedModeStatus();
     this.publish();
   }
   dictionaryError(message?: string) { this.status.dictionaryError = message; this.publish(); }
@@ -1311,10 +1397,12 @@ export class Controller {
     remoteKey?: string;
     live: LiveLanguageServerStatus;
     observedAtMs?: number;
+    quotaIncluded?: boolean;
     matchAccountId?: (email: string) => string | null;
     getQuotaOverview?: (quota: QuotaData, nowMs: number) => any;
   }): boolean {
     const observedAtMs = params.observedAtMs ?? Date.now();
+    const quotaIncluded = params.quotaIncluded !== false;
     let updated = false;
     for (const entry of this.remoteSessions.values()) {
       if (entry.state === 'disconnected') continue;
@@ -1329,14 +1417,16 @@ export class Controller {
       entry.name = params.live.name ?? null;
       entry.tier = params.live.tier || '';
       entry.accountType = params.live.accountType ?? 'unknown';
-      entry.quota = params.live.quota ?? entry.quota;
-      entry.observedAt = observedAtMs;
+      if (quotaIncluded) {
+        entry.quota = mergeLiveQuotaWithSaved(entry.quota, params.live.quota, observedAtMs) ?? params.live.quota ?? entry.quota;
+        entry.observedAt = observedAtMs;
+      }
       entry.lastIdentityVerifiedAt = observedAtMs;
       entry.needsIdentityVerify = false;
       if (params.matchAccountId) {
         entry.matchedLocalAccountId = params.matchAccountId(entry.email);
       }
-      if (entry.quota && params.getQuotaOverview) {
+      if (quotaIncluded && entry.quota && params.getQuotaOverview) {
         entry.quotaOverview = params.getQuotaOverview(entry.quota, observedAtMs);
       }
       updated = true;
@@ -1349,6 +1439,7 @@ export class Controller {
 
   public async probeRemoteSessions(options?: {
     force?: boolean;
+    onlyUnobserved?: boolean;
     remoteKey?: string;
     environmentId?: string;
     nowMs?: number;
@@ -1392,7 +1483,7 @@ export class Controller {
           !entry.probing &&
           Boolean(entry.email) &&
           entry.observedAt !== null &&
-          nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS;
+          (options?.onlyUnobserved === true || nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
         if (cacheFresh) {
           if (entry.email && options?.matchAccountId) {
             entry.matchedLocalAccountId = options.matchAccountId(entry.email);
@@ -1501,11 +1592,13 @@ export class Controller {
     if (restorationFailed) this.status.errors.push(this.t('controller.err.window_lost_restore'));
   }
   private async disconnectPages() {
-    for (const session of this.pages.values()) {
-      this.markRemoteSessionDisconnected(session);
-      await this.detach(session);
-    }
+    const staleSessions = [...this.pages.values()];
     this.pages.clear();
+    for (const session of staleSessions) {
+      session.detaching = true;
+      this.markRemoteSessionDisconnected(session);
+    }
+    await Promise.allSettled(staleSessions.map(session => this.detach(session)));
   }
   private async quiescePages() {
     await this.connecting?.catch(() => {});
@@ -1636,7 +1729,8 @@ export class Controller {
     const wasPaused = this.paused;
     this.paused = false;
     this.reconnectionDelay = 1000;
-    this.unverifiedWindowRetries = 0;
+    this.unverifiedLocalRetries.clear();
+    this.pendingRemoteTargets.clear();
     this.bootCache.clear();
     if (wasPaused && this.pages.size) {
       for (const [id, session] of [...this.pages.entries()]) {

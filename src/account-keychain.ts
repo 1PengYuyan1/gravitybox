@@ -47,7 +47,10 @@ export class WindowsCredentialManagerAdapter implements KeychainAdapter {
         if (error.code === 'HELPER_TIMEOUT') {
           throw new Error(bt('keychain.err.write_timeout'));
         }
-        if (error.code === 'INVALID_INPUT' && /2560|size|blob|limit|exceed/i.test(error.message)) {
+        if (
+          error.code === 'PAYLOAD_TOO_LARGE' ||
+          (error.code === 'INVALID_INPUT' && /2560|size|blob|limit|exceed/i.test(error.message))
+        ) {
           throw new Error(bt('keychain.err.payload_too_large'));
         }
       }
@@ -62,6 +65,16 @@ export class WindowsCredentialManagerAdapter implements KeychainAdapter {
       throw new Error(bt('keychain.err.delete'));
     }
   }
+}
+
+export function buildMacKeychainAddCommand(service: string, account: string, password: string): string {
+  const q = (val: string) => `"${String(val).replace(/[\\"\r\n]/g, m => (m === '\r' || m === '\n' ? '' : `\\${m}`))}"`;
+  const secretArg = password.length === 0
+    ? '-w ""'
+    : /[\r\n]/.test(password)
+      ? `-X ${Buffer.from(password, 'utf8').toString('hex')}`
+      : `-w ${q(password)}`;
+  return `add-generic-password -U -s ${q(service)} -a ${q(account)} ${secretArg}\n`;
 }
 
 export class SystemKeychainAdapter implements KeychainAdapter {
@@ -103,7 +116,6 @@ export class SystemKeychainAdapter implements KeychainAdapter {
       return this.windowsAdapter.writePassword(service, account, password);
     }
     return new Promise((resolve, reject) => {
-      const q = (val: string) => `"${String(val).replace(/[\\"\r\n]/g, m => (m === '\r' || m === '\n' ? '' : `\\${m}`))}"`;
       // 通过 security -i 批处理从 stdin 传入完整命令与密码，既不在 argv 暴露凭据，也不触发 /dev/tty getpass() 阻塞
       const child = spawn('/usr/bin/security', ['-i'], { stdio: ['pipe', 'ignore', 'pipe'] });
       let settled = false;
@@ -120,7 +132,7 @@ export class SystemKeychainAdapter implements KeychainAdapter {
       }, 5000);
 
       child.stdin.on('error', () => {});
-      child.stdin.end(`add-generic-password -U -s ${q(service)} -a ${q(account)} -w ${q(password)}\n`);
+      child.stdin.end(buildMacKeychainAddCommand(service, account, password));
 
       child.stderr.on('data', () => {});
       child.on('close', code => {

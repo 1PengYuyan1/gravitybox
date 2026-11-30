@@ -364,12 +364,31 @@ export function allowedTarget(target: { type: string; url: string }, fixtureOrig
     const blockedPaths = /^\/(?:api|oauth|login|browser|preview)(?:\/|$)/i;
     const pathAllowed = !blockedPaths.test(url.pathname) && (
       url.pathname === '/' ||
-      /^\/(?:history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?$/i.test(url.pathname) ||
+      /^\/(?:feeds|history|sidecars|customizations|automations|settings|settings-standalone|terminal-standalone|new-project|multi|artifact|s|chatski-connect)(?:\/.*)?$/i.test(url.pathname) ||
       /^\/c(?:\/|\/(?:[0-9a-f-]{36}|_new)(?:\/.*)?)?$/i.test(url.pathname) ||
       /^\/(?:forked|view|battle)\/.*$/i.test(url.pathname)
     );
     return url.protocol === 'https:' && url.hostname === '127.0.0.1' && !!url.port && pathAllowed && !url.username && !url.password;
   } catch { return false; }
+}
+
+const MAX_DISCOVERY_CACHE_ENTRIES = 64;
+function setBoundedDiscoveryCache<T extends { expiresAt: number }>(
+  cache: Map<string, T>,
+  key: string,
+  value: T,
+  now: number,
+): void {
+  cache.delete(key);
+  for (const [k, v] of cache) {
+    if (v.expiresAt <= now) cache.delete(k);
+  }
+  while (cache.size >= MAX_DISCOVERY_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  cache.set(key, value);
 }
 
 const verifiedPortCache = new Map<string, { valid: boolean; expiresAt: number }>();
@@ -405,7 +424,7 @@ export async function inspectPageService(url: string, appPath: string): Promise<
         (o) => pathsEqual(o.exePath, layout.languageServerPath, 'win32') || isPathUnder(o.exePath, appPath, 'win32'),
       );
       if (valid) {
-        verifiedPortCache.set(cacheKey, { valid: true, expiresAt: now + 60_000 });
+        setBoundedDiscoveryCache(verifiedPortCache, cacheKey, { valid: true, expiresAt: now + 60_000 }, now);
         return 'local';
       }
       verifiedPortCache.delete(cacheKey);
@@ -448,7 +467,7 @@ export async function inspectPageService(url: string, appPath: string): Promise<
         binPath.startsWith(appPath + '/Contents/');
     });
     if (valid) {
-      verifiedPortCache.set(cacheKey, { valid: true, expiresAt: now + 60_000 });
+      setBoundedDiscoveryCache(verifiedPortCache, cacheKey, { valid: true, expiresAt: now + 60_000 }, now);
       return 'local';
     }
     verifiedPortCache.delete(cacheKey);
@@ -465,6 +484,18 @@ export async function verifyPageService(url: string, appPath: string): Promise<b
 
 const verifiedLsPidPortsCache = new Map<string, { ports: number[]; expiresAt: number }>();
 
+export function parseVerifiedLoopbackIpv4Ports(listenerOut: string): number[] | null {
+  const listeners = listenerOut.split('\n').filter(line => line.startsWith('n'));
+  if (listeners.length === 0 || !listeners.every(line => /^n(?:127\.0\.0\.1|\[::1\]):\d+$/.test(line))) {
+    return null;
+  }
+  const portMatches = Array.from(listenerOut.matchAll(/n127\.0\.0\.1:(\d+)/g))
+    .map(m => parseInt(m[1]!, 10))
+    .filter(p => Number.isInteger(p) && p > 0 && p <= 65535);
+  const ports = Array.from(new Set(portMatches));
+  return ports.length > 0 ? ports : null;
+}
+
 /** Verify the real executable and official bundle before trusting a language-server listener, returning verified loopback IPv4 ports. */
 export async function resolveVerifiedLanguageServerPorts(pid: number, appPath = defaultAntigravityAppPath()): Promise<number[] | null> {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
@@ -480,6 +511,9 @@ export async function resolveVerifiedLanguageServerPorts(pid: number, appPath = 
       return null;
     }
   }
+  if (cachedPorts) {
+    verifiedLsPidPortsCache.delete(cacheKey);
+  }
   try {
     await inspectBundle(appPath);
     if (isWindows()) {
@@ -491,7 +525,7 @@ export async function resolveVerifiedLanguageServerPorts(pid: number, appPath = 
       if (!matched || matched.ports.length === 0) return null;
       const ports = Array.from(new Set(matched.ports.filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)));
       if (ports.length > 0) {
-        verifiedLsPidPortsCache.set(cacheKey, { ports, expiresAt: Date.now() + 15_000 });
+        setBoundedDiscoveryCache(verifiedLsPidPortsCache, cacheKey, { ports, expiresAt: Date.now() + 15_000 }, now);
       }
       return ports.length > 0 ? ports : null;
     }
@@ -500,13 +534,9 @@ export async function resolveVerifiedLanguageServerPorts(pid: number, appPath = 
       execute('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn']),
     ]);
     if (!execRes.stdout.split('\n').includes('n' + join(appPath, 'Contents/Resources/bin/language_server'))) return null;
-    const listenerOut = listenerRes.stdout;
-    const listeners = listenerOut.split('\n').filter(line => line.startsWith('n'));
-    if (listeners.length === 0 || !listeners.every(line => /^n(?:127\.0\.0\.1|\[::1\]):\d+$/.test(line))) return null;
-    const portMatches = Array.from(listenerOut.matchAll(/n127\.0\.0\.1:(\d+)/g)).map(m => parseInt(m[1]!, 10));
-    const ports = Array.from(new Set(portMatches));
-    if (ports.length > 0) {
-      verifiedLsPidPortsCache.set(cacheKey, { ports, expiresAt: Date.now() + 15_000 });
+    const ports = parseVerifiedLoopbackIpv4Ports(listenerRes.stdout);
+    if (ports && ports.length > 0) {
+      setBoundedDiscoveryCache(verifiedLsPidPortsCache, cacheKey, { ports, expiresAt: Date.now() + 15_000 }, now);
     }
     return ports;
   } catch {

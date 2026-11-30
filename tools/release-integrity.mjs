@@ -10,10 +10,16 @@ export function includeDictionaryPath(path) {
   return parts[0] !== 'dict' || !parts.slice(1).some(part => part.startsWith('.'));
 }
 
-const WINDOWS_ONLY_PATHS = new Set([
+export const WIN_RELEASE_BUILD_META_REL = '.cache/win-release-build.meta.json';
+
+export const WINDOWS_ONLY_PATHS = new Set([
   'tools/package-win.mjs',
   'tools/gravitybox-win.nsi',
   'tools/dev-win.mjs',
+  'tools/smoke-test-win-package.mjs',
+  'tools/install-win.ps1',
+  'tools/scoop/gravitybox.json.tmpl',
+  'tools/update-scoop-manifest.mjs',
   'test/windows-platform.test.mjs',
   '.github/workflows/ci-windows.yml',
   '.github/workflows/package-windows.yml',
@@ -71,15 +77,21 @@ export async function sourceDigest(root) {
 
 /**
  * Windows 发行源码摘要（与 macOS `sourceDigest` 解耦）：
- * 绑定核心 `sourceDigest(root)` 及 `windows/` 原生源码树（存在时），确保修改 `windows/` 会使 Windows 验证记录失效，
+ * 绑定核心 `sourceDigest(root)`、`WINDOWS_ONLY_PATHS` 以及 `windows/` 原生源码树（存在时），
+ * 确保修改 `windows/` 或 Windows 专属打包/NSIS/工作流脚本均会使 Windows 验证记录失效，
  * 同时绝不影响 macOS 的 `sourceDigest(root)` 与发布一致性。
  */
 export async function windowsSourceDigest(root) {
   const coreDigest = await sourceDigest(root);
   const hash = createHash('sha256');
   hash.update('core\0').update(coreDigest).update('\0');
+  const winFiles = [];
+  for (const rel of WINDOWS_ONLY_PATHS) {
+    if (await isRegularFile(join(root, ...rel.split('/')))) {
+      winFiles.push(rel);
+    }
+  }
   if (await exists(join(root, 'windows'))) {
-    const winFiles = [];
     async function walkWindows(relative) {
       for (const entry of await readdir(join(root, relative), { withFileTypes: true })) {
         const path = join(relative, entry.name);
@@ -89,9 +101,9 @@ export async function windowsSourceDigest(root) {
       }
     }
     await walkWindows('windows');
-    for (const file of [...new Set(winFiles)].sort()) {
-      hash.update(file).update('\0').update(await readFile(join(root, ...file.split('/')))).update('\0');
-    }
+  }
+  for (const file of [...new Set(winFiles)].sort()) {
+    hash.update(file).update('\0').update(await readFile(join(root, ...file.split('/')))).update('\0');
   }
   return hash.digest('hex');
 }
@@ -144,6 +156,7 @@ export async function vendorEvidence(root) {
 }
 
 async function exists(path) { try { await stat(path); return true; } catch (error) { if (error?.code === 'ENOENT') return false; throw error; } }
+async function isRegularFile(path) { try { return (await stat(path)).isFile(); } catch (error) { if (error?.code === 'ENOENT') return false; throw error; } }
 
 /** 流式计算文件 sha256，避免把 35MB DMG 整体读进内存。 */
 export async function fileSha256(path) {

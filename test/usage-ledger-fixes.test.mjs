@@ -538,6 +538,7 @@ test('P1-11 & P1-12: revalueLedger 轻量级快照库、排除项对齐、dryRun
     });
     assert.equal(Object.hasOwn(await ledger.locks(), kStale), true);
 
+    // 1B-02: saveLocks 默认仅 upsert（不因省略旧键静默删锁），仅显式传 removeKeys 才精确删除淘汰锁
     await ledger.saveLocks({
       [kPriced]: { usd: 9.99, price: { model: 'test-paid', input: 9.99, output: 0, cached: 0 } },
       [kConfirmedFree]: { usd: 0, price: { model: 'free-model', input: 0, output: 0, cached: 0, provenance: { verification: 'confirmed' } } },
@@ -545,7 +546,16 @@ test('P1-11 & P1-12: revalueLedger 轻量级快照库、排除项对齐、dryRun
       [kSynthetic]: { usd: 50, price: { model: 'test-paid', input: 50, output: 0, cached: 0 } },
       [kLiveNoSource]: { usd: 40, price: { model: 'test-paid', input: 40, output: 0, cached: 0 } },
     });
-    assert.equal(Object.hasOwn(await ledger.locks(), kStale), false, 'P1-12: saveLocks 必须删除已被淘汰的遗留锁');
+    assert.equal(Object.hasOwn(await ledger.locks(), kStale), true, '1B-02: 未传 removeKeys 时 saveLocks 不得反选删除既有历史锁');
+
+    await ledger.saveLocks({
+      [kPriced]: { usd: 9.99, price: { model: 'test-paid', input: 9.99, output: 0, cached: 0 } },
+      [kConfirmedFree]: { usd: 0, price: { model: 'free-model', input: 0, output: 0, cached: 0, provenance: { verification: 'confirmed' } } },
+      [kZeroSentinel]: { usd: 0, price: { model: 'test-paid', input: 0, output: 0, cached: 0 } },
+      [kSynthetic]: { usd: 50, price: { model: 'test-paid', input: 50, output: 0, cached: 0 } },
+      [kLiveNoSource]: { usd: 40, price: { model: 'test-paid', input: 40, output: 0, cached: 0 } },
+    }, { removeKeys: [kStale] });
+    assert.equal(Object.hasOwn(await ledger.locks(), kStale), false, '1B-02: 显式传入 removeKeys 时 saveLocks 必须删除指定的淘汰锁');
 
     const prices = {
       'test-paid': { model: 'test-paid', input: 2.0, output: 0, cached: 0 },
@@ -1455,7 +1465,7 @@ test('P1-12 & P1-13: revalueLedger 保护缺 cacheWrite 合法锁/强制 environ
       },
     });
 
-    // 1) unpriced_only 模式：新价缺 cacheWrite 保留原有 $6 合法锁；预览聚合强制 environmentId='all' 涵盖 ssh:box-1
+    // 1) unpriced_only 模式（对齐 1B-07）：新价缺 cacheWrite 保留原有 $6 合法锁，且 ignoreLegacyRates=false 保留已有 legacySshKey($5) 锁
     const previewUnpriced = await ledger.revalue({
       action: 'preview',
       mode: 'unpriced_only',
@@ -1469,11 +1479,12 @@ test('P1-12 & P1-13: revalueLedger 保护缺 cacheWrite 合法锁/强制 environ
     });
     assert.equal(previewUnpriced.unverifiableCount, 1);
     assert.equal(previewUnpriced.before, 11.0);
-    assert.equal(previewUnpriced.after, 8.0, 'unpriced_only 保留 cw 合法锁($6) + 全环境聚合含 SSH($2，ignoreLegacyRates=true) = $8');
+    assert.equal(previewUnpriced.after, 11.0, '1B-07: unpriced_only 保留 cw 合法锁($6) + 保留已有 legacySshKey($5) 锁 = $11');
+    assert.equal(previewUnpriced.changedCount, 0);
 
-    // 2) force_all 模式：对齐 Release-Audit-P0 契约，移除未核实 cacheWrite 原锁并计入 changedCount/samples(after: null)，
-    //    即使调用方传入 environmentId: 'local'，预览聚合也必须覆盖全部环境（含 ssh:box-1）；
-    //    同时旧 legacySshKey 与 cwEventKey 被删锁均计入 changedCount 与 samples(after: null)。
+    // 2) force_all 模式（对齐 1B-07）：新价缺 cacheWrite 时所有模式均跳过不删原有合法锁($6)，
+    //    即使调用方传入 environmentId: 'local'，预览聚合也必须覆盖全部环境（含 ssh:box-1 重估为 $2）；
+    //    旧 legacySshKey 被删锁并计入 changedCount 与 samples(after: null)。
     const preview = await ledger.revalue({
       action: 'preview',
       mode: 'force_all',
@@ -1487,16 +1498,17 @@ test('P1-12 & P1-13: revalueLedger 保护缺 cacheWrite 合法锁/强制 environ
     });
     assert.equal(preview.unverifiableCount, 1, '新价缺 cacheWrite 应计入 unverifiableCount');
     assert.equal(preview.before, 11.0, '重估前总额应为 6.0 + 5.0');
-    assert.equal(preview.after, 2.0, 'force_all 移除缺 cacheWrite 的原锁后仅剩 ssh 重估($2)，不受传入 environmentId=local 干扰');
+    assert.equal(preview.after, 8.0, '1B-07: force_all 保留缺 cacheWrite 的原锁($6) + ssh 重估($2) = $8，不受传入 environmentId=local 干扰');
     assert.ok(
       preview.samples.some(s => s.key === legacySshKey && s.before === 5.0 && s.after === null),
       'backupLocks 中被删除的遗留锁键应记录在 samples(after: null)'
     );
-    assert.ok(
-      preview.samples.some(s => s.key === cwEventKey && s.before === 6.0 && s.after === null),
-      'backupLocks 中因缺 cacheWrite 被移除的原锁键应记录在 samples(after: null)'
+    assert.equal(
+      preview.samples.some(s => s.key === cwEventKey),
+      false,
+      '1B-07: 新价缺 cacheWrite 时不得删除已有合法 cwEventKey 锁'
     );
-    assert.equal(preview.changedCount, 3, '新增 sshEventKey($2) + 删除 legacySshKey($5->null) + 删除 cwEventKey($6->null) 共 3 处变更');
+    assert.equal(preview.changedCount, 2, '新增 sshEventKey($2) + 删除 legacySshKey($5->null) 共 2 处变更');
 
     // P1-13: aggregateIndexCache 跨独立 DatabaseSync 连接命中、上限 2 项淘汰、epoch 与 locale 失效
     invalidateAggregateIndexCache();

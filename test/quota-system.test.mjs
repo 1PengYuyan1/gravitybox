@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, readFile, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AccountsManager, normalizedModelFromStored, accountCredentialReadiness, cloudOriginFromCommand } from '../dist/accounts.js';
+import { AccountsManager, accountErrorCode, normalizedModelFromStored, accountCredentialReadiness, cloudOriginFromCommand } from '../dist/accounts.js';
+import { buildLiveProbeResultFromRpc } from '../dist/account-probe.js';
 import { normalizeFraction, normalizeCloudModels, normalizeLiveModels, normalizeCloudGroups, normalizeLiveGroups,
   familyWindowsFromGroups, buildArgonStatus, buildCarbonStatus, buildStandaloneModels, applyFamilyWindows, mergeGroupSets,
   mergeGroupsWithPrevious, mergeModelsWithPrevious, mergeModelCatalogues, familyModelQuotaFromModels } from '../dist/quota.js';
@@ -20,10 +21,23 @@ test('真实FREE响应：周窗口与模型自身额度独立，刷新、IPC和d
   const fixture = JSON.parse(await readFile(new URL('./fixtures/free-model-quota.json', import.meta.url)));
   const clock = Date.parse(fixture.observedAt); t.mock.method(Date, 'now', () => clock);
   const directory = await mkdtemp(join(tmpdir(), 'gb-free-model-')); t.after(() => rm(directory, { recursive:true, force:true }));
-  const manager = new AccountsManager(directory); manager.probeLiveLanguageServer = async () => null;
+  const manager = new AccountsManager(directory);
   const account = await manager.upsertAccount({email:'fixture@example.invalid',refreshToken:'synthetic',accessToken:'synthetic',expiresIn:3600});
-  const refreshed = await manager.refreshQuota(account.id, async url => Response.json(String(url).includes('loadCodeAssist')
-    ? {currentTier:{name:'Antigravity Starter Quota'}} : String(url).includes('fetchAvailableModels') ? fixture.catalogue : fixture.summary));
+  const clientModelConfigs = Object.entries(fixture.catalogue.models).map(([id, cfg]) => ({
+    ...cfg,
+    modelId: id,
+    label: cfg.displayName,
+    ...(cfg.model ? { modelOrAlias: { model: cfg.model } } : {}),
+  }));
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: account.email,
+      userTier: { name: 'Antigravity Starter Quota' },
+      cascadeModelConfigData: { clientModelConfigs },
+    },
+    fixture.summary,
+  );
+  const refreshed = await manager.refreshQuota(account.id, async () => { throw new Error('unexpected cloud call'); });
   const view = manager.getAccountQuotaOverview(refreshed);
   assert.equal(view.geminiFiveHourRemaining,null); assert.equal(view.claudeFiveHourRemaining,null);
   assert.equal(view.familyModelQuota.gemini.remaining,1); assert.equal(view.familyModelQuota.claude.remaining,1);
@@ -148,15 +162,24 @@ test('推荐排除未知、禁用、陈旧与重置到期数据；新鲜 own 可
 
 test('真实形状：真实生产目录无 Argon，保留权限未知且刷新状态独立', async t => {
   const directory = await mkdtemp(join(tmpdir(),'gb-quota-contract-'));t.after(()=>rm(directory,{recursive:true,force:true}));
-  const manager = new AccountsManager(directory); manager.probeLiveLanguageServer=async()=>null;
+  const manager = new AccountsManager(directory);
   const account = await manager.upsertAccount({email:'pro@example.test',refreshToken:'synthetic',accessToken:'synthetic',expiresIn:3600});
-  const fetcher = async url => Response.json(String(url).includes('loadCodeAssist')?{paidTier:{id:'PRO'},cloudaicompanionProject:'new-project'}:
-    String(url).includes('fetchAvailableModels')?{models:{'gemini-pro-agent':{model:'MODEL_GEMINI_PRO',quotaInfo:{remainingFraction:1}}}}:
-    {groups:[{displayName:'Gemini Models',buckets:[{bucketId:'gemini-weekly',window:'weekly',remainingFraction:.87}]}]});
-  const refreshed=await manager.refreshQuota(account.id,fetcher), overview=manager.getAccountQuotaOverview(refreshed);
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: account.email,
+      paidTier: { id: 'PRO' },
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { modelId: 'gemini-pro-agent', modelOrAlias: { model: 'MODEL_GEMINI_PRO' }, quotaInfo: { remainingFraction: 1 } },
+        ],
+      },
+    },
+    { groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.87 }] }] },
+  );
+  const refreshed=await manager.refreshQuota(account.id, async () => { throw new Error('unexpected cloud call'); }), overview=manager.getAccountQuotaOverview(refreshed);
   assert.equal(overview.argonStatus.availability,'unknown');assert.equal(overview.argonStatus.remaining,null);
   assert.equal(overview.geminiFiveHourRemaining,null);assert.equal(overview.geminiWeeklyRemaining,87);
-  assert.equal(refreshed.token.project_id,'new-project');assert.equal(overview.refreshState.complete,true);
+  assert.equal(overview.refreshState.complete,true);
 });
 
 test('本机实时部分返回也沿用旧窗口并明确标陈旧，不能借新时间戳刷新旧值', async t => {
@@ -178,17 +201,34 @@ test('本机实时部分返回也沿用旧窗口并明确标陈旧，不能借�
   assert.equal(manager.getAccountRemaining(refreshed,'gemini'),60);
 });
 
-test('只有目录的生产端点成功而配额来自备用端点时，必须标为部分刷新',async t=>{
-  const directory=await mkdtemp(join(tmpdir(),'gb-quota-fallback-'));t.after(()=>rm(directory,{recursive:true,force:true}));
-  const manager=new AccountsManager(directory);manager.probeLiveLanguageServer=async()=>null;
-  const account=await manager.upsertAccount({email:'fallback@example.test',refreshToken:'synthetic',accessToken:'synthetic',expiresIn:3600});
-  const fetcher=async url=>String(url).includes('loadCodeAssist')?Response.json({}):String(url).includes('fetchAvailableModels')?
-    Response.json({models:{'gemini-pro':{quotaInfo:{remainingFraction:1}}}}):new URL(url).host==='cloudcode-pa.googleapis.com'?
-    new Response('',{status:503}):Response.json({groups:[{displayName:'Gemini',buckets:[{bucketId:'gemini-weekly',window:'weekly',remainingFraction:.4}]}]});
-  const refreshed=await manager.refreshQuota(account.id,fetcher);
-  assert.equal(refreshed.quota.refresh_state.usedFallbackEndpoint,true);
-  assert.equal(refreshed.quota.refresh_state.complete,false);
-  assert.equal(manager.getAccountQuotaOverview(refreshed).geminiWeeklyRemaining,40);
+test('活跃账号 live summary 失败时仅保留 live carryover，绝不回退云端接口',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'gb-quota-live-summary-fail-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+  const manager=new AccountsManager(directory);
+  const account=await manager.upsertAccount({email:'summary-fail@example.test',refreshToken:'synthetic',accessToken:'synthetic',expiresIn:3600});
+  const oldSec = Math.floor(Date.now() / 1000) - 600;
+  account.quota = {
+    models: [{ name: 'gemini-pro', percentage: 40, percentage_known: true }],
+    quota_groups: [{ display_name: 'Gemini', observed_at: oldSec, buckets: [{ bucket_id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.4, remaining_fraction_known: true, observed_at: oldSec }] }],
+    last_updated: oldSec,
+    is_forbidden: false,
+    model_forwarding_rules: {},
+    source: 'live',
+  };
+  await manager.saveAccount(account);
+  manager.probeLiveLanguageServer = async () => buildLiveProbeResultFromRpc(
+    {
+      email: account.email,
+      cascadeModelConfigData: { clientModelConfigs: [{ modelId: 'gemini-pro', quotaInfo: { remainingFraction: 1 } }] },
+    },
+    null,
+  );
+  let cloudCalls = 0;
+  const refreshed=await manager.refreshQuota(account.id, async () => { cloudCalls++; throw new Error('unexpected cloud call'); });
+  assert.equal(cloudCalls, 0);
+  assert.equal(refreshed.quota.source, 'live');
+  assert.equal(refreshed.quota.refresh_state.complete, false);
+  assert.equal(refreshed.quota.stale_groups.length, 1);
+  assert.equal(manager.getAccountQuotaOverview(refreshed).familyWindows.gemini.weekly.remaining, 0.4);
 });
 
 test('Gemini 4 Carbon 与无 groups[] 降级兼容：无模型证据时保持未知，有效独立模型自动同步且排除编排器与僵尸模型', () => {
@@ -309,76 +349,34 @@ test('已拒绝的配额范围在凭据更新时不被清空复活；凭据同�
   assert.equal(saved.token.access_token, 'new-synthetic');
 }));
 
-test('官方3501许可拒绝解释准确且不传播服务端其他内容', () => withQuotaAccountFixture(async d => {
-  const m = new AccountsManager(d, { providerContext: { origin: 'https://daily-cloudcode-pa.googleapis.com', userAgent: 'antigravity/2.25.0', appVersion: '2.25.0' } });
-  m.probeLiveLanguageServer = async () => null;
-  const a = await m.upsertAccount({ email: 'denied@example.test', refreshToken: 'synthetic-refresh', accessToken: 'synthetic-access', expiresIn: 3600 });
-  await assert.rejects(
-    m.refreshQuota(a.id, async url => url.includes('retrieveUserQuotaSummary')
-      ? Response.json({ error: { status: 'PERMISSION_DENIED', message: 'license invalid (#3501) private-service-detail' } }, { status: 403 })
-      : Response.json({})),
-    /官方产品许可校验未通过/
-  );
-  const saved = await m.getAccount(a.id);
-  assert.match(saved.quota_refresh_error, /3501/);
-  assert.ok(!saved.quota_refresh_error.includes('private-service-detail'));
-}));
+test('离线备用账号刷新绝不直连云端或 OAuth 接口，保留既有快照且零网络请求', () => withQuotaAccountFixture(async d => {
+  const prevCid = process.env.GRAVITYBOX_GOOGLE_CLIENT_ID;
+  const prevSec = process.env.GRAVITYBOX_GOOGLE_CLIENT_SECRET;
+  process.env.GRAVITYBOX_GOOGLE_CLIENT_ID = 'mock-id.apps.googleusercontent.com';
+  process.env.GRAVITYBOX_GOOGLE_CLIENT_SECRET = 'mock-secret';
+  try {
+    const m = new AccountsManager(d);
+    m.probeLiveLanguageServer = async () => null;
+    m.detectCurrentAntigravityEmail = async () => null;
+    const a = await m.upsertAccount({ email: 'standby@example.test', refreshToken: 'synthetic-refresh', accessToken: 'synthetic-access', expiresIn: 3600 });
+    a.quota = { models: [{ name: 'gemini-3.8-flash', percentage: 64, percentage_known: true }], quota_groups: [], last_updated: Math.floor(Date.now() / 1000), is_forbidden: false, model_forwarding_rules: {}, source: 'live' };
+    await m.saveAccount(a);
 
-test('备用账号按真实桌面服务和版本查询账号额度，不附加项目、不混入另一环境的满额', () => withQuotaAccountFixture(async d => {
-  const origin = 'https://daily-cloudcode-pa.googleapis.com';
-  const context = { origin, userAgent: 'antigravity/2.25.0', appVersion: '2.25.0' };
-  const makeGroup = (family, remaining, window) => ({
-    displayName: family,
-    buckets: [{ bucketId: family + '-' + window, window, remainingFraction: remaining, resetTime: new Date(Date.now() + 3600000).toISOString() }],
-  });
-  const m = new AccountsManager(d, { providerContext: context });
-  m.probeLiveLanguageServer = async () => null;
-  const a = await m.upsertAccount({ email: 'standby@example.test', refreshToken: 'synthetic-refresh', accessToken: 'synthetic-access', expiresIn: 3600 });
-  a.token.project_id = 'legacy-wrong-project';
-  await m.saveAccount(a);
-  const calls = [];
-  const fetched = await m.refreshQuota(a.id, async (url, options) => {
-    calls.push(url);
-    assert.equal(new URL(url).origin, origin);
-    assert.equal(options.headers['User-Agent'], 'antigravity/2.25.0');
-    if (!url.includes('loadCodeAssist')) assert.deepEqual(JSON.parse(options.body), {});
-    const json = url.includes('loadCodeAssist')
-      ? { paidTier: { name: 'PRO' } }
-      : url.includes('fetchAvailableModels')
-        ? { models: { 'gemini-3.8-flash': { quotaInfo: { remainingFraction: 0.99 } } } }
-        : { groups: [makeGroup('Gemini Models', 0.36, 'weekly'), makeGroup('Gemini Models', 0.99, '5h')] };
-    return { ok: true, status: 200, json: async () => json };
-  });
-  assert.equal(calls.length, 4);
-  assert.equal(m.getAccountQuotaOverview(fetched).geminiWeeklyRemaining, 36);
-  assert.equal(fetched.quota.refresh_state.providerOrigin, origin);
-  assert.equal(fetched.quota.refresh_state.requestScope, 'account');
-}));
-
-test('正确服务拒绝额度时不回退到另一个环境的100%，旧错误云端数值留恢复记录', () => withQuotaAccountFixture(async d => {
-  const origin = 'https://daily-cloudcode-pa.googleapis.com';
-  const context = { origin, userAgent: 'antigravity/2.25.0', appVersion: '2.25.0' };
-  const m = new AccountsManager(d, { providerContext: context });
-  m.probeLiveLanguageServer = async () => null;
-  const a = await m.upsertAccount({ email: 'denied@example.test', refreshToken: 'synthetic-refresh', accessToken: 'synthetic-access', expiresIn: 3600 });
-  a.quota = { models: [{ name: 'gemini-3.8-flash', percentage: 100, percentage_known: true }], quota_groups: [], last_updated: Date.now() / 1000, is_forbidden: false, model_forwarding_rules: {}, source: 'cloud' };
-  await m.saveAccount(a);
-  await assert.rejects(
-    m.refreshQuota(a.id, async url => {
-      assert.equal(new URL(url).origin, origin);
-      if (url.includes('retrieveUserQuotaSummary')) return { ok: false, status: 403 };
-      return { ok: true, status: 200, json: async () => url.includes('fetchAvailableModels') ? { models: { 'gemini-3.8-flash': { quotaInfo: { remainingFraction: 1 } } } } : { paidTier: { name: 'FREE' } } };
-    }),
-    /HTTP 403/
-  );
-  const saved = await m.getAccount(a.id);
-  assert.deepEqual(saved.quota.models, []);
-  assert.equal(m.getAccountQuotaOverview(saved).geminiWeeklyRemaining, null);
-  assert.match(saved.quota_refresh_error, /HTTP 403/);
-  const paths = await readdir(join(d, 'quota-rejected'));
-  assert.equal(paths.length, 1);
-  const archive = await readFile(join(d, 'quota-rejected', paths[0]), 'utf8');
-  assert.ok(!archive.includes('synthetic-refresh'));
+    let fetchCalls = 0;
+    await assert.rejects(
+      m.refreshQuota(a.id, async () => { fetchCalls++; throw new Error('unexpected cloud call'); }),
+      err => accountErrorCode(err) === 'missing_oauth_client'
+    );
+    assert.equal(fetchCalls, 0);
+    const saved = await m.getAccount(a.id);
+    assert.equal(saved.quota.models[0].percentage, 64);
+    assert.equal(saved.quota_refresh_error ?? null, null);
+  } finally {
+    if (prevCid === undefined) delete process.env.GRAVITYBOX_GOOGLE_CLIENT_ID;
+    else process.env.GRAVITYBOX_GOOGLE_CLIENT_ID = prevCid;
+    if (prevSec === undefined) delete process.env.GRAVITYBOX_GOOGLE_CLIENT_SECRET;
+    else process.env.GRAVITYBOX_GOOGLE_CLIENT_SECRET = prevSec;
+  }
 }));
 
 test('仅采纳官方进程的固定Google服务端点', async () => {

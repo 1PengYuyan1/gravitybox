@@ -2,9 +2,12 @@ import type { ApiPricing } from './pricing.js';
 import {
   normalizeModelId,
   stripModelProviderPrefix,
+  THINKING_EFFORT_DISPLAY_TOKENS,
   THINKING_EFFORT_SUFFIX_RE,
   TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
+  type ThinkingEffortLevel,
 } from './model-identity.js';
+export type { ThinkingEffortLevel };
 import {
   getEffectiveModelAliasKeys,
   getEffectiveModelPriceAlias,
@@ -15,6 +18,15 @@ import type { LedgerEvent } from './usage-ledger.js';
 import { USAGE_PROJECTION_VERSION } from './protobuf-projection.js';
 import { bt } from './i18n.js';
 
+export interface CustomDateRange {
+  startDate: string;
+  endDate: string;
+  startSec: number;
+  endExclusiveSec: number;
+  isSingleDay: boolean;
+  dayCount: number;
+}
+
 export interface TokenUsageTotals {
   input_tokens: number;
   output_tokens: number;
@@ -22,10 +34,16 @@ export interface TokenUsageTotals {
   cache_write_tokens?: number;
   total_tokens: number;
   request_count: number;
+  avg_output_tps?: number | null;
+  median_output_tps?: number | null;
+  speed_sample_count?: number;
+  speed_output_tokens?: number;
+  speed_duration_seconds?: number;
 }
 
 export interface ModelTokenUsage {
   model: string;
+  thinking_effort?: ThinkingEffortLevel | null;
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
@@ -37,6 +55,11 @@ export interface ModelTokenUsage {
   partiallyPriced?: boolean;
   unpriced_tokens?: number;
   pricingKey?: string; pricingStatus?: string; pricingProvenance?: ApiPricing["provenance"] | null;
+  avg_output_tps?: number | null;
+  median_output_tps?: number | null;
+  speed_sample_count?: number;
+  speed_output_tokens?: number;
+  speed_duration_seconds?: number;
 }
 
 export interface DailyTokenUsage {
@@ -143,7 +166,13 @@ export interface EnvironmentShareBreakdown {
 export interface TokenUsagePeriod {
   totals: TokenUsageTotals;
   estimated_usd: number;
+  avg_output_tps?: number | null;
+  median_output_tps?: number | null;
+  speed_sample_count?: number;
+  speed_output_tokens?: number;
+  speed_duration_seconds?: number;
   by_model: ModelTokenUsage[];
+  by_model_effort?: ModelTokenUsage[];
   priced_models?: number;
   unpriced_models?: number;
   environment_breakdown?: EnvironmentShareBreakdown;
@@ -154,6 +183,10 @@ export interface TokenUsageSummary {
   last_7_days: TokenUsagePeriod;
   last_30_days: TokenUsagePeriod;
   all_time: TokenUsagePeriod;
+  custom?: TokenUsagePeriod;
+  custom_range?: CustomDateRange;
+  custom_daily_trends?: DailyTokenUsage[];
+  custom_hourly?: HourlyTokenUsage[];
   daily_trends: DailyTokenUsage[];
   today_hourly: HourlyTokenUsage[];
   databases_scanned: number;
@@ -213,12 +246,15 @@ export interface GenerationEvent {
   trajectory_id?: string;
   execution?: string;
   model: string;
+  thinking_effort?: ThinkingEffortLevel;
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;
   cache_write_tokens?: number;
   total_tokens: number;
   timestamp_seconds: number;
+  streaming_duration_seconds?: number;
+  ttft_seconds?: number;
   account_id?: string;
   account_email?: string;
   account_type?: 'consumer' | 'enterprise_vertex' | 'unknown';
@@ -261,7 +297,25 @@ export function isUnknownModelName(name: string | null | undefined): boolean {
   return clean === CANONICAL_UNKNOWN_MODEL || clean.toLowerCase() === 'unknown model';
 }
 
+const UNRESOLVED_MODEL_NAME_RE =
+  /\borchestrator\b|^gemini-flash-worker|^MODEL_PLACEHOLDER_M\d+$|^Gemini\s+Flash$/i;
+
+/** Returns true when a cached event model string is still an unresolved placeholder or generic label. */
+export function hasUnresolvedModelName(model: string | null | undefined): boolean {
+  if (typeof model !== 'string') return true;
+  const trimmed = model.trim();
+  if (!trimmed) return true;
+  return UNRESOLVED_MODEL_NAME_RE.test(trimmed);
+}
+
+// 1A-05 思考档位后缀：统一从 model-identity.ts 单一事实源导入（零重复正则）
 const ORCHESTRATOR_THINKING_SUFFIX_RE = THINKING_EFFORT_SUFFIX_RE;
+const USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE = TIERED_OR_THINKING_EFFORT_SUFFIX_RE;
+const DISPLAY_LABEL_EFFORT_PAREN_RE = new RegExp(
+  `\\s*[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*[）)]\\s*$`,
+  'i',
+);
+const DISPLAY_LABEL_EFFORT_SPACE_RE = new RegExp(`\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*$`, 'i');
 const NON_GEMINI_ORCHESTRATOR_CODENAMES = new Set([
   'opus', 'sonnet', 'haiku', 'claude', 'gpt', 'openai', 'anthropic',
   'o1', 'o3', 'o4', 'o5', 'llama', 'mistral', 'deepseek', 'qwen', 'grok', 'command',
@@ -276,8 +330,8 @@ function normalizeDisplayLabelEffort(lbl: string): string {
   let out = lbl.trim();
   for (let i = 0; i < 3; i += 1) {
     const next = out
-      .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|thinking|max)\s*[）)]\s*$/i, '')
-      .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|thinking|max)\s*$/i, '')
+      .replace(DISPLAY_LABEL_EFFORT_PAREN_RE, '')
+      .replace(DISPLAY_LABEL_EFFORT_SPACE_RE, '')
       .trim();
     if (!next || next === out) break;
     out = next;
@@ -330,12 +384,12 @@ function resolveUnderlyingModelFromLabel(
     if (obsClean && !PLACEHOLDER_ID_RE.test(obsClean) && !AMBIGUOUS_ORCHESTRATOR_ID_RE.test(obsClean)) {
       const obsAlias = getEffectiveModelPriceAlias(obsClean);
       if (obsAlias) return obsAlias;
-      const obsNorm = normalizeModelId(obsClean).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+      const obsNorm = normalizeModelId(obsClean).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
       if (obsNorm) return getEffectiveModelPriceAlias(obsNorm) ?? obsNorm;
     }
   }
 
-  const normPhrase = normalizeModelId(phrase).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+  const normPhrase = normalizeModelId(phrase).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
   if (normPhrase) {
     const normAlias = getEffectiveModelPriceAlias(normPhrase);
     if (normAlias && !AMBIGUOUS_ORCHESTRATOR_ID_RE.test(normAlias)) return normAlias;
@@ -495,7 +549,7 @@ export function resolveDatabaseModelFullName(
     if (obsId && !PLACEHOLDER_ID_RE.test(obsId) && !AMBIGUOUS_ORCHESTRATOR_ID_RE.test(obsId)) {
       const obsAlias = getEffectiveModelPriceAlias(obsId);
       if (obsAlias) return obsAlias;
-      const obsNorm = normalizeModelId(obsId).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+      const obsNorm = normalizeModelId(obsId).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
       if (obsNorm) return getEffectiveModelPriceAlias(obsNorm) ?? obsNorm;
     }
     if (entry.displayName) {
@@ -521,7 +575,7 @@ export function resolveDatabaseModelFullName(
       const normalizedLabel = normalizeDisplayLabelEffort(unwrapOrchestratorModelPhrase(cleanLabel) || cleanLabel);
       const labelAlias = getEffectiveModelPriceAlias(normalizedLabel);
       if (labelAlias) return labelAlias;
-      const normId = normalizeModelId(normalizedLabel).replace(TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
+      const normId = normalizeModelId(normalizedLabel).replace(USAGE_TIERED_OR_THINKING_EFFORT_SUFFIX_RE, '');
       if (normId && normId !== 'gemini-flash') return normId;
     }
     if (!cleanLabel && observedEntry) {

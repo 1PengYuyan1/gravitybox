@@ -96,6 +96,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var overview: DashboardPage?
     var accountsPage: AccountsPage?
     var usageSelectedPeriod = 0
+    var usageCustomStartDate: String = ""
+    var usageCustomEndDate: String = ""
+    var usageModelEffortSplit: Bool = false
     var usageSelectedEnvironment: String = "all"
     var usageSelectedAccount: String = "all"
     var usageScrollOrigin = NSPoint.zero
@@ -198,8 +201,11 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var pendingRefreshRequested = false
     var pendingTaskPollRequested = false
     var quitting = false
+    var pendingTerminateReply = false
+    var backendStopCompleted = false
     let serviceFootnoteLabel = text("", size: 10.5, color: Design.secondary)
     var configSaveWorkItem: DispatchWorkItem?
+    private var rawLastOperationError: String?
     private(set) var lastOperationError: String?
     private var presentedError: String?
     var lastAccountListFetchAt: Date = .distantPast
@@ -208,14 +214,16 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var lastFetchedLiveEmail = ""
     var accountListInFlight = false
     var accountListPendingRefetch = false
+    var accountListActiveNotifyPage = false
     var accountListPendingNotifyPage = false
     var accountListGeneration = 0
     var hasLoadedAccountsOnce = false
     var accountListInFlightRevision = ""
     var accountListInFlightLiveEmail = ""
-    var accountListWaiters: [(Result<[String: Any], Error>) -> Void] = []
+    var accountListActiveWaiters: [(Result<[String: Any], Error>) -> Void] = []
+    var accountListPendingWaiters: [(Result<[String: Any], Error>) -> Void] = []
     private let stateWatchQueue = DispatchQueue(label: "local.gravitybox.state-watch", qos: .utility)
-    private var stateWatchWorkItem: DispatchWorkItem?
+    var stateWatchWorkItem: DispatchWorkItem?
     private let suppressLifecycleAutoQuitLock = NSLock()
     private var _suppressLifecycleAutoQuitUntil: Date = .distantPast
     var suppressLifecycleAutoQuitUntil: Date {
@@ -286,11 +294,11 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             if !CommandLine.arguments.contains("--launched-by-antigravity") {
                 DistributedNotificationCenter.default().postNotificationName(NSNotification.Name("local.gravitybox.show-panel"), object: nil, userInfo: nil, deliverImmediately: true)
             }
-            quitting = true; NSApp.terminate(nil); return
+            quitting = true; backendStopCompleted = true; NSApp.terminate(nil); return
         }
         NSApp.setActivationPolicy(.accessory)
         do { configuration = try ConfigurationStore(state: state) }
-        catch { let alert = NSAlert(error: error); alert.runModal(); NSApp.terminate(nil); return }
+        catch { let alert = NSAlert(error: error); alert.runModal(); quitting = true; backendStopCompleted = true; NSApp.terminate(nil); return }
         let effectiveChannel = DesktopApplicationTarget.effectiveChannel(configured: configuration.value.applicationChannel)
         if effectiveChannel != configuration.value.applicationChannel {
             configuration.value.applicationChannel = effectiveChannel
@@ -425,6 +433,11 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             try? configuration.save()
         }
         AccountIdentity.isPrivacyMaskEnabled = masked
+        if let rawErr = rawLastOperationError {
+            let renderedErr = maskSensitiveText(rawErr, masked: masked)
+            lastOperationError = renderedErr
+            pageHost.setAccessibilityHelp(renderedErr)
+        }
         if let privacyMaskMenuItem {
             privacyMaskMenuItem.title = masked
                 ? L10n.t("accounts.privacy.show", fallback: "显示账号信息")
@@ -434,7 +447,10 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         overview?.refreshPrivacyMaskState()
         accountsPage?.refreshPrivacyMaskState()
         usagePage?.refreshPrivacyMaskState()
+        preferencesController?.update()
+        aboutPage?.refreshUpdateState()
         menuPanelController?.refreshPrivacyMaskState()
+        updateQuotaRefreshControls()
         NotificationCenter.default.post(name: Self.privacyMaskDidChangeNotification, object: self)
     }
     @discardableResult func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "", target: AnyObject? = nil) -> NSMenuItem {
@@ -759,6 +775,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 self?.releaseSheetController(for: sheetWindow)
             }
             completionHandler?(response)
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingLocalizedRebuildIfReady()
+            }
         }
     }
 
@@ -933,7 +952,12 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 self.closeMenuPopover()
                 return nil
             }
-            if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "m" {
+                self.togglePrivacyMaskAccounts()
+                return nil
+            }
+            if mods == .command,
                let key = event.charactersIgnoringModifiers?.lowercased() {
                 switch key {
                 case "1":
@@ -1455,10 +1479,23 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
     }
 
+    func flushPendingLocalizedRebuildIfReady() {
+        guard pendingLocalizedRebuildAfterMaintenance else { return }
+        guard window?.activeSheetWindow == nil,
+              preferencesController?.maintenanceSheet == nil,
+              preferencesController?.pricingSheet == nil,
+              cachePage?.busy != true else {
+            return
+        }
+        pendingLocalizedRebuildAfterMaintenance = false
+        applyLocalizedChrome()
+    }
+
     func applyLocalizedChrome() {
         installApplicationMenu()
         if window != nil {
-            let deferPrefsSheetRebuild = preferencesController?.maintenanceSheet != nil || preferencesController?.pricingSheet != nil
+            let hasActiveSheet = window?.activeSheetWindow != nil
+            let deferPrefsSheetRebuild = hasActiveSheet || preferencesController?.maintenanceSheet != nil || preferencesController?.pricingSheet != nil
             let deferStorageCacheRebuild = deferPrefsSheetRebuild || cachePage?.busy == true
             sidebar.setAccessibilityLabel(L10n.t("nav.accessibility", fallback: "导航"))
             sidebar.reloadData()
@@ -1468,29 +1505,34 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             updateNavigationAppearance()
             installUpdateButton?.setDisplayTitle(L10n.t("sidebar.install_update", fallback: "安装更新"))
             launchApplicationButton?.setDisplayTitle(L10n.t("sidebar.open_antigravity", fallback: "打开 Antigravity"))
-            if let usagePage {
-                usageSelectedPeriod = usagePage.periodSegment.selectedSegment
-                usageSelectedEnvironment = usagePage.selectedEnvironmentId
-                usageSelectedAccount = usagePage.selectedAccountId
-                if let scroll = usagePage.view as? NSScrollView {
-                    usageScrollOrigin = scroll.contentView.bounds.origin
-                }
-            }
-            overview = nil
-            accountsPage = nil
-            usagePage = nil
-            if !deferStorageCacheRebuild {
-                cachePage = nil
-            }
-            if !deferPrefsSheetRebuild {
-                pendingLocalizedRebuildAfterMaintenance = deferStorageCacheRebuild
-                preferencesController = nil
-            } else {
+            if hasActiveSheet {
                 pendingLocalizedRebuildAfterMaintenance = true
                 preferencesController?.update()
+            } else {
+                if let usagePage {
+                    usageSelectedPeriod = usagePage.periodSegment.selectedSegment
+                    usageSelectedEnvironment = usagePage.selectedEnvironmentId
+                    usageSelectedAccount = usagePage.selectedAccountId
+                    if let scroll = usagePage.view as? NSScrollView {
+                        usageScrollOrigin = scroll.contentView.bounds.origin
+                    }
+                }
+                overview = nil
+                accountsPage = nil
+                usagePage = nil
+                if !deferStorageCacheRebuild {
+                    cachePage = nil
+                }
+                if !deferPrefsSheetRebuild {
+                    pendingLocalizedRebuildAfterMaintenance = deferStorageCacheRebuild
+                    preferencesController = nil
+                } else {
+                    pendingLocalizedRebuildAfterMaintenance = true
+                    preferencesController?.update()
+                }
+                aboutPage = nil
+                navigate(currentPage, force: true)
             }
-            aboutPage = nil
-            navigate(currentPage, force: true)
         }
         menuPanelResizeMotion?.cancel()
         menuPanelResizeMotion = nil
@@ -1718,6 +1760,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     @discardableResult
     func triggerResetOverdueRefreshIfNeeded(for account: [String: Any], now: Date = Date()) -> Bool {
         guard !quitting, reachable, !quotaRefreshing, pendingAccountTaskId == nil else { return false }
+        let minutes = configuration?.value.quotaRefreshMinutes ?? 0
+        guard [5, 10, 15, 30, 60].contains(minutes) else { return false }
         guard isEligibleForAutoQuotaRefresh(account) else { return false }
         guard let id = account["id"] as? String, !id.isEmpty, !refreshingAccountIds.contains(id) else { return false }
         let signature = QuotaPresentation.contract(account).overdueResetSignature(at: now)
@@ -1780,8 +1824,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             pendingAutoQuotaRefresh = false
         }
 
-        // 当任意启用账号出现“重置时间已过”窗口（刚重新进入 5h / 7d 计时周期）且处于可见刷新场景或开启了自动刷新时，主动纠偏单账号配额
-        let shouldAutoCorrectOverdueReset = autoEnabled || menuTracking || isMenuPanelShown || (contentVisible && currentPage <= 1)
+        // 当任意启用账号出现“重置时间已过”窗口（刚重新进入 5h / 7d 计时周期）且开启了自动刷新时，主动纠偏单账号配额
+        let shouldAutoCorrectOverdueReset = autoEnabled
         if shouldAutoCorrectOverdueReset && !cachedAccounts.isEmpty {
             for acc in cachedAccounts {
                 if triggerResetOverdueRefreshIfNeeded(for: acc, now: now) {
@@ -1993,7 +2037,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         )
         attr.append(NSAttributedString(
             string: L10n.t("sidebar.waiting_service", fallback: "等待本机服务…"),
-            attributes: [.foregroundColor: Design.secondary.withAlphaComponent(0.90), .font: textFont]
+            attributes: [.foregroundColor: Design.dynamicAlpha(Design.secondary, 0.90), .font: textFont]
         ))
         serviceFootnoteLabel.attributedStringValue = attr
     }
@@ -2042,10 +2086,26 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             menuPanelController?.syncDebugPortBanner()
         }
     }
+    func maskSensitiveText(_ raw: String, masked: Bool? = nil) -> String {
+        let shouldMask = masked ?? privacyMaskAccounts
+        guard shouldMask, !raw.isEmpty else { return raw }
+        var known = cachedAccounts.compactMap { $0["email"] as? String }
+        if !statusValue.liveAccountEmail.isEmpty { known.append(statusValue.liveAccountEmail) }
+        if !statusValue.activeAccountEmail.isEmpty { known.append(statusValue.activeAccountEmail) }
+        known.append(contentsOf: remoteSessions.compactMap { ($0["email"] as? String) ?? ($0["accountEmail"] as? String) })
+        known.append(contentsOf: backendEnvironmentNodes.map(\.email))
+        return AccountIdentity.maskEmailsInText(raw, knownEmails: known, masked: true)
+    }
+
     func showMessage(_ message: String, error: Bool = false) {
-        guard error, !message.isEmpty else { lastOperationError = nil; pageHost.setAccessibilityHelp(nil); return }
-        let knownEmails = cachedAccounts.compactMap { $0["email"] as? String } + [statusValue.liveAccountEmail]
-        let safeMessage = AccountIdentity.maskEmailsInText(message, knownEmails: knownEmails, masked: privacyMaskAccounts)
+        guard error, !message.isEmpty else {
+            rawLastOperationError = nil
+            lastOperationError = nil
+            pageHost.setAccessibilityHelp(nil)
+            return
+        }
+        rawLastOperationError = message
+        let safeMessage = maskSensitiveText(message, masked: privacyMaskAccounts)
         lastOperationError = safeMessage
         pageHost.setAccessibilityHelp(safeMessage)
         #if !NATIVE_UI_TEST
@@ -2121,6 +2181,12 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         if raw["remoteObservedVersion"] == nil { merged.remoteObservedVersion = previous.remoteObservedVersion }
         if raw["remoteSyncRevision"] == nil { merged.remoteSyncRevision = previous.remoteSyncRevision }
         if raw["remoteSessions"] == nil { merged.remoteSessions = previous.remoteSessions }
+        if let langTarget = pendingLanguageTarget {
+            let resolvedLang = L10n.shared.resolveLocale(langTarget)
+            merged.configuredLanguage = langTarget
+            merged.locale = resolvedLang
+            merged.translationEnabled = resolvedLang != "en"
+        }
         if let hudTarget = pendingHudTarget {
             merged.hudEnabled = hudTarget
         }
@@ -2335,12 +2401,15 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
     func syncUsageEnvironmentsFromReport(_ report: [String: Any]) {
         let summary = report["summary"] as? [String: Any]
-        if let envNodes = (report["environments"] as? [[String: Any]]) ?? (summary?["environments"] as? [[String: Any]]),
+        let incomingRev = (report["environmentsRevision"] as? NSNumber)?.intValue ?? (report["environmentsRevision"] as? Int)
+        let shouldApplyNodes = incomingRev.map { $0 >= environmentsRevision } ?? !hasAuthoritativeEnvironmentsPayload
+        if shouldApplyNodes,
+           let envNodes = (report["environments"] as? [[String: Any]]) ?? (summary?["environments"] as? [[String: Any]]),
            !envNodes.isEmpty {
             hasAuthoritativeEnvironmentsPayload = true
             backendEnvironmentNodes = SshEnvironmentResolver.parseEnvironments(from: envNodes)
         }
-        if let rev = (report["environmentsRevision"] as? NSNumber)?.intValue ?? (report["environmentsRevision"] as? Int) {
+        if let rev = incomingRev {
             environmentsRevision = max(environmentsRevision, rev)
         }
         let avail = (report["availableEnvironments"] as? [[String: Any]])
@@ -2689,7 +2758,12 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         #else
         Design.activateApplicationForcingFront()
         #endif
-        alert.beginSheetModal(for: parent, completionHandler: completion)
+        alert.beginSheetModal(for: parent) { [weak self] response in
+            completion(response)
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingLocalizedRebuildIfReady()
+            }
+        }
     }
 }
 

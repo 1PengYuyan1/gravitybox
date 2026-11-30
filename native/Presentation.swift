@@ -249,6 +249,14 @@ enum InterfaceText {
         return number + unit
     }
 
+    static func formatCompactCount(_ count: Int, compactThreshold: Int = 10_000) -> String {
+        let value = max(0, count)
+        guard value >= max(1_000, compactThreshold) else {
+            return formatInteger(value)
+        }
+        return formatCompactTokens(value)
+    }
+
     private static let standardUsdFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -267,6 +275,24 @@ enum InterfaceText {
             return "$" + grouped
         }
         return String(format: "$%.2f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    static func formatCompactUsd(_ value: Double) -> String {
+        guard value.isFinite, value >= 1_000 else {
+            return formatUsd(value)
+        }
+        let scale = pow(10.0, floor(log10(value)) - 2)
+        let rounded = (value / scale).rounded() * scale
+        let divisor = rounded >= 1e9 ? 1e9 : rounded >= 1e6 ? 1e6 : 1e3
+        let unit = divisor == 1e9 ? "B" : divisor == 1e6 ? "M" : "K"
+        let scaled = rounded / divisor
+        let decimals = max(0, 2 - Int(floor(log10(scaled))))
+        var number = String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), decimals, scaled)
+        if number.contains(".") {
+            while number.hasSuffix("0") { number.removeLast() }
+            if number.hasSuffix(".") { number.removeLast() }
+        }
+        return "$" + number + unit
     }
 }
 
@@ -296,6 +322,30 @@ enum UsageMetricsPresentation {
     static func formatCacheHitRate(denom: Int, cacheHitRate: Double) -> String {
         guard denom > 0, cacheHitRate.isFinite else { return "—" }
         return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), cacheHitRate)
+    }
+
+    static func formatOutputTps(_ value: Double?) -> String? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return String(format: "%.1f tok/s", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    static func thinkingEffortDisplayLabel(_ raw: String?) -> String? {
+        let key = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+        switch key {
+        case "minimal": return "Minimal"
+        case "extra_low", "extralow": return "Extra Low"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh", "extra_high", "extrahigh", "extra": return "XHigh"
+        case "max": return "Max"
+        case "thinking": return "Thinking"
+        default: return nil
+        }
     }
 
     /// 统一菜单栏与主应用用量页的费用未计价/部分计价口径（基于折叠后的模型列表）。
@@ -368,19 +418,23 @@ enum ModelUsageFold {
         return stripped.isEmpty ? trimmed : stripped
     }
 
-    static func foldThinkingVariants(_ rows: [[String: Any]]) -> [[String: Any]] {
-        guard rows.count > 1 else {
-            return rows.map { item in
-                guard let raw = item["model"] as? String else { return item }
-                let folded = baseModelKey(for: raw)
-                guard folded != raw else { return item }
-                var copy = item
-                copy["model"] = folded
-                return copy
-            }
+    private static func optionalPositiveDoubleField(_ dict: [String: Any], _ keys: [String]) -> Double? {
+        for key in keys {
+            guard let raw = dict[key], !(raw is NSNull) else { continue }
+            let value: Double?
+            if let n = raw as? NSNumber { value = n.doubleValue }
+            else if let d = raw as? Double { value = d }
+            else if let s = raw as? String { value = Double(s) }
+            else { value = nil }
+            if let value, value.isFinite, value > 0 { return value }
         }
+        return nil
+    }
+
+    static func foldThinkingVariants(_ rows: [[String: Any]]) -> [[String: Any]] {
+        guard !rows.isEmpty else { return [] }
         var order: [String] = []
-        var buckets: [String: (row: [String: Any], total: Int, input: Int, output: Int, cached: Int, cacheWrite: Int, req: Int, usd: Double, unpriced: Int, anyPriced: Bool, allPriced: Bool, anyExpired: Bool)] = [:]
+        var buckets: [String: (row: [String: Any], total: Int, input: Int, output: Int, cached: Int, cacheWrite: Int, req: Int, usd: Double, unpriced: Int, anyPriced: Bool, allPriced: Bool, anyExpired: Bool, medianTps: Double?, bestSpeedSampleCount: Int, totalSpeedSamples: Int, speedOutputTokens: Double, speedDurationSeconds: Double)] = [:]
         for item in rows {
             let raw = (item["model"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let folded = baseModelKey(for: raw)
@@ -394,9 +448,13 @@ enum ModelUsageFold {
             let usd = doubleField(item, "estimatedUsd", fallback: doubleField(item, "estimated_usd"))
             let unpriced = intField(item, "unpricedTokens", fallback: intField(item, "unpriced_tokens"))
             let itemPartial = (item["partiallyPriced"] as? Bool) ?? false
-            let itemPriced = (item["priced"] as? Bool) ?? (usd > 0 || (unpriced == 0 && t > 0 && item["priced"] == nil))
+            let itemPriced = (item["priced"] as? Bool) ?? (usd > 0)
             let effectivePriced = itemPriced || itemPartial
             let itemExpired = (item["pricingStatus"] as? String ?? "") == "expired"
+            let itemTps = optionalPositiveDoubleField(item, ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps", "outputTps", "output_tps"])
+            let itemSpeedSamples = max(0, intField(item, "speedSampleCount", fallback: intField(item, "speed_sample_count")))
+            let itemSpeedTokens = max(0.0, doubleField(item, "speedOutputTokens", fallback: doubleField(item, "speed_output_tokens")))
+            let itemSpeedDuration = max(0.0, doubleField(item, "speedDurationSeconds", fallback: doubleField(item, "speed_duration_seconds")))
 
             if var existing = buckets[key] {
                 existing.total += t
@@ -410,6 +468,15 @@ enum ModelUsageFold {
                 existing.anyPriced = existing.anyPriced || effectivePriced
                 existing.allPriced = existing.allPriced && itemPriced && !itemPartial
                 existing.anyExpired = existing.anyExpired || itemExpired
+                existing.totalSpeedSamples += itemSpeedSamples
+                if itemSpeedTokens > 0 && itemSpeedDuration > 0 {
+                    existing.speedOutputTokens += itemSpeedTokens
+                    existing.speedDurationSeconds += itemSpeedDuration
+                }
+                if let tps = itemTps, (existing.medianTps == nil || itemSpeedSamples > existing.bestSpeedSampleCount) {
+                    existing.medianTps = tps
+                    existing.bestSpeedSampleCount = itemSpeedSamples
+                }
                 if raw.caseInsensitiveCompare(folded) == .orderedSame {
                     existing.row["model"] = raw
                 }
@@ -430,6 +497,7 @@ enum ModelUsageFold {
                 order.append(key)
                 var seed = item
                 if !folded.isEmpty { seed["model"] = folded }
+                let hasWeightedParts = itemSpeedTokens > 0 && itemSpeedDuration > 0
                 buckets[key] = (
                     row: seed,
                     total: t,
@@ -442,7 +510,12 @@ enum ModelUsageFold {
                     unpriced: unpriced,
                     anyPriced: effectivePriced,
                     allPriced: itemPriced && !itemPartial,
-                    anyExpired: itemExpired
+                    anyExpired: itemExpired,
+                    medianTps: itemTps,
+                    bestSpeedSampleCount: itemTps != nil ? itemSpeedSamples : -1,
+                    totalSpeedSamples: itemSpeedSamples,
+                    speedOutputTokens: hasWeightedParts ? itemSpeedTokens : 0,
+                    speedDurationSeconds: hasWeightedParts ? itemSpeedDuration : 0
                 )
             }
         }
@@ -466,6 +539,33 @@ enum ModelUsageFold {
             out["estimated_usd"] = b.usd
             out["unpricedTokens"] = b.unpriced
             out["unpriced_tokens"] = b.unpriced
+            let weightedTps: Double? = (b.speedOutputTokens > 0 && b.speedDurationSeconds > 0)
+                ? ((b.speedOutputTokens / b.speedDurationSeconds) * 10.0).rounded() / 10.0
+                : nil
+            let finalTps = weightedTps ?? b.medianTps
+            if let tps = finalTps, tps.isFinite, tps > 0 {
+                out["avgOutputTps"] = tps
+                out["avg_output_tps"] = tps
+                out["medianOutputTps"] = tps
+                out["median_output_tps"] = tps
+            } else {
+                out.removeValue(forKey: "avgOutputTps")
+                out.removeValue(forKey: "avg_output_tps")
+                out.removeValue(forKey: "medianOutputTps")
+                out.removeValue(forKey: "median_output_tps")
+                out.removeValue(forKey: "outputTps")
+                out.removeValue(forKey: "output_tps")
+            }
+            if b.totalSpeedSamples > 0 {
+                out["speedSampleCount"] = b.totalSpeedSamples
+                out["speed_sample_count"] = b.totalSpeedSamples
+            }
+            if b.speedOutputTokens > 0 && b.speedDurationSeconds > 0 {
+                out["speedOutputTokens"] = b.speedOutputTokens
+                out["speed_output_tokens"] = b.speedOutputTokens
+                out["speedDurationSeconds"] = b.speedDurationSeconds
+                out["speed_duration_seconds"] = b.speedDurationSeconds
+            }
             let isPartial = b.anyPriced && (!b.allPriced || b.unpriced > 0)
             let isFullPriced = b.allPriced && b.unpriced == 0
             out["priced"] = isFullPriced

@@ -233,7 +233,7 @@ import Cocoa
         }
         check(conservedPrompt + conservedCached + conservedCandidates == conservedTokens, "P1-24: conserved totals breakdown must equal conserved totalTokens")
         check(conservedHourlyTokens == conservedTokens, "P1-24: todayHourly sum (\(conservedHourlyTokens)) must equal conserved totalTokens (\(conservedTokens))")
-        let totals:[String:Any] = ["totalTokens":conservedTokens,"promptTokens":conservedPrompt,"cachedTokens":conservedCached,"candidatesTokens":conservedCandidates,"requestCount":conservedRequests,"estimatedUsd":conservedUsd,"pricedModels":models.count,"unpricedModels":0,"databasesScanned":343,"databasesDiscovered":343,"availability":"complete","scanScopeDescription":"全部 343 个会话数据库","lastScannedAt":Date().timeIntervalSince1970]
+        let totals:[String:Any] = ["totalTokens":conservedTokens,"promptTokens":conservedPrompt,"cachedTokens":conservedCached,"candidatesTokens":conservedCandidates,"requestCount":conservedRequests,"estimatedUsd":conservedUsd,"avgOutputTps":148.6,"medianOutputTps":148.6,"speedSampleCount":124,"speedOutputTokens":44580,"speedDurationSeconds":300,"pricedModels":models.count,"unpricedModels":0,"databasesScanned":343,"databasesDiscovered":343,"availability":"complete","scanScopeDescription":"全部 343 个会话数据库","lastScannedAt":Date().timeIntervalSince1970]
         assistant.bridge.fixtureReply = { payload in
             switch payload["command"] as? String {
             case "status": return ["ok":true,"status":fixtureStatus,"tasks":[],"taskRevision":0]
@@ -1091,6 +1091,9 @@ import Cocoa
         fixtureStatus["liveAccountEmail"] = savedLiveStatus.liveAccountEmail
         assistant.statusValue = savedLiveStatus
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1118,12 +1121,99 @@ import Cocoa
                 return nil
             }
             if let reqCard = findRequestCard(usage.view) {
-                let trackFrame = reqCard.convert(usage.cacheTrack.bounds, from: usage.cacheTrack)
-                let bottomGap = reqCard.isFlipped ? (reqCard.bounds.height - trackFrame.maxY) : trackFrame.minY
+                let bottomTarget: NSView = findViewById(reqCard, "speed-subcard") ?? usage.speedDetail.superview ?? usage.speedDetail
+                let bottomFrame = reqCard.convert(bottomTarget.bounds, from: bottomTarget)
+                let bottomGap = reqCard.isFlipped ? (reqCard.bounds.height - bottomFrame.maxY) : bottomFrame.minY
                 check(usage.donutLegendStack.arrangedSubviews.count == 5, "6 priced models must render 5 legend rows (got \(usage.donutLegendStack.arrangedSubviews.count))")
-                check(bottomGap <= 34, "requests-cache-card must distribute slack symmetrically instead of leaving large bottom gap below cacheTrack (bottomGap=\(bottomGap))")
+                check(bottomGap <= 34, "requests-cache-card must distribute slack symmetrically instead of leaving large bottom gap below output speed row (bottomGap=\(bottomGap))")
+                check(usage.cacheTrack.bounds.height <= 8.5, "UsageCacheTrack height must omit 0%/100% scale labels (got \(usage.cacheTrack.bounds.height))")
+                if let reqSub = findViewById(reqCard, "requests-subcard"), let spdSub = findViewById(reqCard, "speed-subcard") {
+                    let rf = reqCard.convert(reqSub.bounds, from: reqSub)
+                    let sf = reqCard.convert(spdSub.bounds, from: spdSub)
+                    check(rf.maxX <= sf.minX + 0.5 && sf.maxX <= reqCard.bounds.width + 0.5, "requests-subcard and speed-subcard must sit side-by-side without overlap or overflow")
+                    check(abs(rf.width - sf.width) <= 1.0 && abs(rf.height - sf.height) <= 1.0, "requests-subcard and speed-subcard must share equal width and height")
+                } else {
+                    check(false, "requests-subcard and speed-subcard must exist inside requests-cache-card")
+                }
             } else {
                 check(false, "requests-cache-card must exist in UsagePage")
+            }
+
+            // High-scale all-time scenario (8.22B tokens, 54,741 requests, 20,681 speed samples, $2,057.03, 175 days)
+            let cal = Calendar(identifier: .gregorian)
+            let dayFmt = DateFormatter()
+            dayFmt.locale = Locale(identifier: "en_US_POSIX")
+            dayFmt.dateFormat = "yyyy-MM-dd"
+            let spanStart = dayFmt.date(from: "2026-06-05")!
+            let longDaily: [[String: Any]] = (0..<175).map { idx in
+                let d = cal.date(byAdding: .day, value: idx, to: spanStart)!
+                return ["date": dayFmt.string(from: d), "total_tokens": (idx == 170 ? 851_000_000 : 12_000_000 + (idx % 5) * 4_000_000)]
+            }
+            let highScaleModels: [[String: Any]] = [
+                ["model": "gemini-4-hydrogen-high", "totalTokens": 3_100_000_000, "promptTokens": 240_000_000, "cachedTokens": 2_840_000_000, "candidatesTokens": 20_000_000, "requestCount": 18_200, "estimatedUsd": 792.40, "priced": true],
+                ["model": "gemini-4-neon-high", "totalTokens": 2_200_000_000, "promptTokens": 180_000_000, "cachedTokens": 2_004_000_000, "candidatesTokens": 16_000_000, "requestCount": 14_100, "estimatedUsd": 486.10, "priced": true],
+                ["model": "gemini-4-carbon", "totalTokens": 1_300_000_000, "promptTokens": 100_000_000, "cachedTokens": 1_190_000_000, "candidatesTokens": 10_000_000, "requestCount": 10_200, "estimatedUsd": 342.80, "priced": true],
+                ["model": "claude-opus-5-5", "totalTokens": 900_000_000, "promptTokens": 60_000_000, "cachedTokens": 834_000_000, "candidatesTokens": 6_000_000, "requestCount": 6_800, "estimatedUsd": 228.96, "priced": true],
+                ["model": "claude-sonnet-4-6", "totalTokens": 420_000_000, "promptTokens": 30_000_000, "cachedTokens": 387_000_000, "candidatesTokens": 3_000_000, "requestCount": 3_200, "estimatedUsd": 124.50, "priced": true],
+                ["model": "gpt-5-turbo", "totalTokens": 300_000_000, "promptTokens": 24_000_000, "cachedTokens": 274_800_000, "candidatesTokens": 1_200_000, "requestCount": 2_241, "estimatedUsd": 82.27, "priced": true]
+            ]
+            usage.periodSegment.selectedSegment = 3
+            usage.applyUsagePayload([
+                "ok": true,
+                "period": "all",
+                "snapshotId": "high-scale-175d-snap",
+                "summary": [
+                    "availability": "complete",
+                    "totalTokens": 8_220_000_000,
+                    "promptTokens": 634_000_000,
+                    "cachedTokens": 7_530_000_000,
+                    "candidatesTokens": 56_200_000,
+                    "requestCount": 54_741,
+                    "estimatedUsd": 2057.03,
+                    "avgOutputTps": 182.9,
+                    "medianOutputTps": 182.9,
+                    "speedSampleCount": 20_681,
+                    "speedOutputTokens": 56_200_000,
+                    "speedDurationSeconds": 307_271,
+                    "pricedModels": 6,
+                    "unpricedModels": 0,
+                    "databasesScanned": 343,
+                    "databasesDiscovered": 343
+                ],
+                "byModel": highScaleModels,
+                "todayHourly": [],
+                "dailyTrends": longDaily
+            ], period: "all", segIdx: 3, requestKey: "high-scale-175d-test")
+            window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 880, height: 580)), display: true)
+            window.contentView?.layoutSubtreeIfNeeded(); pump()
+
+            check(usage.speedDetail.stringValue.contains("20.7K"), "High-scale speedDetail must compact 20,681 -> 20.7K (got '\(usage.speedDetail.stringValue)')")
+            check(usage.requestsMetric.stringValue.contains("54,741"), "5-digit requestCount must stay exact under 100K threshold (got '\(usage.requestsMetric.stringValue)')")
+            let reqSubcard = findViewById(usage.view, "requests-subcard")
+            let spdSubcard = findViewById(usage.view, "speed-subcard")
+            check(reqSubcard?.toolTip == nil && (reqSubcard?.accessibilityHelp() ?? "").contains("54,741"), "requests-subcard must expose exact 54,741 count via accessibilityHelp without toolTip")
+            check(spdSubcard?.toolTip == nil && (spdSubcard?.accessibilityHelp() ?? "").contains("20,681"), "speed-subcard must expose exact 20,681 samples via accessibilityHelp without toolTip")
+            let otherLegendRow = usage.donutLegendStack.arrangedSubviews.last
+            check(otherLegendRow?.toolTip == nil && (otherLegendRow?.accessibilityHelp() ?? "").contains("claude-sonnet-4-6"), "Donut Other Models legend row must expose folded models via accessibilityHelp without toolTip")
+            check(usage.trendChart.points.count >= 24 && usage.trendChart.points.count <= 27, "175-day all-time trend must aggregate into weekly points (got \(usage.trendChart.points.count))")
+            check(usage.trendChart.points.contains { $0.tooltipLabel.contains("~") }, "Weekly trend points must carry date-range tooltipLabel")
+
+            if let scroll = usage.view as? NSScrollView,
+               let doc = scroll.documentView,
+               let cacheTitle = findViewById(usage.view, "usage-cache-title"),
+               let firstLegend = usage.donutLegendStack.arrangedSubviews.first,
+               let breakdownCard = findViewById(usage.view, "model-breakdown-card") {
+                let cf = doc.convert(cacheTitle.bounds, from: cacheTitle)
+                let lf = doc.convert(firstLegend.bounds, from: firstLegend)
+                check(abs(cf.minY - lf.minY) <= 10.0, "Middle card first-line baseline must align closely (cacheMinY=\(cf.minY), legendMinY=\(lf.minY))")
+                let bf = doc.convert(breakdownCard.bounds, from: breakdownCard)
+                let visibleH = scroll.contentView.bounds.height
+                check(bf.minY < visibleH - 6.0, "880x580 UsagePage must peek model-breakdown-card header at bottom fold (minY=\(bf.minY), visibleH=\(visibleH))")
+            } else {
+                check(false, "UsagePage scroll/baseline/breakdown identifiers must exist")
+            }
+            if let content = window.contentView {
+                try? capture(content, output.appendingPathComponent("verify-light-usage-high-scale.png"))
             }
         }
         // Verify rapid page switching does not leave blank view host or drop views
@@ -1134,6 +1224,9 @@ import Cocoa
 
         let ov = assistant.overview!
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1201,6 +1294,9 @@ import Cocoa
 
         // Restore fixture data
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1270,7 +1366,11 @@ import Cocoa
         check(assistant.targetApplication.bundleIdentifier == "com.google.antigravity", "Native target must be stable")
         check(DesktopApplicationTarget.installedChannels() == ["stable"], "Insiders must not be discoverable")
         let stableSettings = PreferencesController(app: assistant)
-        check(!allTextValues(stableSettings.view).contains { $0.localizedCaseInsensitiveContains("Insiders") || $0.contains("目标应用") }, "Settings UI must not display target application switcher or Insiders text")
+        let stableSettingsTexts = allTextValues(stableSettings.view)
+        check(!stableSettingsTexts.contains { $0.localizedCaseInsensitiveContains("Insiders") || $0.contains("目标应用") }, "Settings UI must not display target application switcher or Insiders text")
+        check(stableSettingsTexts.contains("刷新与同步") && !stableSettingsTexts.contains("配额与计价"), "Settings UI must rename 配额与计价 section to 刷新与同步")
+        check(findEnclosingBox(stableSettings.dictionarySyncCheckBtn) === findEnclosingBox(stableSettings.pricingSyncCheckBtn), "Dictionary sync row must live in the 刷新与同步 card alongside pricing sync")
+        check(findEnclosingBox(stableSettings.dictionarySyncCheckBtn) !== findEnclosingBox(stableSettings.hudSwitch), "Dictionary sync row must be moved out of the Antigravity 增强 card")
         check(stableSettings.manageCacheBtn.title == "管理存储…", "Storage settings row button must display 管理存储…")
         check(stableSettings.pricingSyncCheckBtn.title == "立即检查" && stableSettings.pricingSyncCheckBtn.intrinsicContentSize.height == 28, "Pricing check button must use fixed-width InlineRefreshButton matching global 28pt height")
         stableSettings.pricingSyncCheckBtn.setBusy(true, available: true)
@@ -1278,6 +1378,142 @@ import Cocoa
         stableSettings.pricingSyncCheckBtn.setBusy(false, available: true)
         stableSettings.refreshStorageRowState(force: true); pump()
         check(!stableSettings.storageBadge.isHidden && stableSettings.storageBadge.title.hasPrefix("可释放 "), "Storage settings row must display reclaimable space pill badge")
+        check(stableSettings.dictionarySyncSwitch.state == .off, "Dictionary sync switch must default to OFF")
+        check(stableSettings.dictionarySyncCheckBtn.title == "立即检查" && stableSettings.dictionarySyncCheckBtn.intrinsicContentSize.height == 28, "Dictionary check button must use fixed-width InlineRefreshButton matching global 28pt height")
+        stableSettings.dictionarySyncCheckBtn.setBusy(true, available: true)
+        check(stableSettings.dictionarySyncCheckBtn.isActivitySpinning && stableSettings.dictionarySyncCheckBtn.title == "立即检查", "Dictionary check button must spin in place without title jump")
+        stableSettings.dictionarySyncCheckBtn.setBusy(false, available: true)
+        check(stableSettings.dictionarySyncClearBtn.title == "恢复内置" && stableSettings.dictionarySyncClearBtn.isHidden == true, "Dictionary clear button must start hidden when built-in dictionary is active")
+        stableSettings.applyDictionarySyncStatus([
+            "status": [
+                "autoSyncEnabled": false,
+                "active": true,
+                "entryCount": 5800,
+                "latestAntigravityVersion": "2.36.0",
+                "builtinAntigravityVersion": "2.35.2"
+            ]
+        ])
+        pump()
+        check(stableSettings.dictionarySyncClearBtn.isHidden == false && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.36.0"), "applyDictionarySyncStatus(active=true) must show clear button and remote version")
+        do {
+            let savedDictFixtureReply = assistant.bridge.fixtureReply
+            defer { assistant.bridge.fixtureReply = savedDictFixtureReply }
+            var seenDictCommands: [String] = []
+            var dictCheckMode = "up_to_date"
+            assistant.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                seenDictCommands.append(cmd)
+                switch cmd {
+                case "dictionary_sync_check":
+                    if dictCheckMode == "up_to_date" {
+                        return [
+                            "ok": true,
+                            "synced": true,
+                            "unchanged": true,
+                            "upToDateWithBuiltin": true,
+                            "builtinNewerThanRemote": true,
+                            "active": false,
+                            "entryCount": 5757,
+                            "latestAntigravityVersion": "2.35.2",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 0,
+                            "status": [
+                                "autoSyncEnabled": false,
+                                "active": false,
+                                "lastCheckAt": 1795755509044.0,
+                                "lastCheckSuccess": true,
+                                "entryCount": 5757,
+                                "latestAntigravityVersion": "2.35.2",
+                                "builtinAntigravityVersion": "2.35.2",
+                                "remoteBundleCount": 0
+                            ]
+                        ]
+                    }
+                    return [
+                        "ok": true,
+                        "synced": true,
+                        "active": true,
+                        "entryCount": 5810,
+                        "latestAntigravityVersion": "2.36.1",
+                        "builtinAntigravityVersion": "2.35.2",
+                        "remoteBundleCount": 1,
+                        "status": [
+                            "autoSyncEnabled": false,
+                            "active": true,
+                            "entryCount": 5810,
+                            "latestAntigravityVersion": "2.36.1",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 1
+                        ]
+                    ]
+                case "dictionary_sync_clear":
+                    return [
+                        "ok": true,
+                        "status": [
+                            "autoSyncEnabled": false,
+                            "active": false,
+                            "entryCount": 5757,
+                            "latestAntigravityVersion": "2.35.2",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 0
+                        ]
+                    ]
+                case "dictionary_sync_status":
+                    return [
+                        "ok": true,
+                        "status": [
+                            "autoSyncEnabled": false,
+                            "active": false,
+                            "entryCount": 5757,
+                            "latestAntigravityVersion": "2.35.2",
+                            "builtinAntigravityVersion": "2.35.2",
+                            "remoteBundleCount": 0
+                        ]
+                    ]
+                default:
+                    return savedDictFixtureReply?(payload) ?? ["ok": true]
+                }
+            }
+            stableSettings.checkDictionarySync(); pump()
+            check(seenDictCommands.contains("dictionary_sync_check"), "checkDictionarySync must send dictionary_sync_check command")
+            check(assistant.lastOperationError == nil, "upToDateWithBuiltin dictionary check must not trigger alert/error state")
+            check(stableSettings.dictionarySyncClearBtn.isHidden == true, "upToDateWithBuiltin reply must keep clear button hidden")
+            check(
+                stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("当前内置词典已是最新")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.35.2")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("5757"),
+                "upToDateWithBuiltin reply must update inline subtitle with version and count: \(stableSettings.dictionarySyncSubtitleLabel.stringValue)"
+            )
+
+            dictCheckMode = "remote_active"
+            stableSettings.checkDictionarySync(); pump()
+            check(stableSettings.dictionarySyncClearBtn.isHidden == false && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.36.1"), "checkDictionarySync reply must show clear button and updated version")
+
+            stableSettings.clearDictionarySync(); pump()
+            check(seenDictCommands.contains("dictionary_sync_clear"), "clearDictionarySync must send dictionary_sync_clear command")
+            check(assistant.lastOperationError == nil, "clearDictionarySync must not trigger error state")
+            check(stableSettings.dictionarySyncClearBtn.isHidden == true, "clearDictionarySync reply must hide remote clear button")
+            check(
+                stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("已恢复内置词典")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("2.35.2")
+                    && stableSettings.dictionarySyncSubtitleLabel.stringValue.contains("5757"),
+                "clearDictionarySync reply must update inline subtitle with restored details: \(stableSettings.dictionarySyncSubtitleLabel.stringValue)"
+            )
+        }
+        let zhDictTitle = L10n.t("settings.dictionary_sync.title")
+        check(allTextValues(stableSettings.view).contains(zhDictTitle), "Chinese settings view must display dictionary sync title")
+        _ = L10n.shared.setLanguage("en", notify: true); stableSettings.update(); pump()
+        let enDictTitle = L10n.t("settings.dictionary_sync.title")
+        check(enDictTitle != zhDictTitle && allTextValues(stableSettings.view).contains(enDictTitle), "Dictionary sync title must localize on English switch")
+        check(allTextValues(stableSettings.view).contains("Refresh & Sync"), "English settings view must localize section title to Refresh & Sync")
+        check(
+            stableSettings.dictionarySyncSubtitleLabel.stringValue == "Restored built-in dictionary · up to 2.35.2 (5757 entries)",
+            "English switch must localize dictionary sync inline feedback: \(stableSettings.dictionarySyncSubtitleLabel.stringValue)"
+        )
+        check(stableSettings.dictionarySyncCheckBtn.title == "Check Now" && stableSettings.dictionarySyncClearBtn.title == "Use Built-in", "Dictionary sync action buttons must localize in English")
+        _ = L10n.shared.setLanguage("zh-Hans", notify: true); stableSettings.update(); pump()
+        check(allTextValues(stableSettings.view).contains("刷新与同步"), "Simplified Chinese switch must restore 刷新与同步 section title")
+        check(stableSettings.dictionarySyncCheckBtn.title == "立即检查" && stableSettings.dictionarySyncClearBtn.title == "恢复内置", "Dictionary sync action buttons must restore Simplified Chinese localization")
         check(!allTextValues(stableSettings.view).contains("检查更新") && !allTextValues(stableSettings.view).contains("关于"), "Settings UI must extract 关于 section out into its own top-level sidebar tab")
         assistant.selectPage(4); pump()
         let aboutPage = assistant.aboutPage!
@@ -1494,6 +1730,9 @@ import Cocoa
             try capture(window.contentView!, output.appendingPathComponent("\(theme)-overview-idle-pills.png"))
         }
         assistant.cachedUsageReportsByPeriod["today"] = [
+            "ok": true,
+            "period": "today",
+            "snapshotId": "fixture-snapshot",
             "summary": totals,
             "byModel": models,
             "todayHourly": todayHourly
@@ -1706,6 +1945,15 @@ import Cocoa
         enPanelHost.orderOut(nil)
 
         // Capture Light/Dark 1100x760 English full-layout main pages & Maintenance sheet for README
+        if let enUsagePage = assistant.usagePage {
+            enUsagePage.periodSegment.selectedSegment = 0
+            enUsagePage.periodChanged(enUsagePage.periodSegment)
+            enUsagePage.fetch(force: true, interruptInFlight: true)
+            pump()
+            waitUntil(step: 0.01, description: "en UsagePage today trend points to populate") {
+                !enUsagePage.loading && enUsagePage.trendChart.points.contains(where: { $0.tokens > 0 })
+            }
+        }
         let enFullWindowSize = NSSize(width: 1100, height: 760)
         window.setFrame(NSRect(origin: window.frame.origin, size: enFullWindowSize), display: true)
         for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
@@ -3978,6 +4226,43 @@ import Cocoa
                 !standbyHost.accountSwitchInFlight && standbyHost.singleAccountRefreshNotices["sb-elapsed"] == nil
             }
             check(standbyHost.singleAccountRefreshNotices["sb-elapsed"] == nil, "Successful switch must clear singleAccountRefreshNotices for target account")
+
+            // Manual-Only guard: quotaRefreshMinutes == 0 blocks triggerResetOverdueRefreshIfNeeded and checkAndTriggerOverdueQuotaRefreshIfNeeded even when menu/window is visible
+            var autoOverdueRefreshCalls = 0
+            let savedStandbyReply = standbyHost.bridge.fixtureReply
+            standbyHost.bridge.fixtureReply = { req in
+                let cmd = req["command"] as? String ?? ""
+                if cmd == "quota_refresh" || cmd == "quota_refresh_start" {
+                    autoOverdueRefreshCalls += 1
+                }
+                return savedStandbyReply?(req) ?? ["ok": true]
+            }
+            let overdueActiveAcc: [String: Any] = [
+                "id": "sb-active-overdue", "email": "active-overdue@example.invalid", "subscription_tier": "PRO",
+                "standbyRefreshStatus": ["mode": "live_active", "hasLocalOAuthClient": false, "canBackgroundRefresh": true],
+                "quota": ["last_updated": Date().timeIntervalSince1970],
+                "quotaGroups": [[
+                    "key": "gemini", "displayName": "Gemini", "brands": ["gemini"], "isStandalone": false, "availability": "available", "quotaState": "known",
+                    "windows": [["id": "5h", "period": "5h", "label": "5 小时", "known": true, "remaining": 0.40, "stale": false, "resetTime": overdueIso]]
+                ]]
+            ]
+            standbyHost.configuration?.value.quotaRefreshMinutes = 0
+            standbyHost.cachedAccounts = [overdueActiveAcc]
+            standbyHost.activeAccountId = "sb-active-overdue"
+            standbyHost.currentPage = 0
+            standbyHost.menuTracking = true
+            check(standbyHost.triggerResetOverdueRefreshIfNeeded(for: overdueActiveAcc) == false, "Manual-Only mode (quotaRefreshMinutes == 0) must return false from triggerResetOverdueRefreshIfNeeded")
+            standbyHost.checkAndTriggerOverdueQuotaRefreshIfNeeded()
+            standbyMenu.selectTab(1, persist: false)
+            pump()
+            check(autoOverdueRefreshCalls == 0, "Manual-Only mode must not auto-trigger overdue quota refresh even when UI is active")
+
+            standbyHost.configuration?.value.quotaRefreshMinutes = 30
+            check(standbyHost.triggerResetOverdueRefreshIfNeeded(for: overdueActiveAcc) == true, "Scheduled auto-refresh mode (quotaRefreshMinutes == 30) must allow overdue correction for live_active account")
+            waitUntil(step: 0.01, description: "scheduled overdue correction finishes") {
+                !standbyHost.refreshingAccountIds.contains("sb-active-overdue")
+            }
+            check(autoOverdueRefreshCalls == 1, "Scheduled auto-refresh mode must issue overdue quota_refresh once")
         }
 
         // Milestone 1 SSH: 隔离验证 Overview / MenuPanel 远程只读上下文切换、降级态与清空自动回退
@@ -4385,6 +4670,7 @@ import Cocoa
                 case mismatchEnv
             }
             var m2Mode: M2FixtureMode = .pureLocal
+            var m2IncludeEffortVariants = false
             var summaryRequests: [[String: Any]] = []
             var eventRequests: [[String: Any]] = []
             var eventMismatchEnv: String? = nil
@@ -4472,6 +4758,11 @@ import Cocoa
                                 "databasesScanned": 5, "databasesDiscovered": 5
                             ],
                             "byModel": isSshOnly ? m2SshModels : m2Models,
+                            "byModelEffort": m2IncludeEffortVariants ? [
+                                ["model": "gemini-3.8-flash-n", "thinkingEffort": "high", "totalTokens": isSshOnly ? 2200 : 6200, "promptTokens": 2400, "candidatesTokens": 600, "cachedTokens": 3200, "requestCount": 6, "estimatedUsd": 0.27, "priced": true],
+                                ["model": "gemini-3.8-flash-n", "thinkingEffort": "low", "totalTokens": isSshOnly ? 1400 : 3800, "promptTokens": 1600, "candidatesTokens": 400, "cachedTokens": 1800, "requestCount": 4, "estimatedUsd": 0.15, "priced": true]
+                            ] : [],
+                            "hasThinkingEffortVariants": m2IncludeEffortVariants,
                             "dailyTrends": [],
                             "todayHourly": []
                         ]
@@ -4602,8 +4893,9 @@ import Cocoa
                 m2Window.orderOut(nil)
             }
 
-            // 1. 纯本机单账号（无 SSH 环境）：首张卡正上方 28pt 无框上下文栏自动隐藏，顶部恢复 [刷新] 与 [导出...] 纯文字按钮且零 tooltip
-            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true, "M2: Pure-local single-account UsagePage must hide contextBarRow, environmentPill, shareNoteLabel, and accountPopup")
+            // 1. 纯本机单账号（无 SSH 环境、无思考变体）：吸顶上下文栏自动隐藏并收起至 52pt，顶部恢复 [刷新] 与 [导出...] 纯文字按钮且零 tooltip
+            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Pure-local single-account UsagePage must hide contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment")
+            check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Pure-local UsagePage sticky header height must stay 52pt")
             check(
                 !m2Usage.refreshButton.iconOnly
                     && m2Usage.refreshButton.title == L10n.t("common.refresh")
@@ -4635,7 +4927,7 @@ import Cocoa
             pureLocalLog.closeSheet()
             waitForSheetDetach(on: m2Window, description: "M2 pure-local UsageLogController to detach")
 
-            // 2. 注入混合本机 + ssh:demo（离线 demo-ssh-host）报表：首张卡正上方 28pt 无框上下文行显露、EnvironmentContextPill + 占比轻文本与 accountPopup 分列左右、tokensDetail 去重、去 SSH 前缀
+            // 2. 注入混合本机 + ssh:demo（离线 demo-ssh-host）报表：吸顶 86pt（28pt 上下文栏驻留 StickyHeaderScrollView.headerHost）、EnvironmentContextPill + 占比轻文本与 accountPopup 分列左右、tokensDetail 去重、去 SSH 前缀
             m2Mode = .mixedSsh
             m2Usage.fetch(force: true)
             pump()
@@ -4643,12 +4935,16 @@ import Cocoa
 
             check(!m2Usage.contextBarRow.isHidden && !m2Usage.environmentPill.isHidden && !m2Usage.shareNoteLabel.isHidden && !m2Usage.accountPopup.isHidden, "M2: Mixed SSH UsagePage must reveal contextBarRow, environmentPill, shareNoteLabel, and accountPopup")
             check(abs(m2Usage.contextBarRow.frame.height - 28.0) <= 0.5, "M2: UsagePage contextBarRow height must be 28pt (got \(m2Usage.contextBarRow.frame.height))")
-            if let rootStack = m2Usage.contextBarRow.superview as? NSStackView,
-               let barIdx = rootStack.arrangedSubviews.firstIndex(where: { $0 === m2Usage.contextBarRow }),
-               let cardIdx = rootStack.arrangedSubviews.firstIndex(where: { $0 is DesignCardBox }) {
-                check(barIdx < cardIdx, "M2: UsagePage contextBarRow must sit directly above the first card (barIdx=\(barIdx), cardIdx=\(cardIdx))")
+            if let stickyScroll = m2Usage.view as? StickyHeaderScrollView,
+               let docStack = stickyScroll.documentView?.subviews.first as? NSStackView,
+               let firstCard = docStack.arrangedSubviews.first(where: { $0 is DesignCardBox }) {
+                check(m2Usage.contextBarRow.superview === stickyScroll.headerHost, "M2: UsagePage contextBarRow must be hosted inside StickyHeaderScrollView.headerHost")
+                check(abs(stickyScroll.headerHost.frame.height - 86.0) <= 0.5, "M2: UsagePage sticky header height must expand to 86pt when contextBarRow is visible (got \(stickyScroll.headerHost.frame.height))")
+                let barFrame = m2Usage.contextBarRow.convert(m2Usage.contextBarRow.bounds, to: stickyScroll)
+                let cardFrame = firstCard.convert(firstCard.bounds, to: stickyScroll)
+                check(barFrame.maxY <= cardFrame.minY + 0.5, "M2: UsagePage sticky contextBarRow must sit above the first card (barMaxY=\(barFrame.maxY), cardMinY=\(cardFrame.minY))")
             } else {
-                check(false, "M2: UsagePage contextBarRow must be placed above DesignCardBox in root stack")
+                check(false, "M2: UsagePage view must be StickyHeaderScrollView containing first DesignCardBox")
             }
             check(m2Usage.accountPopup.superview?.identifier?.rawValue == "usage-context-bar", "M2: Mixed SSH UsagePage must host accountPopup inside usage-context-bar")
             check(m2Usage.environmentPill.style == .headerPill && m2Usage.environmentPill.pillHeight == 26 && m2Usage.environmentPill.triggerButton.toolTip == nil && m2Usage.environmentPill.triggerButton.acceptsFirstMouse(for: nil), "M2: UsagePage environmentPill must use .headerPill 26pt self-drawn triggerButton with nil toolTip and acceptsFirstMouse")
@@ -4701,25 +4997,40 @@ import Cocoa
                         let shareFrame = page.shareNoteLabel.convert(page.shareNoteLabel.bounds, to: contextBar)
                         check(pillFrame.maxX <= shareFrame.minX + 0.5 && shareFrame.maxX <= accFrame.minX + 0.5, "\(label): shareNoteLabel must sit cleanly between environmentPill and accountPopup")
                     }
+                    if !page.effortModeSegment.isHidden {
+                        let effortFrame = page.effortModeSegment.convert(page.effortModeSegment.bounds, to: contextBar)
+                        check(page.effortModeSegment.superview?.identifier?.rawValue == "usage-context-bar", "\(label): effortModeSegment must live inside usage-context-bar")
+                        check(effortFrame.width > 60 && abs(effortFrame.midY - contextBar.bounds.midY) <= 4.0, "\(label): effortModeSegment must stay centered in contextBar (rect=\(effortFrame))")
+                        if !page.accountPopup.isHidden {
+                            check(accFrame.maxX <= effortFrame.minX + 0.5, "\(label): accountPopup must not collide with effortModeSegment (\(accFrame.maxX) vs \(effortFrame.minX))")
+                        }
+                        if !page.environmentPill.isHidden {
+                            check(pillFrame.maxX <= effortFrame.minX + 0.5, "\(label): environmentPill must not collide with effortModeSegment (\(pillFrame.maxX) vs \(effortFrame.minX))")
+                        }
+                        check(effortFrame.maxX <= contextBar.bounds.width + 0.5, "\(label): effortModeSegment must not overflow usage-context-bar (\(effortFrame.maxX) vs \(contextBar.bounds.width))")
+                    }
                     check(accFrame.maxX <= contextBar.bounds.width + 0.5, "\(label): accountPopup must not overflow usage-context-bar (\(accFrame.maxX) vs \(contextBar.bounds.width))")
                     check(accFrame.width <= 210.5, "\(label): accountPopup width must stay within 210pt (got \(accFrame.width))")
                 }
             }
 
-            // 880pt 最小窗口宽度（扣除最大 210pt 侧边栏 -> 内容区 670pt）下验证中文单行顶栏与上下文栏零挤压/零重叠/零溢出
+            // 880pt 最小窗口宽度（扣除最大 210pt 侧边栏 -> 内容区 670pt）下验证中文单行顶栏与 4 元素上下文栏零挤压/零重叠/零溢出
+            m2IncludeEffortVariants = true
             m2Window.setContentSize(NSSize(width: 670, height: 580))
+            m2Usage.fetch(force: true)
+            waitUntil(step: 0.01, description: "M2 zh-Hans 4-element fetch") { !m2Usage.loading && !m2Usage.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
             pump()
-            assertCompactSingleLineHeaderLayout(m2Usage, "M2 zh-Hans 880pt-min header")
+            assertCompactSingleLineHeaderLayout(m2Usage, "M2 zh-Hans 880pt-min header (4-element)")
 
-            // 验证英文模式下 UsagePage 筛选栏与环境占比零中文泄漏，且在 880pt 最小窗口下保持单行顶栏零溢出
+            // 验证英文模式下 UsagePage 筛选栏、4 元素上下文栏与环境占比零中文泄漏，且在 880pt 最小窗口下保持单行顶栏零溢出
             L10n.shared.setLanguage("en", notify: false)
             let m2UsageEn = UsagePage(app: m2Host)
             m2Window.contentView = m2UsageEn.view
             m2UsageEn.fetch(force: true)
-            waitUntil(step: 0.01, description: "M2 English UsagePage fetch") { !m2UsageEn.loading }
+            waitUntil(step: 0.01, description: "M2 English UsagePage fetch") { !m2UsageEn.loading && !m2UsageEn.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
-            assertCompactSingleLineHeaderLayout(m2UsageEn, "M2 English 880pt-min header (all)")
+            assertCompactSingleLineHeaderLayout(m2UsageEn, "M2 English 880pt-min header (all + 4-element)")
             check(m2UsageEn.shareNoteLabel.stringValue.contains("Local 64%") && m2UsageEn.shareNoteLabel.stringValue.contains("SSH 36%"), "M2: English UsagePage shareNoteLabel must show Local 64% · SSH 36% (got \(m2UsageEn.shareNoteLabel.stringValue))")
             check(!m2UsageEn.tokensDetail.stringValue.contains("Local 64%") && !m2UsageEn.tokensDetail.stringValue.contains("SSH 36%"), "M2: English mixed UsagePage tokensDetail must deduplicate share note (got \(m2UsageEn.tokensDetail.stringValue))")
             let m2EnLeaks = allTextValues(m2UsageEn.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
@@ -4728,6 +5039,7 @@ import Cocoa
             m2Window.setContentSize(NSSize(width: 960, height: 640))
             m2Window.contentView?.layoutSubtreeIfNeeded()
             L10n.shared.setLanguage("zh-Hans", notify: false)
+            m2IncludeEffortVariants = false
 
             // 3. 通过 EnvironmentContextPill 切换到 ssh:demo（高亮态 + 隐藏全部占比）、切回 all、以及 accountPopup 切换与 MenuPanel all+all 缓存零污染
             let allCacheBeforeFilter = m2Host.cachedUsageReportsByPeriod["today"]?["snapshotId"] as? String
@@ -4769,15 +5081,17 @@ import Cocoa
             check(summaryRequests.last?["environmentId"] as? String == "ssh:demo" && summaryRequests.last?["accountId"] as? String == "acc-remote", "M2: Orthogonal account switch must send both environmentId and accountId")
             check(m2Usage.exportButton.isEnabled, "M2: Matching filtered report must keep exportButton enabled")
 
-            // 880pt 最小窗口宽度（英文选中超长环境与超长账号）单行顶栏与底栏零挤压/零溢出验证
+            // 880pt 最小窗口宽度（英文选中超长环境、超长账号与 4 元素并发）单行顶栏与吸顶上下文栏零挤压/零溢出验证
+            m2IncludeEffortVariants = true
             L10n.shared.setLanguage("en", notify: false)
             let m2UsageEnLong = UsagePage(app: m2Host)
             m2Window.contentView = m2UsageEnLong.view
             m2Window.setContentSize(NSSize(width: 670, height: 580))
             m2UsageEnLong.fetch(force: true)
-            waitUntil(step: 0.01, description: "M2 English long-selected UsagePage fetch") { !m2UsageEnLong.loading }
+            waitUntil(step: 0.01, description: "M2 English long-selected UsagePage fetch") { !m2UsageEnLong.loading && !m2UsageEnLong.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
-            assertCompactSingleLineHeaderLayout(m2UsageEnLong, "M2 English 880pt-min header (selected long items)")
+            assertCompactSingleLineHeaderLayout(m2UsageEnLong, "M2 English 880pt-min header (selected long items + effort)")
+            m2IncludeEffortVariants = false
             m2Window.contentView = m2Usage.view
             m2Window.setContentSize(NSSize(width: 960, height: 640))
             m2Window.contentView?.layoutSubtreeIfNeeded()
@@ -4901,7 +5215,8 @@ import Cocoa
             }
             m2Usage.applyExternalFilter(environmentId: "all")
             waitUntil(step: 0.01, description: "M2 return to pure-local report") { !m2Usage.loading && m2Usage.contextBarRow.isHidden }
-            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true, "M2: Returning to pure-local single-account report must hide contextBarRow, environmentPill, shareNoteLabel, and accountPopup again")
+            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Returning to pure-local single-account report must hide contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment again")
+            check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Returning to pure-local report must collapse sticky header back to 52pt")
         }
 
         // UsagePage & UsageLogController: Token card bottom context chips (<=2 SSH inline, >=3 SSH [+N 台] overflow), fitsSelectedTitleOnly accountPopup, unattributed option & zero-record notice
@@ -5700,6 +6015,8 @@ import Cocoa
             )
             L10n.shared.setLanguage("zh-Hans", notify: false)
             let lifecyclePrefsZh = PreferencesController(app: lifecycleHost)
+            check(PreferencesController.refreshIntervals == [0, 5, 10, 15, 30, 60], "PreferencesController must keep [0, 5, 10, 15, 30, 60] refresh intervals")
+            check(lifecyclePrefsZh.refresh.numberOfItems == 6 && lifecyclePrefsZh.refresh.itemTitle(at: 0) == "仅手动", "zh-Hans refresh popup first option must be 仅手动")
             check(lifecyclePrefsZh.launchAntigravityOnStartSwitch.state == .off, "launchAntigravityOnStartSwitch must initialize to .off")
             let zhPrefTexts = allTextValues(lifecyclePrefsZh.view)
             check(
@@ -5716,6 +6033,7 @@ import Cocoa
             )
             L10n.shared.setLanguage("en", notify: false)
             let lifecyclePrefsEn = PreferencesController(app: lifecycleHost)
+            check(lifecyclePrefsEn.refresh.numberOfItems == 6 && lifecyclePrefsEn.refresh.itemTitle(at: 0) == "Manual Only", "English refresh popup first option must be Manual Only")
             let enPrefTexts = allTextValues(lifecyclePrefsEn.view)
             check(
                 enPrefTexts.contains("Auto-Open Antigravity on Launch") &&
@@ -7424,6 +7742,647 @@ import Cocoa
             maskHost.togglePrivacyMaskAccounts()
             pump()
             check(maskHost.privacyMaskAccounts == false && dash.activeAccountLabel.stringValue == "主力工作号" && dash.activeEmailLabel.stringValue == "zhangsan@example.invalid" && mPanel.quotaAccountNameLabel.stringValue == "主力工作号" && mPanel.quotaEmailLabel.stringValue == "zhangsan@example.invalid", "Second toggle must restore unmasked nicknames and emails everywhere")
+        }
+
+        // v1.3.0 原生 UI 回归：输出速率 tok/s、思考强度分档切换、自定义日期与明细弹窗继承
+        do {
+            L10n.shared.setLanguage("zh-Hans", notify: false)
+            AccountIdentity.isPrivacyMaskEnabled = false
+            defer {
+                AccountIdentity.isPrivacyMaskEnabled = false
+                L10n.shared.setLanguage("zh-Hans", notify: false)
+            }
+
+            // 1. ModelUsageRow 与 UsageEventCard 输出速率与思考强度原样英文徽章
+            let richModelRow = ModelUsageRow(
+                name: "Gemini 3.1 Pro",
+                rawModelId: "gemini-3.1-pro-xhigh",
+                tokens: "12.5K",
+                input: "8K",
+                output: "4.5K",
+                requests: 12,
+                cost: "$0.35",
+                share: 60,
+                shareText: "60%",
+                thinkingEffort: "xhigh",
+                medianOutputTps: 68.4
+            )
+            check(!richModelRow.effortBadge.isHidden && richModelRow.effortBadge.label.stringValue == "XHigh", "v1.3.0 ModelUsageRow must keep untranslated English XHigh badge in zh-Hans (got \(richModelRow.effortBadge.label.stringValue))")
+            check(!richModelRow.speedLabel.isHidden && richModelRow.speedLabel.stringValue == "68.4 tok/s", "v1.3.0 ModelUsageRow must format output speed to 1 decimal tok/s (got \(richModelRow.speedLabel.stringValue))")
+
+            let plainModelRow = ModelUsageRow(
+                name: "Claude Sonnet 4.6",
+                rawModelId: "claude-sonnet-4-6",
+                tokens: "4K",
+                input: "3K",
+                output: "1K",
+                requests: 3,
+                cost: "$0.12",
+                share: 40,
+                shareText: "40%",
+                thinkingEffort: nil,
+                medianOutputTps: nil
+            )
+            check(plainModelRow.effortBadge.isHidden && plainModelRow.speedLabel.isHidden, "v1.3.0 ModelUsageRow must hide effortBadge and speedLabel when absent")
+
+            let speedCard = UsageEventCard(frame: NSRect(x: 0, y: 0, width: 560, height: 64))
+            speedCard.configure([
+                "model": "claude-sonnet-4-6",
+                "thinking_effort": "high",
+                "output_tps": 52.3,
+                "input_tokens": 200,
+                "output_tokens": 80,
+                "cached_tokens": 100,
+                "total_tokens": 380,
+                "estimated_usd": 0.01
+            ], showLocalEnvironmentBadge: false)
+            check(!speedCard.effortBadge.isHidden && speedCard.effortBadge.label.stringValue == "High", "v1.3.0 UsageEventCard must display untranslated High effort badge")
+            check(!speedCard.speedLabel.isHidden && speedCard.speedLabel.stringValue == "52.3 tok/s", "v1.3.0 UsageEventCard must display 1-decimal tok/s")
+            speedCard.prepareForReuse()
+            speedCard.configure([
+                "model": "claude-sonnet-4-6",
+                "input_tokens": 100,
+                "output_tokens": 40,
+                "cached_tokens": 0,
+                "total_tokens": 140,
+                "estimated_usd": 0.005
+            ], showLocalEnvironmentBadge: false)
+            check(speedCard.effortBadge.isHidden && speedCard.speedLabel.isHidden, "v1.3.0 UsageEventCard must reset and hide effortBadge/speedLabel when reused without metadata")
+
+            // 2. UsagePage + UsageLogController 完整联动测试
+            let v130StateDir = state.appendingPathComponent("v130-usage-suite")
+            try? FileManager.default.removeItem(at: v130StateDir)
+            try FileManager.default.createDirectory(at: v130StateDir, withIntermediateDirectories: true)
+            try Data(#"{"schema":2,"lastPage":2}"#.utf8).write(to: v130StateDir.appendingPathComponent("config.json"))
+
+            let v130Host = Assistant(state: v130StateDir)
+            v130Host.configuration = try ConfigurationStore(state: v130StateDir)
+            v130Host.bridge = BackendBridge(resources: state, state: v130StateDir)
+            v130Host.reachable = true
+            v130Host.cachedAccounts = [
+                [
+                    "id": "acc-1",
+                    "name": "主力账号",
+                    "email": "primary@example.invalid",
+                    "subscription_tier": "PRO"
+                ],
+                [
+                    "id": "acc-2",
+                    "name": "备用号",
+                    "email": "backup@example.invalid",
+                    "subscription_tier": "FREE"
+                ]
+            ]
+            v130Host.activeAccountId = "acc-1"
+
+            var v130RichMode = false
+            var v130SummaryReqs: [[String: Any]] = []
+            var v130EventReqs: [[String: Any]] = []
+
+            v130Host.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_summary" {
+                    v130SummaryReqs.append(payload)
+                    let reqPeriod = payload["period"] as? String ?? "today"
+                    let reqStart = (payload["startDate"] as? String) ?? ""
+                    let reqEnd = (payload["endDate"] as? String) ?? ""
+                    let singleDay = reqPeriod == "custom" && !reqStart.isEmpty && reqStart == reqEnd
+                    let hourlyPts: [[String: Any]] = (0..<24).map { h in
+                        ["hour": String(format: "%@ %02d:00", reqStart.isEmpty ? "2026-11-26" : reqStart, h), "total_tokens": h == 10 ? 1200 : 100]
+                    }
+                    let multiDailyPts: [[String: Any]] = [
+                        ["date": "2026-11-20", "total_tokens": 500],
+                        ["date": "2026-11-21", "total_tokens": 700],
+                        ["date": "2026-11-22", "total_tokens": 900],
+                        ["date": "2026-11-23", "total_tokens": 400],
+                        ["date": "2026-11-24", "total_tokens": 600],
+                        ["date": "2026-11-25", "total_tokens": 800]
+                    ]
+                    var resp: [String: Any] = [
+                        "ok": true,
+                        "period": reqPeriod,
+                        "snapshotId": "v130-\(reqPeriod)-\(reqStart)-\(reqEnd)-\(v130RichMode ? "rich" : "plain")",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": "all",
+                        "dailyTrends": reqPeriod == "custom" ? (singleDay ? [["date": reqStart, "total_tokens": 3500]] : multiDailyPts) : multiDailyPts,
+                        "todayHourly": hourlyPts
+                    ]
+                    if reqPeriod == "custom" {
+                        resp["customRange"] = ["startDate": reqStart, "endDate": reqEnd, "days": singleDay ? 1 : 6, "isSingleDay": singleDay]
+                    }
+                    if !v130RichMode {
+                        resp["summary"] = [
+                            "availability": "complete",
+                            "totalTokens": 5000,
+                            "promptTokens": 3000,
+                            "cachedTokens": 1000,
+                            "candidatesTokens": 1000,
+                            "requestCount": 5,
+                            "estimatedUsd": 0.25,
+                            "pricedModels": 1,
+                            "unpricedModels": 0,
+                            "databasesScanned": 2,
+                            "databasesDiscovered": 2,
+                            "medianOutputTps": NSNull(),
+                            "speedSampleCount": 0
+                        ]
+                        resp["byModel"] = [
+                            ["model": "Gemini 3.1 Pro", "totalTokens": 5000, "promptTokens": 3000, "candidatesTokens": 1000, "cachedTokens": 1000, "requestCount": 5, "estimatedUsd": 0.25, "priced": true]
+                        ]
+                        resp["byModelEffort"] = []
+                        resp["hasThinkingEffortVariants"] = false
+                    } else {
+                        resp["summary"] = [
+                            "availability": "complete",
+                            "totalTokens": 8000,
+                            "promptTokens": 5000,
+                            "cachedTokens": 1500,
+                            "candidatesTokens": 1500,
+                            "requestCount": 8,
+                            "estimatedUsd": 0.45,
+                            "pricedModels": 1,
+                            "unpricedModels": 0,
+                            "databasesScanned": 2,
+                            "databasesDiscovered": 2,
+                            "medianOutputTps": 58.6,
+                            "speedSampleCount": 12
+                        ]
+                        resp["byModel"] = [
+                            ["model": "Gemini 3.1 Pro", "totalTokens": 8000, "promptTokens": 5000, "candidatesTokens": 1500, "cachedTokens": 1500, "requestCount": 8, "estimatedUsd": 0.45, "priced": true, "medianOutputTps": 58.6, "speedSampleCount": 12]
+                        ]
+                        resp["byModelEffort"] = [
+                            ["model": "Gemini 3.1 Pro", "thinkingEffort": "high", "totalTokens": 5000, "promptTokens": 3200, "candidatesTokens": 900, "cachedTokens": 900, "requestCount": 5, "estimatedUsd": 0.30, "priced": true, "medianOutputTps": 61.2, "speedSampleCount": 8],
+                            ["model": "Gemini 3.1 Pro", "thinkingEffort": "xhigh", "totalTokens": 3000, "promptTokens": 1800, "candidatesTokens": 600, "cachedTokens": 600, "requestCount": 3, "estimatedUsd": 0.15, "priced": true, "medianOutputTps": 52.0, "speedSampleCount": 4]
+                        ]
+                        resp["hasThinkingEffortVariants"] = true
+                    }
+                    return resp
+                }
+                if cmd == "usage_events" {
+                    v130EventReqs.append(payload)
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "custom",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": "all",
+                        "snapshot_id": "v130-events-snap",
+                        "generated_at": 1761544400,
+                        "scope": "本机历史记录",
+                        "total": 1,
+                        "rows": [
+                            [
+                                "model": "Gemini 3.1 Pro",
+                                "thinking_effort": "high",
+                                "output_tps": 61.2,
+                                "timestamp_seconds": 1761544200,
+                                "input_tokens": 500,
+                                "output_tokens": 180,
+                                "cached_tokens": 200,
+                                "total_tokens": 880,
+                                "estimated_usd": 0.04
+                            ]
+                        ]
+                    ]
+                }
+                return ["ok": true]
+            }
+
+            let v130Win = makeHeadlessHostWindow(width: 960, height: 680)
+            v130Host.window = v130Win
+            let v130Usage = UsagePage(app: v130Host)
+            v130Host.usagePage = v130Usage
+            v130Win.contentView = v130Usage.view
+            waitUntil(step: 0.01, description: "v130Usage initial load") { !v130Usage.loading && v130SummaryReqs.count >= 1 }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            defer {
+                v130Win.contentView = nil
+                v130Host.usagePage = nil
+                v130Host.window = nil
+                v130Win.orderOut(nil)
+            }
+
+            // D3 & D4 (无变体、无速率样本): 自动隐藏开关（v130Host 含双账号，故 contextBarRow 保留 86pt 承载 accountPopup），输出速率优雅显示 "—"
+            check(v130Usage.effortModeSegment.isHidden && !v130Usage.accountPopup.isHidden && !v130Usage.contextBarRow.isHidden && v130Usage.speedMetric.stringValue == "—", "v1.3.0 D3/D4: Plain report must hide effortModeSegment while keeping accountPopup visible and show '—' speed (got '\(v130Usage.speedMetric.stringValue)')")
+            check(abs(((v130Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Multi-account plain report keeps 86pt sticky header for accountPopup")
+
+            // 单账号场景：无思考变体时 contextBarRow 自动收起至 52pt；仅含思考变体时自动展开至 86pt（仅右侧显示切换器）
+            let savedV130Accounts = v130Host.cachedAccounts
+            v130Host.cachedAccounts = [savedV130Accounts[0]]
+            let v130SingleUsage = UsagePage(app: v130Host)
+            v130Win.contentView = v130SingleUsage.view
+            waitUntil(step: 0.01, description: "v130SingleUsage plain load") { !v130SingleUsage.loading }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            check(v130SingleUsage.effortModeSegment.isHidden && v130SingleUsage.accountPopup.isHidden && v130SingleUsage.contextBarRow.isHidden, "v1.3.0 D3: Single-account plain report must hide contextBarRow and effortModeSegment")
+            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.0 D3: Single-account plain report must collapse sticky header to 52pt")
+            v130RichMode = true
+            v130SingleUsage.fetch(force: true)
+            waitUntil(step: 0.01, description: "v130SingleUsage rich load") { !v130SingleUsage.loading && !v130SingleUsage.effortModeSegment.isHidden }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            check(!v130SingleUsage.contextBarRow.isHidden && v130SingleUsage.accountPopup.isHidden && v130SingleUsage.environmentPill.isHidden && !v130SingleUsage.effortModeSegment.isHidden, "v1.3.0 D3: Single-account rich report must reveal contextBarRow solely for right-aligned effortModeSegment")
+            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Single-account rich report must expand sticky header to 86pt")
+            v130Host.cachedAccounts = savedV130Accounts
+            v130Win.contentView = v130Usage.view
+
+            // D3 & D4 (含思考变体与速率): 上下文栏吸顶展开至 86pt、右侧显示「按模型 | 按思考档」且零原生 tooltip、切换细分不发 IPC，同步重绘环图与列表并更新条目计数
+            v130RichMode = true
+            v130Usage.fetch(force: true)
+            waitUntil(step: 0.01, description: "v130Usage rich mode fetch") { !v130Usage.loading && v130Usage.speedMetric.stringValue == "58.6 tok/s" }
+            let v130Sticky = v130Usage.view as? StickyHeaderScrollView
+            check(!v130Usage.effortModeSegment.isHidden && !v130Usage.contextBarRow.isHidden && v130Usage.effortModeSegment.superview === v130Usage.contextBarRow && v130Usage.contextBarRow.superview === v130Sticky?.headerHost, "v1.3.0 D3: Effort toggle must sit inside sticky contextBarRow hosted in StickyHeaderScrollView.headerHost")
+            check(abs((v130Sticky?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Rich mode with effort variants must expand sticky header to 86pt (got \(v130Sticky?.headerHost.frame.height ?? -1))")
+            check(v130Usage.effortModeSegment.labels == ["按模型", "按思考档"] && v130Usage.effortModeSegment.toolTip == nil && !(v130Usage.effortModeSegment.accessibilityHelp() ?? "").isEmpty, "v1.3.0 D3: Effort segment must display simplified Chinese labels, nil toolTip, and non-empty accessibilityHelp")
+            check(v130Usage.modelsCountLabel.stringValue == "1 个模型", "v1.3.0 D3: Folded mode must show model count '1 个模型' (got '\(v130Usage.modelsCountLabel.stringValue)')")
+            check(v130Usage.donutChart.slices.count == 1, "v1.3.0 D3: Folded rich mode shows 1 donut slice")
+            let summaryCountBeforeSplit = v130SummaryReqs.count
+            v130Usage.effortModeSegment.selectedSegment = 1
+            v130Usage.effortModeChanged(v130Usage.effortModeSegment)
+            pump()
+            check(v130SummaryReqs.count == summaryCountBeforeSplit, "v1.3.0 D3: Effort toggle must redraw synchronously without extra usage_summary IPC")
+            check(v130Usage.modelsCountLabel.stringValue == "2 项", "v1.3.0 D3: Split mode must show entry count '2 项' (got '\(v130Usage.modelsCountLabel.stringValue)')")
+            check(v130Usage.donutChart.slices.count == 2 && v130Usage.donutChart.slices.contains { $0.model.contains("(High)") } && v130Usage.donutChart.slices.contains { $0.model.contains("(XHigh)") }, "v1.3.0 D3: Effort split must expand donut slices with untranslated effort names")
+            let splitModelRows = v130Usage.modelsBreakdownStack.arrangedSubviews.compactMap { $0 as? ModelUsageRow }
+            check(splitModelRows.count == 2 && splitModelRows.allSatisfy { !$0.effortBadge.isHidden && !$0.speedLabel.isHidden }, "v1.3.0 D3/D4: Effort split rows must render untranslated effort badge and speed")
+            if let v130Sticky {
+                v130Win.setContentSize(NSSize(width: 960, height: 420))
+                v130Sticky.layoutSubtreeIfNeeded()
+                let yBeforeScroll = v130Usage.effortModeSegment.convert(v130Usage.effortModeSegment.bounds, to: v130Win.contentView).origin.y
+                v130Sticky.contentView.scroll(to: NSPoint(x: 0, y: 120))
+                v130Sticky.reflectScrolledClipView(v130Sticky.contentView)
+                v130Sticky.layoutSubtreeIfNeeded()
+                pump()
+                let yAfterScroll = v130Usage.effortModeSegment.convert(v130Usage.effortModeSegment.bounds, to: v130Win.contentView).origin.y
+                check(v130Sticky.contentView.bounds.origin.y > 10 && abs(yAfterScroll - yBeforeScroll) <= 0.5 && !v130Sticky.headerDivider.isHidden, "v1.3.0 D3: Sticky effortModeSegment Y must stay pinned on scroll and reveal headerDivider (scrollY=\(v130Sticky.contentView.bounds.origin.y), before=\(yBeforeScroll), after=\(yAfterScroll))")
+                v130Sticky.contentView.scroll(to: .zero)
+                v130Sticky.reflectScrolledClipView(v130Sticky.contentView)
+                v130Win.setContentSize(NSSize(width: 960, height: 680))
+                v130Sticky.layoutSubtreeIfNeeded()
+            }
+
+            // D5: 自定义日期默认 7 天、非法区间拦截、单日小时柱状图、多日每日柱状图、详情弹窗只读继承
+            let expectedDef = UsagePage.defaultCustomDateRange()
+            v130Usage.periodSegment.selectedSegment = 4
+            v130Usage.periodChanged(v130Usage.periodSegment)
+            waitUntil(step: 0.01, description: "v130Usage switch to custom period") { !v130Usage.loading && v130SummaryReqs.last?["period"] as? String == "custom" }
+            check(!v130Usage.customDateRow.isHidden && v130Usage.customStartDate == expectedDef.start && v130Usage.customEndDate == expectedDef.end, "v1.3.0 D5: Selecting custom must expand customDateRow pre-filled with 7-day range")
+            check(v130SummaryReqs.last?["startDate"] as? String == expectedDef.start && v130SummaryReqs.last?["endDate"] as? String == expectedDef.end, "v1.3.0 D5: custom usage_summary IPC must carry startDate and endDate")
+
+            let countBeforeInvalid = v130SummaryReqs.count
+            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
+            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            pump()
+            check(!v130Usage.customDateErrorLabel.isHidden && v130Usage.customDateSummaryBadge.isHidden && v130Usage.startDatePicker.isInvalid && v130Usage.endDatePicker.isInvalid && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must show inline error, hide summary badge, mark pickers invalid, disable export, and block usage_summary IPC")
+
+            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            waitUntil(step: 0.01, description: "v130 single-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 24 }
+            check(v130Usage.customDateErrorLabel.isHidden && !v130Usage.customDateSummaryBadge.isHidden && v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.single_day") && !v130Usage.startDatePicker.isInvalid && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must show single-day badge and render 24 hourly bars")
+
+            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            waitUntil(step: 0.01, description: "v130 multi-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 6 }
+            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 6]) && v130Usage.startDatePicker.formattedDateString() == "2026-11-20" && v130Usage.endDatePicker.formattedDateString() == "2026-11-25", "v1.3.0 D5: DesignDatePicker formattedDateString and 6-day summary badge must stay aligned")
+
+            // 测试右侧一体式微调步进与小日历 Popover 选日闭环
+            v130Usage.endDatePicker.stepDay(by: 1)
+            waitUntil(step: 0.01, description: "v130 stepper increment fetch") { !v130Usage.loading && v130Usage.customEndDate == "2026-11-26" }
+            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 7]), "v1.3.0 D5: stepDay(+1) must advance endDate and update 7-day badge")
+            v130Usage.endDatePicker.openPopover()
+            check(v130Usage.endDatePicker.activePopover != nil && v130Usage.endDatePicker.calendarController != nil, "v1.3.0 D5: openPopover must initialize DesignCalendarPopoverViewController")
+            v130Usage.startDatePicker.openPopover()
+            check(v130Usage.endDatePicker.activePopover == nil && v130Usage.startDatePicker.activePopover != nil, "v1.3.0 D5: Opening start calendar popover must dismiss end calendar popover")
+            v130Usage.startDatePicker.calendarController?.gridView.selectDate(UsagePage.parseIsoDay("2026-11-21")!)
+            waitUntil(step: 0.01, description: "v130 calendar grid pick") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-21" }
+            check(v130Usage.startDatePicker.activePopover == nil && v130Usage.customStartDate == "2026-11-21", "v1.3.0 D5: Selecting date inside calendar grid must update value and auto-dismiss popover")
+            v130Usage.startDatePicker.stepDay(by: -1)
+            v130Usage.endDatePicker.stepDay(by: -1)
+            waitUntil(step: 0.01, description: "v130 restore 20..25 range") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-20" && v130Usage.customEndDate == "2026-11-25" }
+
+            v130Usage.showLog()
+            pump()
+            guard let v130Log = v130Usage.logController else {
+                check(false, "v1.3.0 D5: showLog under custom must open UsageLogController")
+                fatalError("Unreachable")
+            }
+            func countDatePickers(in root: NSView) -> Int {
+                ((root is NSDatePicker || root is DesignDatePicker) ? 1 : 0) + root.subviews.reduce(0) { $0 + countDatePickers(in: $1) }
+            }
+            check(v130Log.usingCustomRange && !v130Log.customRangeBadge.isHidden && v130Log.customRangeBadge.title == "2026-11-20 – 2026-11-25", "v1.3.0 D5: UsageLogController must inherit read-only custom range badge")
+            check(v130Log.sheet.contentView.map(countDatePickers(in:)) == 0, "v1.3.0 D5: UsageLogController must not embed duplicate NSDatePicker controls")
+            check(v130EventReqs.last?["period"] as? String == "custom" && v130EventReqs.last?["startDate"] as? String == "2026-11-20" && v130EventReqs.last?["endDate"] as? String == "2026-11-25", "v1.3.0 D5: usage_events under custom must forward period=custom, startDate, endDate")
+            v130Log.closeSheet()
+            waitForSheetDetach(on: v130Win, description: "v130Log sheet detach")
+
+            // 英文 + 880pt 最小窗口宽度（内容 670pt）全展开布局与零中文泄漏检查
+            L10n.shared.setLanguage("en", notify: false)
+            v130Host.cachedAccounts = [
+                [
+                    "id": "acc-1",
+                    "name": "Primary",
+                    "email": "primary@example.invalid",
+                    "subscription_tier": "PRO"
+                ],
+                [
+                    "id": "acc-2",
+                    "name": "Backup",
+                    "email": "backup@example.invalid",
+                    "subscription_tier": "FREE"
+                ]
+            ]
+            let v130EnUsage = UsagePage(app: v130Host)
+            v130Win.contentView = v130EnUsage.view
+            v130Win.setContentSize(NSSize(width: 670, height: 760))
+            v130EnUsage.periodSegment.selectedSegment = 4
+            v130EnUsage.periodChanged(v130EnUsage.periodSegment)
+            waitUntil(step: 0.01, description: "v130EnUsage custom fetch") { !v130EnUsage.loading }
+            v130Win.contentView?.layoutSubtreeIfNeeded()
+            check(v130EnUsage.effortModeSegment.labels == ["By Model", "By Effort"], "v1.3.0 D3: English effort segment must show By Model | By Effort (got \(v130EnUsage.effortModeSegment.labels))")
+            check(v130EnUsage.modelsCountLabel.stringValue == "2 entries", "v1.3.0 D3: English split mode must show '2 entries' (got '\(v130EnUsage.modelsCountLabel.stringValue)')")
+            if let hdr = findViewById(v130EnUsage.view, "usage-page-header") as? NSStackView,
+               let titleV = hdr.arrangedSubviews.first(where: { $0.identifier?.rawValue == "page-title" }) {
+                let tF = titleV.convert(titleV.bounds, to: hdr)
+                let pF = v130EnUsage.periodSegment.convert(v130EnUsage.periodSegment.bounds, to: hdr)
+                let rF = v130EnUsage.refreshButton.convert(v130EnUsage.refreshButton.bounds, to: hdr)
+                let eF = v130EnUsage.exportButton.convert(v130EnUsage.exportButton.bounds, to: hdr)
+                check(tF.maxX <= pF.minX + 0.5 && pF.maxX <= rF.minX + 0.5 && rF.maxX <= eF.minX + 0.5 && eF.maxX <= hdr.bounds.width + 0.5, "v1.3.0 D5: 880pt English 5-segment UsagePage header must not overlap or overflow")
+            } else {
+                check(false, "v1.3.0 D5: Missing English UsagePage header")
+            }
+            let endPickerFrame = v130EnUsage.endDatePicker.convert(v130EnUsage.endDatePicker.bounds, to: v130EnUsage.customDateRow)
+            check(endPickerFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateRow pickers must fit within 880pt window width")
+            let summaryBadgeFrame = v130EnUsage.customDateSummaryBadge.convert(v130EnUsage.customDateSummaryBadge.bounds, to: v130EnUsage.customDateRow)
+            check(v130EnUsage.customDateSummaryBadge.isHidden || summaryBadgeFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateSummaryBadge must fit within 880pt window width")
+            v130EnUsage.startDatePicker.openPopover()
+            if let calVC = v130EnUsage.startDatePicker.calendarController {
+                calVC.view.layoutSubtreeIfNeeded()
+                let calLeaks = allTextValues(calVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+                check(calLeaks.isEmpty, "v1.3.0 English DesignCalendarPopoverViewController must contain zero Chinese characters: \(calLeaks)")
+                check(calVC.monthTitleLabel.stringValue.range(of: "[A-Za-z]+ \\d{4}", options: .regularExpression) != nil, "v1.3.0 English calendar month title must match 'MMMM yyyy' (got '\(calVC.monthTitleLabel.stringValue)')")
+                calVC.todayPressed()
+                check(v130EnUsage.startDatePicker.activePopover == nil && v130EnUsage.customStartDate == UsagePage.isoDayString(from: Date()), "v1.3.0 Clicking Today in calendar popover must select today and dismiss")
+            } else {
+                check(false, "v1.3.0 English startDatePicker.openPopover must build calendarController")
+            }
+            let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+            check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom) must contain zero Chinese characters: \(v130EnLeaks)")
+            if let enReqCard = findViewById(v130EnUsage.view, "requests-cache-card"),
+               let enReqSub = findViewById(enReqCard, "requests-subcard"),
+               let enSpdSub = findViewById(enReqCard, "speed-subcard") {
+                let rf = enReqCard.convert(enReqSub.bounds, from: enReqSub)
+                let sf = enReqCard.convert(enSpdSub.bounds, from: enSpdSub)
+                check(rf.maxX <= sf.minX + 0.5 && sf.maxX <= enReqCard.bounds.width + 0.5, "v1.3.0 English narrow UsagePage subcards must stay side-by-side inside card")
+                check(abs(rf.width - sf.width) <= 1.0 && abs(rf.height - sf.height) <= 1.0, "v1.3.0 English narrow UsagePage subcards must have equal size")
+            } else {
+                check(false, "v1.3.0 English UsagePage must contain requests-cache-card and subcards")
+            }
+        }
+
+        // 战区 2B 全量修复回归验证（隐私遮挡 PE-05、SSH 融合与徽标、策略弹窗、维护/关于/代理/图表）
+        do {
+            L10n.shared.setLanguage("zh-Hans", notify: false)
+            defer {
+                AccountIdentity.isPrivacyMaskEnabled = false
+                SystemProxyResolver.testSystemProxySettingsOverride = nil
+                L10n.shared.setLanguage("zh-Hans", notify: false)
+            }
+
+            // 1) UsageFilterSupport privacy mask fallback ID (VC-P1-16)
+            let fallbackPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
+            _ = UsageFilterSupport.syncAccountPopup(
+                fallbackPopup,
+                accounts: [["id": "secret-id@example.invalid"]],
+                selectedId: "all",
+                allTitle: "全部账号",
+                masked: true
+            )
+            let maskedMenuTitles = (fallbackPopup.menu?.items ?? []).map(\.title)
+            check(!maskedMenuTitles.contains { $0.contains("secret-id@example.invalid") }, "VC-P1-16: syncAccountPopup must mask fallback email-shaped ID (got \(maskedMenuTitles))")
+
+            // 3) VC-P1-15 + VC-P1-19 + VC-P2-44 + VC-P3-04 (SshEnvironment)
+            let longFqdn = "gpu-train-node-01.ml-infra.us-west-2.internal.corp.example.com"
+            let longBadge = SshHostTagBadge(hostLabel: longFqdn, state: .online, scale: .regular, showStatusDot: true)
+            let shortBadge = SshHostTagBadge(hostLabel: "dev-box", state: .online, scale: .regular, showStatusDot: true)
+            check(longBadge.contentCompressionResistancePriority(for: .horizontal) == NSLayoutConstraint.Priority(720), "VC-P1-19: SshHostTagBadge horizontal compression resistance must be 720")
+            check(longBadge.toolTip == longFqdn && shortBadge.toolTip == nil, "VC-P1-19: SshHostTagBadge must expose full host toolTip only when exceeding visual width cap")
+
+            let nowEpoch = Date().timeIntervalSince1970
+            let fusedNode = CanonicalHostEnvironment(
+                environmentId: "host:fresh-ssh",
+                hostLabel: "fresh-ssh",
+                primaryRemoteKey: "rk-fused",
+                windowCount: 1,
+                state: .online,
+                email: "fused@example.invalid",
+                name: "Fused",
+                tier: "PRO",
+                matchedLocalAccountId: "acc-fused",
+                lastError: "",
+                quotaLastUpdated: nowEpoch,
+                observedAt: nowEpoch,
+                lastFocusedAt: nowEpoch,
+                rawSession: [
+                    "email": "fused@example.invalid",
+                    "quotaGroups": [[
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "windows": [["period": "weekly", "percentage": 88, "stale": false]]
+                    ]]
+                ],
+                probing: false,
+                quotaFreshness: .fresh
+            )
+            let staleLocalAcc: [String: Any] = [
+                "id": "acc-fused",
+                "email": "fused@example.invalid",
+                "quota_last_updated": nowEpoch - 3600,
+                "quota_refresh_error": "OAuth token expired",
+                "stale_groups": [["key": "gemini"]]
+            ]
+            let fusedAcc = SshEnvironmentResolver.fuseAccountQuota(account: staleLocalAcc, hosts: [fusedNode])
+            check(fusedAcc["quota_refresh_error"] == nil && fusedAcc["stale_groups"] == nil, "VC-P1-15: fuseAccountQuota must clear stale local quota_refresh_error and stale_groups")
+            check(SshEnvironmentResolver.resolveQuotaFreshness(forAccount: fusedAcc, staleThresholdSeconds: 900) == .fresh, "VC-P1-15: fused account freshness must resolve to .fresh")
+
+            let wideMenu = SshEnvironmentVisuals.buildGroupedMenu(items: [
+                EnvironmentContextPill.Item(scope: .all, hostLabel: "全部", secondaryText: "100%"),
+                EnvironmentContextPill.Item(scope: .remote(environmentId: "ssh:\(longFqdn)"), hostLabel: longFqdn, state: .online, windowCount: 1, secondaryText: "48%")
+            ])
+            check(wideMenu.minimumWidth > 300 && wideMenu.minimumWidth <= 420, "VC-P3-04: EnvironmentContextPill menu must expand dynamic tabStop up to 380pt for long hostnames (got minWidth=\(wideMenu.minimumWidth))")
+
+            // 4) VC-P2-11: SystemProxyResolver URLComponents double-port prevention
+            SystemProxyResolver.testSystemProxySettingsOverride = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "http://127.0.0.1:8080",
+                "HTTPPort": 7890
+            ]
+            if case .active(let httpUrl, _, _, _) = SystemProxyResolver.resolve(mode: .system, manualUrl: "") {
+                check(httpUrl == "http://127.0.0.1:8080", "VC-P2-11: existing port in proxy URL must not append duplicate port (got \(httpUrl))")
+            } else {
+                check(false, "VC-P2-11: expected .active proxy resolution for existing-port URL")
+            }
+            SystemProxyResolver.testSystemProxySettingsOverride = [
+                "HTTPEnable": 1,
+                "HTTPProxy": "http://127.0.0.1",
+                "HTTPPort": 7890
+            ]
+            if case .active(let httpUrl2, _, _, _) = SystemProxyResolver.resolve(mode: .system, manualUrl: "") {
+                check(httpUrl2 == "http://127.0.0.1:7890", "VC-P2-11: portless proxy URL must populate port via URLComponents (got \(httpUrl2))")
+            } else {
+                check(false, "VC-P2-11: expected .active proxy resolution for portless URL")
+            }
+            SystemProxyResolver.testSystemProxySettingsOverride = nil
+
+            // 5) VC-P2-15: QuotaPresentation.menuAccountSummary must use effectiveStale(at:)
+            let pastIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-7200))
+            let overdueRaw: [String: Any] = [
+                "quotaGroups": [[
+                    "key": "gemini",
+                    "displayName": "Gemini",
+                    "summaryLabel": "Gemini",
+                    "isStandalone": false,
+                    "windows": [[
+                        "period": "5h",
+                        "label": "5h",
+                        "known": true,
+                        "remaining": 0.15,
+                        "stale": false,
+                        "resetTime": pastIso
+                    ]]
+                ]]
+            ]
+            let overdueSummary = QuotaPresentation.menuAccountSummary(overdueRaw)
+            check(overdueSummary.contains(L10n.t("quota.stale", fallback: "已过期")), "VC-P2-15: menuAccountSummary must mark overdue reset window as stale via effectiveStale (got '\(overdueSummary)')")
+
+            // 6) VC-P2-25 + VC-P2-40: UsagePage invalid custom range disables showLog & UsageLogController custom 5th segment
+            let u2bDir = state.appendingPathComponent("v130-2b-regression")
+            try? FileManager.default.removeItem(at: u2bDir)
+            try FileManager.default.createDirectory(at: u2bDir, withIntermediateDirectories: true)
+            let u2bHost = Assistant(state: u2bDir)
+            u2bHost.configuration = try ConfigurationStore(state: u2bDir)
+            u2bHost.bridge = BackendBridge(resources: state, state: u2bDir)
+            u2bHost.reachable = true
+            u2bHost.cachedAccounts = [
+                [
+                    "id": "acc-a",
+                    "name": "Alpha",
+                    "email": "alpha@example.invalid"
+                ],
+                [
+                    "id": "acc-b",
+                    "name": "Beta",
+                    "email": "beta@example.invalid"
+                ]
+            ]
+            u2bHost.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_events" {
+                    return ["ok": true, "period": payload["period"] as? String ?? "custom", "selectedEnvironmentId": "all", "selectedAccountId": "all", "snapshot_id": "s2b", "generated_at": 1761544400, "total": 0, "rows": []]
+                }
+                return [
+                    "ok": true,
+                    "period": payload["period"] as? String ?? "today",
+                    "snapshotId": "u2b-snap",
+                    "selectedEnvironmentId": "all",
+                    "selectedAccountId": payload["accountId"] as? String ?? "all",
+                    "availableAccounts": [
+                        ["id": "acc-a", "email": "alpha@example.invalid"],
+                        ["id": "acc-b", "email": "beta@example.invalid"]
+                    ],
+                    "summary": ["availability": "complete", "totalTokens": 0, "requestCount": 0, "estimatedUsd": 0.0],
+                    "byModel": []
+                ]
+            }
+            let u2bWin = makeHeadlessHostWindow(width: 960, height: 680)
+            u2bHost.window = u2bWin
+            let u2bUsage = UsagePage(app: u2bHost)
+            u2bHost.usagePage = u2bUsage
+            u2bWin.contentView = u2bUsage.view
+            waitUntil(step: 0.01, description: "u2bUsage init") { !u2bUsage.loading }
+            defer {
+                u2bWin.contentView = nil
+                u2bHost.usagePage = nil
+                u2bHost.window = nil
+                u2bWin.orderOut(nil)
+            }
+            // VC-P2-40: inverted custom range disables requestDetailsButton and guards showLog
+            u2bUsage.periodSegment.selectedSegment = 4
+            u2bUsage.periodChanged(u2bUsage.periodSegment)
+            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
+            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            check(!u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: invalid custom range must disable requestDetailsButton")
+            u2bUsage.showLog()
+            check(u2bUsage.logController == nil, "VC-P2-40: showLog must guard against inverted custom range")
+
+            // VC-P2-25: valid custom range opens UsageLogController with 5th 'custom' segment selected, clicking 0 reverts to 4 segments
+            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
+            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
+            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            check(u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: valid custom range must re-enable requestDetailsButton")
+            u2bUsage.showLog()
+            pump()
+            if let logCtrl = u2bUsage.logController {
+                check(logCtrl.period.segmentCount == 5 && logCtrl.period.selectedSegment == 4, "VC-P2-25: UsageLogController under custom must show and select 5th custom segment (count=\(logCtrl.period.segmentCount), sel=\(logCtrl.period.selectedSegment))")
+                logCtrl.period.selectedSegment = 0
+                logCtrl.periodChanged()
+                check(!logCtrl.usingCustomRange && logCtrl.period.segmentCount == 4 && logCtrl.period.selectedSegment == 0 && logCtrl.customRangeBadge.isHidden, "VC-P2-25: selecting Today must revert UsageLogController to 4 segments and hide custom badge")
+                logCtrl.closeSheet()
+                waitForSheetDetach(on: u2bWin, description: "u2b log detach")
+            } else {
+                check(false, "VC-P2-25: valid custom range showLog must present UsageLogController")
+            }
+
+            // 7) VC-P1-18: AccountPolicySheet removes design-control-width constraints before setting unified <=216pt width
+            let policy2b = AccountPolicySheet(app: u2bHost, config: ["strategy": "priority", "monitored_model": "all", "reserve_percentage": 10, "candidate_min_percentage": 30], saved: {})
+            let leftoverWidthConstraints = [policy2b.strategyPopup, policy2b.modelPopup].flatMap { popup in
+                popup.constraints.filter { $0.identifier == "design-control-width" || $0.identifier == "design-control-max-width" }
+            }
+            check(leftoverWidthConstraints.isEmpty, "VC-P1-18: AccountPolicySheet must remove design-control-width constraints to avoid AutoLayout conflict")
+
+            // 8) VC-P1-16: AddAccountSheet fail masks email
+            AccountIdentity.isPrivacyMaskEnabled = true
+            let add2b = AddAccountSheet(app: u2bHost, accountCount: 1, saved: {})
+            add2b.fail("import failed for leak2@example.invalid")
+            check(!add2b.status.stringValue.contains("leak2@example.invalid"), "VC-P1-16: AddAccountSheet.fail must mask emails when privacy mask is enabled")
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // 9) VC-P2-14 + VC-P2-26 + VC-P3-06: MaintenanceSheetController + MaintenancePopover + AboutPage
+            let mSheet = MaintenanceSheetController(app: u2bHost)
+            mSheet.cachePage.feedbackLabel.stringValue = "stale feedback"
+            mSheet.cachePage.feedbackLabel.isHidden = false
+            mSheet.cachePage.clearTransientFeedback()
+            check(mSheet.cachePage.feedbackLabel.isHidden && mSheet.cachePage.feedbackLabel.stringValue.isEmpty, "VC-P2-14: clearTransientFeedback must hide and clear residual feedbackLabel")
+            mSheet.cachePage.snapshots = [[
+                "id": "snap-9",
+                "totalBytes": 9000,
+                "fileCount": 9,
+                "timestamp": Int(nowEpoch),
+                "items": (1...9).map { "custom-item-\($0)" }
+            ]]
+            let snapPopoverView = mSheet.cachePage.makeDetailPopoverContentView(for: .snapshot)
+            let snapPopoverTexts = allTextValues(snapPopoverView)
+            check(snapPopoverTexts.contains { $0.contains("3") }, "VC-P3-06: snapshot popover with 9 items must include +3 more summary row (got \(snapPopoverTexts))")
+
+            let about2b = AboutPage(app: u2bHost)
+            AccountIdentity.isPrivacyMaskEnabled = true
+            u2bHost.updateManager.simulateFailed("proxy timeout for leak3@example.invalid")
+            about2b.refreshUpdateState()
+            check(about2b.updateStatusLabel.toolTip != nil && !(about2b.updateStatusLabel.toolTip?.contains("leak3@example.invalid") ?? true), "VC-P2-26: AboutPage failed status must attach masked toolTip")
+            u2bHost.updateManager.simulateRelease(nil)
+            about2b.refreshUpdateState()
+            check(about2b.updateStatusLabel.toolTip == nil, "VC-P2-26: AboutPage short non-error status must keep toolTip nil")
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // 10) VC-P3-07: PreferencesController resets abandoned manual proxy draft
+            let pref2b = PreferencesController(app: u2bHost)
+            if let manualItem = pref2b.proxyModePopup.itemArray.first(where: { ($0.representedObject as? String) == AntigravityProxyMode.manual.rawValue }) {
+                pref2b.proxyModePopup.select(manualItem)
+                pref2b.proxyModeChanged()
+            }
+            check(!pref2b.proxyManualContainer.isHidden, "VC-P3-07: selecting Manual opens draft input")
+            pref2b.resetAbandonedManualProxyDraft()
+            check(pref2b.proxyManualContainer.isHidden, "VC-P3-07: abandoned empty manual draft must reset to effective mode")
         }
 
         let result:[String:Any] = ["stableOnlySelectionPassed":true,"nativeLayouts":captures.count,"captures":captures,"enCaptures":enCaptures,"enExtraCaptures":enExtraCaptures,"menuCaptures":6,"safeSwitchSharedFlowPassed":true,"emailWidthPassed":true,"partialPricingPassed":true,"headlessNoVisibleWindowLeaksPassed":true,"nativeAssertions":assertionCount,"scope":"isolated synthetic AppKit fixture; not installed-app acceptance"]

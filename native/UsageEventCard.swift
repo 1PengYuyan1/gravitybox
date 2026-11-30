@@ -91,9 +91,11 @@ private final class UsageLocalTagBadge: NSView {
 
 final class UsageEventCard: NSView {
     let modelLabel = text("", size: 12, weight: .semibold)
+    let effortBadge = ThinkingEffortBadge()
     let sshTag = SshHostTagBadge(scale: .compact, showStatusDot: false)
     private let localBadge = UsageLocalTagBadge()
     let accountLabel = text("", size: 10.5, color: Design.secondary)
+    let speedLabel = text("", size: 10.5, color: Design.secondary)
     let timeLabel = text("", size: 10.5, color: Design.secondary)
     let inputLabel = text("", size: 11, weight: .medium)
     let outputLabel = text("", size: 11, weight: .medium)
@@ -114,7 +116,7 @@ final class UsageEventCard: NSView {
             hoverMotion.cancel()
             hovered = next
             hoverProgress = next ? 1.0 : 0.0
-            card.borderColor = next ? Design.primary.withAlphaComponent(0.19) : Design.border
+            card.borderColor = next ? Design.dynamicAlpha(Design.primary, 0.19) : Design.border
             card.needsDisplay = true
             return
         }
@@ -124,7 +126,7 @@ final class UsageEventCard: NSView {
         hoverMotion.animate(in: self, from: hoverProgress, to: target, curve: .hover) { [weak self] val in
             guard let self else { return }
             self.hoverProgress = val
-            self.card.borderColor = val > 0.01 ? Design.primary.withAlphaComponent(0.085 + 0.105 * val) : Design.border
+            self.card.borderColor = val > 0.01 ? Design.dynamicAlpha(Design.primary, 0.085 + 0.105 * val) : Design.border
             self.card.needsDisplay = true
         }
     }
@@ -164,6 +166,12 @@ final class UsageEventCard: NSView {
         accountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         accountLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
+        speedLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        speedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        speedLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        speedLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        speedLabel.isHidden = true
+
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -176,7 +184,7 @@ final class UsageEventCard: NSView {
             row.alignment = .centerY
             return row
         }
-        let heading = horizontal([modelIcon, modelLabel, sshTag, localBadge, accountLabel, flexibleSpace(), timeLabel], spacing: 6)
+        let heading = horizontal([modelIcon, modelLabel, effortBadge, sshTag, localBadge, accountLabel, flexibleSpace(), speedLabel, timeLabel], spacing: 6)
         heading.setCustomSpacing(8, after: modelIcon)
         heading.alignment = .centerY
         heading.detachesHiddenViews = true
@@ -223,6 +231,9 @@ final class UsageEventCard: NSView {
     override func prepareForReuse() {
         super.prepareForReuse()
         setHovered(false, animated: false)
+        effortBadge.update(nil)
+        speedLabel.stringValue = ""
+        speedLabel.isHidden = true
         sshTag.isHidden = true
         localBadge.isHidden = true
         accountLabel.isHidden = true
@@ -273,10 +284,21 @@ final class UsageEventCard: NSView {
         } else {
             modelLabel.menu = nil
         }
+        let rawEffort = ((event["thinking_effort"] as? String) ?? (event["thinkingEffort"] as? String))
+        effortBadge.update(rawEffort)
+        let rawTps = doubleVal(event, "output_tps", fallback: doubleVal(event, "outputTps", fallback: -1))
+        if let speedText = UsageMetricsPresentation.formatOutputTps(rawTps > 0 ? rawTps : nil) {
+            speedLabel.stringValue = speedText
+            speedLabel.isHidden = false
+        } else {
+            speedLabel.stringValue = ""
+            speedLabel.isHidden = true
+        }
         let stamp = doubleVal(event,"timestamp_seconds")
         timeLabel.stringValue = stamp > 0 ? Self.dateFormat.string(from:Date(timeIntervalSince1970:stamp)) : L10n.t("usage_event.time_unknown")
         inputLabel.stringValue = InterfaceText.formatInteger(intVal(event, "input_tokens")); outputLabel.stringValue = InterfaceText.formatInteger(intVal(event, "output_tokens")); cacheLabel.stringValue = InterfaceText.formatInteger(intVal(event, "cached_tokens")); cacheWriteLabel.stringValue = InterfaceText.formatInteger(intVal(event, "cache_write_tokens"))
-        if let brand = ModelIcons.brands(for:model).first,let image = ModelIcons.image(brand) { modelIcon.image = image; modelIcon.contentTintColor = ModelIcons.tintColor(for: image) }
+        let iconBrand = rawModelId.flatMap { ModelIcons.brands(for: $0).first } ?? ModelIcons.brands(for: model).first
+        if let brand = iconBrand, let image = ModelIcons.image(brand) { modelIcon.image = image; modelIcon.contentTintColor = ModelIcons.tintColor(for: image) }
         else { modelIcon.image = NSImage(systemSymbolName:"hexagon",accessibilityDescription:nil); modelIcon.contentTintColor = Design.secondary }
 
         let rawEnvKind = ((event["environment_kind"] as? String) ?? (event["environmentKind"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -315,7 +337,7 @@ final class UsageEventCard: NSView {
         } else if isSsh || rawConfidence == "unknown" {
             let unattributed = L10n.t("usage_event.env.unattributed_account")
             accountLabel.stringValue = unattributed
-            accountLabel.textColor = Design.secondary.withAlphaComponent(0.75)
+            accountLabel.textColor = Design.dynamicAlpha(Design.secondary, 0.75, 0.75)
             accountLabel.setAccessibilityLabel(unattributed)
             accountLabel.setAccessibilityHelp(nil)
             accountLabel.isHidden = false

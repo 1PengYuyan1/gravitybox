@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { withProcessLease } from './process-lock.js';
-import type { GenerationEvent, SyncReceipt, TokenUsageSummary } from './usage-types.js';
+import type { CustomDateRange, GenerationEvent, SyncReceipt, TokenUsageSummary } from './usage-types.js';
 import type { ApiPricingEntry } from './pricing.js';
 import type { AggregateOptions, LedgerSnapshot } from './usage-aggregate.js';
 import { bt, getActiveLocale } from './i18n.js';
@@ -44,6 +44,7 @@ export class UsageLedger {
         this.worker = null;
         if (w) {
             w.removeAllListeners();
+            w.on('error', () => {});
             const term = w.terminate().then(() => undefined, () => undefined);
             this.pendingTerminate = term;
             term.finally(() => {
@@ -154,10 +155,18 @@ export class UsageLedger {
         price: any;
     }>> { return this.request('locks'); }
     receipts(): Promise<Record<string, SyncReceipt>> { return this.request('receipts'); }
-    async saveLocks(entries: Record<string, {
-        usd: number;
-        price: unknown;
-    }>): Promise<void> { await this.request('save-locks', undefined, { entries }); }
+    async saveLocks(
+        entries: Record<string, {
+            usd: number;
+            price: unknown;
+        }>,
+        options?: { removeKeys?: string[] }
+    ): Promise<void> {
+        await this.request('save-locks', undefined, {
+            entries,
+            ...(options?.removeKeys && options.removeKeys.length > 0 ? { removeKeys: options.removeKeys } : {}),
+        });
+    }
     revalue(options: AggregateOptions & {
         action: 'preview' | 'apply' | 'restore';
         mode?: 'force_all' | 'unpriced_only';
@@ -179,6 +188,7 @@ export class UsageLedger {
         targetEmail?: string;
         accountId?: string;
         environmentId?: string;
+        customRange?: CustomDateRange;
     }): Promise<{
         rows: any[];
         total: number;
@@ -213,5 +223,37 @@ export class UsageLedger {
             return { saved: 0, locksWritten: 0, receiptsWritten: 0 };
         }
         return this.request('save', eventList, options);
+    }
+
+    /** Drain queued ledger mutations up to `timeoutMs` and terminate the worker cleanly. */
+    async close(timeoutMs = 3000): Promise<void> {
+        const waitMs = Math.max(0, Math.floor(timeoutMs));
+        let queueTimer: NodeJS.Timeout | undefined;
+        try {
+            await Promise.race([
+                this.workerQueue.catch(() => {}),
+                new Promise<void>((resolve) => {
+                    queueTimer = setTimeout(resolve, waitMs);
+                    queueTimer.unref?.();
+                }),
+            ]);
+        } finally {
+            if (queueTimer) clearTimeout(queueTimer);
+        }
+        this.destroyWorker();
+        if (this.pendingTerminate) {
+            let termTimer: NodeJS.Timeout | undefined;
+            try {
+                await Promise.race([
+                    this.pendingTerminate.catch(() => {}),
+                    new Promise<void>((resolve) => {
+                        termTimer = setTimeout(resolve, Math.min(1000, waitMs));
+                        termTimer.unref?.();
+                    }),
+                ]);
+            } finally {
+                if (termTimer) clearTimeout(termTimer);
+            }
+        }
     }
 }

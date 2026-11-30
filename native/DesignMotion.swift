@@ -192,8 +192,6 @@ final class DesignMotion: NSObject {
         }
         let elapsed = now() - startTime
         let progress = min(1.0, max(0.0, elapsed / duration))
-        let eased = activeCurve.evaluate(progress)
-        applyBlock?(startVal + (targetVal - startVal) * eased)
         if progress >= 1.0 {
             let comp = completionBlock
             let app = applyBlock
@@ -201,6 +199,9 @@ final class DesignMotion: NSObject {
             cancel()
             app?(finish)
             comp?()
+            return
         }
+        let eased = activeCurve.evaluate(progress)
+        applyBlock?(startVal + (targetVal - startVal) * eased)
     }
 }

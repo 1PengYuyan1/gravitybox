@@ -590,3 +590,161 @@ test('新建未初始化空库与已移除临时库不计入失败，且故障�
   assert.equal(healedSummary.availability, 'complete');
   assert.equal(healedSummary.today.totals.total_tokens, 42);
 }));
+
+test('B-01: 动态注册 ObservedIdeModel 后无需 forceRefresh 自动失效占位模型缓存并重解析', () => withUsageFixture(async d => {
+  const { registerObservedIdeModels, clearObservedIdeModelsForTest } = await import('../dist/model-catalog.js');
+  clearObservedIdeModelsForTest();
+  const convDir = join(d, 'antigravity', 'conversations');
+  await mkdir(convDir, { recursive: true });
+  const makeDb = (name, modelStr, tokens) => {
+    const db = new DatabaseSync(join(convDir, name));
+    db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY,data BLOB)');
+    const usage = Buffer.concat([
+      W.encodeVarintField(1, 1318),
+      W.encodeVarintField(2, tokens),
+      W.encodeVarintField(3, 5),
+    ]);
+    db.prepare('INSERT INTO gen_metadata VALUES(0,?)').run(
+      W.encodeLengthDelimited(1, Buffer.concat([
+        W.encodeString(19, modelStr),
+        W.encodeLengthDelimited(4, usage),
+        protoTime(),
+      ]))
+    );
+    db.close();
+  };
+  makeDb('placeholder.db', 'MODEL_PLACEHOLDER_M99', 100);
+  makeDb('known.db', 'gemini-2.5-flash', 200);
+  const m = new UsageStatsManager({ geminiDir: d, stateDir: d });
+  try {
+    const first = await m.getUsageSummary(false);
+    assert.ok(first.all_time.by_model.some(row => row.model === 'MODEL_PLACEHOLDER_M99'));
+    assert.ok(first.all_time.by_model.some(row => row.model === 'gemini-2.5-flash'));
+
+    // 运行期动态注册映射后，直接非强制 getUsageSummary(false) 必须自动刷新占位模型
+    registerObservedIdeModels([
+      { modelId: 'gemini-4-smoke', modelOrAlias: 'MODEL_PLACEHOLDER_M99', displayName: 'Gemini 4 Smoke' },
+    ]);
+    const second = await m.getUsageSummary(false);
+    assert.equal(second.all_time.by_model.some(row => row.model === 'MODEL_PLACEHOLDER_M99'), false);
+    assert.ok(second.all_time.by_model.some(row => row.model === 'gemini-4-smoke'));
+    assert.ok(second.all_time.by_model.some(row => row.model === 'gemini-2.5-flash'));
+    assert.equal(second.all_time.totals.request_count, 2);
+  } finally {
+    clearObservedIdeModelsForTest();
+    await m.shutdown();
+  }
+}));
+
+test('B-08: createModelQueryMatcher 与明细查询精确区分 thinking_effort 思考档位', () => withUsageFixture(async d => {
+  const { createModelQueryMatcher } = await import('../dist/usage-aggregate.js');
+  const matcherHigh = createModelQueryMatcher('gemini-3.8-flash-high');
+  assert.equal(matcherHigh('gemini-3.8-flash', 'high'), true);
+  assert.equal(matcherHigh('gemini-3.8-flash-high'), true);
+  assert.equal(matcherHigh('gemini-3.8-flash', 'low'), false);
+  assert.equal(matcherHigh('gemini-3.8-flash-low'), false);
+  assert.equal(matcherHigh('gemini-3.8-flash', 'xhigh'), false);
+
+  const matcherXhigh = createModelQueryMatcher('xhigh');
+  assert.equal(matcherXhigh('gemini-3.8-flash', 'xhigh'), true);
+  assert.equal(matcherXhigh('gemini-3.8-flash', 'high'), false);
+
+  const m = new UsageStatsManager({ geminiDir: d, stateDir: d });
+  const now = Math.floor(Date.now() / 1000);
+  m.discoverDatabaseFiles = async () => ['synthetic'];
+  m.scanDatabaseEvents = async () => ({
+    events: [
+      { event_key: 'eff-high', model: 'gemini-3.8-flash', thinking_effort: 'high', input_tokens: 100, output_tokens: 20, cached_tokens: 0, total_tokens: 120, timestamp_seconds: now - 30 },
+      { event_key: 'eff-low', model: 'gemini-3.8-flash', thinking_effort: 'low', input_tokens: 80, output_tokens: 10, cached_tokens: 0, total_tokens: 90, timestamp_seconds: now - 20 },
+      { event_key: 'eff-xhigh', model: 'gemini-3.8-flash', thinking_effort: 'xhigh', input_tokens: 150, output_tokens: 30, cached_tokens: 0, total_tokens: 180, timestamp_seconds: now - 10 },
+    ],
+    generationsScanned: 3,
+    skippedLargeRecords: 0,
+    cacheHit: false,
+    hasError: false,
+  });
+  try {
+    const highPage = await m.getUsageEvents('all', 'gemini-3.8-flash-high');
+    assert.equal(highPage.rows.length, 1);
+    assert.equal(highPage.rows[0].thinking_effort, 'high');
+    assert.equal(highPage.rows[0].total_tokens, 120);
+
+    const xhighPage = await m.getUsageEvents('all', 'xhigh');
+    assert.equal(xhighPage.rows.length, 1);
+    assert.equal(xhighPage.rows[0].thinking_effort, 'xhigh');
+    assert.equal(xhighPage.rows[0].total_tokens, 180);
+  } finally {
+    await m.shutdown();
+  }
+}));
+
+test('P1-03: ledgerEventPage 使用 snapshot.liveFiles 排除无 source_id 活跃旧基线且保留无 db_file 记录', () => withUsageFixture(async d => {
+  const ledger = new UsageLedger(d);
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    await ledger.save([
+      {
+        event_key: 'legacy-live-dup',
+        db_file: 'live-a.db',
+        model: 'gemini-2.5-flash',
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_tokens: 0,
+        total_tokens: 120,
+        timestamp_seconds: now - 40,
+      },
+      {
+        event_key: 'live-observed',
+        source_id: 'src-live-a',
+        db_file: 'live-a.db',
+        model: 'gemini-2.5-flash',
+        input_tokens: 200,
+        output_tokens: 30,
+        cached_tokens: 0,
+        total_tokens: 230,
+        timestamp_seconds: now - 30,
+      },
+      {
+        event_key: 'legacy-archived',
+        db_file: 'archived-b.db',
+        model: 'gemini-2.5-flash',
+        input_tokens: 300,
+        output_tokens: 40,
+        cached_tokens: 0,
+        total_tokens: 340,
+        timestamp_seconds: now - 20,
+      },
+      {
+        event_key: 'legacy-no-db-file',
+        model: 'gemini-2.5-flash',
+        input_tokens: 400,
+        output_tokens: 50,
+        cached_tokens: 0,
+        total_tokens: 450,
+        timestamp_seconds: now - 10,
+      },
+    ]);
+
+    const agg = await ledger.aggregate({
+      prices: {},
+      accounts: [],
+      now,
+      liveFiles: ['live-a.db'],
+    });
+    assert.equal(agg.all_time.totals.request_count, 3);
+    assert.equal(agg.all_time.totals.total_tokens, 1020);
+
+    const page = await ledger.events({
+      snapshot: agg.ledger_snapshot,
+      period: 'all',
+      query: '',
+      offset: 0,
+      limit: 50,
+    });
+    assert.equal(page.total, agg.all_time.totals.request_count);
+    assert.equal(page.rows.length, 3);
+    assert.equal(page.rows.reduce((sum, row) => sum + row.total_tokens, 0), 1020);
+  } finally {
+    await ledger.close();
+  }
+}));

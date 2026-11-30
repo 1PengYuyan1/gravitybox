@@ -170,6 +170,16 @@ final class BackendBridge {
         proc.waitUntilExit()
     }
 
+    static func isStaleGravityBoxBackend(args: [String], stateDir: URL) -> Bool {
+        let expectedStatePath = stateDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let hasMainEntry = args.contains { $0.hasSuffix("/core/dist/main.js") || $0.hasSuffix("/dist/main.js") }
+        guard hasMainEntry, let flagIdx = args.firstIndex(of: "--state-dir"), flagIdx + 1 < args.count else {
+            return false
+        }
+        let argPath = URL(fileURLWithPath: args[flagIdx + 1]).resolvingSymlinksInPath().standardizedFileURL.path
+        return argPath == expectedStatePath
+    }
+
     private func cleanupStaleBackendIfNeeded() {
         let fm = FileManager.default
         let sockPath = state.appendingPathComponent("control.sock").path
@@ -194,7 +204,7 @@ final class BackendBridge {
            let stalePid = (lockJson["pid"] as? NSNumber)?.int32Value,
            stalePid > 0, stalePid != getpid() {
             let args = Self.processArguments(for: stalePid)
-            let isGravityBoxBackend = args.contains(where: { $0.hasSuffix("/core/dist/main.js") || $0.hasSuffix("/dist/main.js") })
+            let isGravityBoxBackend = Self.isStaleGravityBoxBackend(args: args, stateDir: state)
             if isGravityBoxBackend {
                 _ = Darwin.kill(stalePid, SIGTERM)
                 let termDeadline = Date().addingTimeInterval(0.5)
@@ -263,9 +273,42 @@ final class BackendBridge {
                 self.onExit?(L10n.t("backend.error.service_stopped", ["code": process.terminationStatus]))
             }
         }
-        do { try process.run() } catch { try? handle.close(); throw error }
         child = process
-        try handle.close()
+        do {
+            try process.run()
+        } catch {
+            if child === process { child = nil }
+            try? handle.close()
+            throw error
+        }
+        try? handle.close()
+    }
+
+    static let urgentControlCommands: Set<String> = ["stop", "ping", "task_cancel", "usage_cancel"]
+    static let readOnlyCommands: Set<String> = [
+        "status", "task_list",
+        "dashboard_summary", "account_list", "account_get", "account_switch_preflight",
+        "maintenance_preflight",
+        "maintenance_scan", "maintenance_history", "usage_summary", "usage_events",
+        "usage_snapshot_release", "usage_ledger_review",
+        "auto_switch_get",
+        "account_recovery_info", "api_pricing_get", "pricing_sync_status", "dictionary_sync_status",
+        "quota_refresh", "quota_refresh_start", "remote_quota_refresh",
+        "proxy_get"
+    ]
+
+    enum CommandChannel {
+        case urgentControl
+        case throttledReadOnly
+        case serialWrite
+    }
+
+    static func commandChannel(for payload: [String: Any]) -> CommandChannel {
+        let command = payload["command"] as? String ?? ""
+        if urgentControlCommands.contains(command) { return .urgentControl }
+        let isReadOnlyAutoSwitch = command == "auto_switch_best" && (payload["execute"] as? Bool != true)
+        if readOnlyCommands.contains(command) || isReadOnlyAutoSwitch { return .throttledReadOnly }
+        return .serialWrite
     }
 
     func send(_ payload: [String: Any], completion: @escaping (Result<[String: Any], Error>) -> Void) {
@@ -274,20 +317,9 @@ final class BackendBridge {
         #if NATIVE_UI_TEST
         if let fixtureReply { let reply = fixtureReply(payload); DispatchQueue.main.async { if reply["ok"] as? Bool == false { completion(.failure(BackendFailure(message: reply["error"] as? String ?? L10n.t("assistant.action_incomplete", fallback: "操作未完成")))) } else { completion(.success(reply)) } }; return }
         #endif
-        let command = payload["command"] as? String ?? ""
-        let readOnlyCommands: Set<String> = [
-            "status", "task_list", "task_cancel", "usage_cancel", "ping", "stop",
-            "dashboard_summary", "account_list", "account_get", "account_switch_preflight",
-            "maintenance_preflight",
-            "maintenance_scan", "maintenance_history", "usage_summary", "usage_events",
-            "usage_snapshot_release", "usage_ledger_review", "auto_switch_get",
-            "account_recovery_info", "api_pricing_get", "pricing_sync_status",
-            "quota_refresh", "quota_refresh_start", "remote_quota_refresh",
-            "proxy_get"
-        ]
-        let isReadOnlyAutoSwitch = command == "auto_switch_best" && (payload["execute"] as? Bool != true)
-        let useControlThrottle = readOnlyCommands.contains(command) || isReadOnlyAutoSwitch
-        let channel = useControlThrottle ? controlQueue : queue
+        let route = Self.commandChannel(for: payload)
+        let useControlThrottle = route == .throttledReadOnly
+        let channel = (route == .urgentControl || useControlThrottle) ? controlQueue : queue
         channel.async { [self] in
             if useControlThrottle { controlSemaphore.wait() }
             defer { if useControlThrottle { controlSemaphore.signal() } }
@@ -406,7 +438,10 @@ final class BackendBridge {
             if count > 0 {
                 reply.append(buffer, count: count)
                 if reply.count > Self.maxReplyBytes { throw BackendFailure(message: L10n.t("backend.error.reply_too_large", fallback: "后台响应超出大小限制")) }
-                if reply.last == 0x0A { break }
+                if let newlineIdx = reply.firstIndex(of: 0x0A) {
+                    reply = Data(reply[..<newlineIdx])
+                    break
+                }
                 continue
             }
             if count == 0 { throw BackendFailure(message: L10n.t("backend.error.reply_invalid", fallback: "后台响应无效或连接已中断")) }

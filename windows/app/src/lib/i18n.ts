@@ -34,6 +34,7 @@ const WINDOWS_OVERRIDES: Record<ResolvedLocale, Record<string, string>> = {
     'about.reveal_data': 'Show in Explorer',
     'maintenance.simple.btn_show_finder': 'Show in Explorer',
     'menu_panel.quota.empty_footer': 'Save an account to monitor model quotas in the system tray',
+    'menu_panel.env.a11y': 'Filter System Tray Usage by Environment',
   },
 };
 
@@ -43,13 +44,13 @@ export function resolveLocale(setting: string | null | undefined): ResolvedLocal
   if (raw === 'zh' || raw.startsWith('zh-')) return 'zh-Hans';
   const navLangs = typeof navigator !== 'undefined'
     ? [navigator.language, ...(navigator.languages ?? [])].filter(Boolean)
-    : ['zh-CN'];
+    : ['en'];
   for (const lang of navLangs) {
     const l = lang.toLowerCase();
     if (l.startsWith('zh')) return 'zh-Hans';
     if (l.startsWith('en')) return 'en';
   }
-  return 'zh-Hans';
+  return 'en';
 }
 
 export function normalizeLanguageSetting(setting: string | null | undefined): LanguageSetting {
@@ -78,15 +79,15 @@ export function translate(
     key;
 
   if (params) {
-    for (const [k, v] of Object.entries(params)) {
-      template = template.split(`{${k}}`).join(String(v));
-    }
+    template = template.replace(/\{(\w+)\}/g, (match, k: string) =>
+      Object.prototype.hasOwnProperty.call(params, k) ? String(params[k]) : match,
+    );
   }
   return template;
 }
 
 export function getSystemLocales(): string[] {
-  if (typeof navigator === 'undefined') return ['zh-CN'];
+  if (typeof navigator === 'undefined') return ['en'];
   const list = [...(navigator.languages ?? []), navigator.language].filter(Boolean);
-  return list.length > 0 ? Array.from(new Set(list)) : ['zh-CN'];
+  return list.length > 0 ? Array.from(new Set(list)) : ['en'];
 }
