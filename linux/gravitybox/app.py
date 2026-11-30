@@ -9,8 +9,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QIcon, QPixmap
+from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QCursor, QIcon
 from PyQt5.QtWidgets import (
     QAction,
     QApplication,
@@ -26,9 +26,11 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .antigravity_ctl import safe_relaunch_antigravity
+from .antigravity_ctl import launch_antigravity, safe_relaunch_antigravity
 from .backend import BackendBridge
+from .icons import extract_brand_mark, svg_icon
 from .l10n import L10n
+from .menu_panel import MenuPanelPopup
 from .pages import AboutPage, AccountsPage, OverviewPage, SettingsPage, UsagePage
 from .paths import (
     default_state_dir,
@@ -37,8 +39,61 @@ from .paths import (
     resolve_icons_dir,
     resolve_resource_root,
 )
-from .theme import DARK, LIGHT, build_stylesheet, detect_dark_mode
-from .widgets import ModelIconProvider, PillBadge
+from .theme import (
+    ThemeColors,
+    build_stylesheet,
+    load_ui_preferences,
+    resolve_theme,
+    save_ui_preferences,
+)
+from .widgets import ModelIconProvider
+
+
+class SidebarNavButton(QPushButton):
+    """macOS sidebar navigation item with solid active icon and soft tinted pill background."""
+
+    def __init__(
+        self,
+        icon_normal: str,
+        icon_active: str,
+        label: str,
+        theme: ThemeColors,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(label, parent)
+        self._icon_normal = icon_normal
+        self._icon_active = icon_active
+        self._theme = theme
+        self._active = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setIconSize(QSize(17, 17))
+        self._refresh_visual()
+
+    def set_active(self, active: bool) -> None:
+        self._active = active
+        self._refresh_visual()
+
+    def set_theme(self, theme: ThemeColors) -> None:
+        self._theme = theme
+        self._refresh_visual()
+
+    def _refresh_visual(self) -> None:
+        t = self._theme
+        if self._active:
+            self.setIcon(svg_icon(self._icon_active, t.sidebar_active_icon, 17))
+            self.setStyleSheet(
+                f"QPushButton {{ text-align: left; background-color: {t.sidebar_active_bg}; "
+                f"color: {t.sidebar_active_fg}; border: none; border-radius: 9px; "
+                "padding: 8px 12px; font-size: 13px; font-weight: 600; }"
+            )
+        else:
+            self.setIcon(svg_icon(self._icon_normal, t.secondary, 17))
+            self.setStyleSheet(
+                f"QPushButton {{ text-align: left; background-color: transparent; "
+                f"color: {t.text}; border: none; border-radius: 9px; "
+                "padding: 8px 12px; font-size: 13px; font-weight: 500; }"
+                f"QPushButton:hover {{ background-color: {t.sidebar_hover}; }}"
+            )
 
 
 class MainWindow(QMainWindow):
@@ -50,16 +105,21 @@ class MainWindow(QMainWindow):
         state_dir: Path,
         locale_pref: str = "system",
         start_minimized: bool = False,
+        theme_pref: str | None = None,
+        start_backend: bool = True,
     ) -> None:
         super().__init__()
         self.resource_root = resource_root
         self.state_dir = state_dir
+        prefs = load_ui_preferences(state_dir)
+        self.theme_pref = theme_pref or prefs.get("theme", "system")
         self.l10n = L10n(resource_root, locale_pref)
-        self.theme = DARK if detect_dark_mode(QApplication.instance()) else LIGHT
+        self.theme = resolve_theme(self.theme_pref, QApplication.instance())
         self.icons = ModelIconProvider(resource_root)
         self.bridge = BackendBridge(resource_root, state_dir, preferred_locale=locale_pref)
         self._quitting = False
         self._last_status: dict[str, Any] = {}
+        self._menu_popup: MenuPanelPopup | None = None
 
         self.setWindowTitle(f"GravityBox {read_app_version(resource_root)}")
         self.resize(1040, 720)
@@ -79,54 +139,70 @@ class MainWindow(QMainWindow):
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(0)
 
-        # Sidebar
+        # Sidebar (matching macOS SidebarComponents.swift)
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(210)
+        sidebar.setFixedWidth(186)
         sb_lay = QVBoxLayout(sidebar)
-        sb_lay.setContentsMargins(12, 16, 12, 14)
-        sb_lay.setSpacing(6)
+        sb_lay.setContentsMargins(12, 18, 12, 14)
+        sb_lay.setSpacing(4)
 
         brand = QHBoxLayout()
+        brand.setContentsMargins(6, 0, 4, 0)
         brand.setSpacing(9)
-        if app_icon_path:
+        brand_pm = extract_brand_mark(app_icon_path, size=22)
+        if brand_pm:
             logo = QLabel()
-            logo.setPixmap(QPixmap(str(app_icon_path)).scaled(28, 28, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            logo.setPixmap(brand_pm)
+            logo.setFixedSize(22, 22)
             brand.addWidget(logo)
         brand_txt = QLabel("GravityBox")
-        brand_txt.setStyleSheet("font-size: 15.5px; font-weight: 700;")
+        brand_txt.setStyleSheet("font-size: 15px; font-weight: 700;")
         brand.addWidget(brand_txt, 1)
         sb_lay.addLayout(brand)
-        sb_lay.addSpacing(10)
+        sb_lay.addSpacing(14)
 
-        self.nav_buttons: list[tuple[str, QPushButton]] = []
+        self.nav_buttons: list[tuple[str, SidebarNavButton]] = []
         nav_specs = [
-            ("overview", "总览", "Overview"),
-            ("accounts", "账号", "Accounts"),
-            ("usage", "用量", "Usage"),
-            ("settings", "设置", "Settings"),
-            ("about", "关于", "About"),
+            ("overview", "overview", "overview_solid", "总览", "Overview"),
+            ("accounts", "accounts", "accounts_solid", "账号", "Accounts"),
+            ("usage", "usage", "usage_solid", "用量", "Usage"),
+            ("settings", "settings", "settings", "设置", "Settings"),
+            ("about", "about", "about_solid", "关于", "About"),
         ]
-        for idx, (key, zh, en) in enumerate(nav_specs):
-            btn = QPushButton(self.l10n.bi(zh, en))
-            btn.setObjectName("NavBtn")
-            btn.setCursor(Qt.PointingHandCursor)
+        for idx, (key, ic_norm, ic_act, zh, en) in enumerate(nav_specs):
+            btn = SidebarNavButton(ic_norm, ic_act, self.l10n.bi(zh, en), self.theme)
             btn.clicked.connect(lambda _c=False, i=idx: self.select_page(i))
             sb_lay.addWidget(btn)
             self.nav_buttons.append((key, btn))
 
         sb_lay.addStretch(1)
-        self.sidebar_status = PillBadge(self.l10n.bi("启动中…", "Starting…"), "neutral", self.theme)
-        sb_lay.addWidget(self.sidebar_status)
+
+        # Subtle bottom-pinned Launch Antigravity button (matches overview.png bottom-left!)
+        self.btn_open_ag = QPushButton(self.l10n.bi("打开 Antigravity", "Open Antigravity"))
+        self.btn_open_ag.setObjectName("SidebarFooterBtn")
+        self.btn_open_ag.setIcon(svg_icon("external_box", self.theme.secondary, 15))
+        self.btn_open_ag.setIconSize(QSize(15, 15))
+        self.btn_open_ag.setCursor(Qt.PointingHandCursor)
+        self.btn_open_ag.clicked.connect(lambda: launch_antigravity(with_debug_port=True))
+        sb_lay.addWidget(self.btn_open_ag)
         root_lay.addWidget(sidebar)
 
         # Pages
         self.stack = QStackedWidget()
         self.overview_page = OverviewPage(self.bridge, self.l10n, self.theme, self.icons, self.refresh_all)
-        self.accounts_page = AccountsPage(self.bridge, self.l10n, self.theme, self.refresh_all)
+        self.accounts_page = AccountsPage(self.bridge, self.l10n, self.theme, self.icons, self.refresh_all)
         self.usage_page = UsagePage(self.bridge, self.l10n, self.theme, self.icons)
-        self.settings_page = SettingsPage(self.bridge, self.l10n, self.theme, self.change_locale, self.refresh_all)
-        self.about_page = AboutPage(resource_root, self.l10n, self.theme)
+        self.settings_page = SettingsPage(
+            self.bridge,
+            self.l10n,
+            self.theme,
+            self.theme_pref,
+            self.change_locale,
+            self.change_theme,
+            self.refresh_all,
+        )
+        self.about_page = AboutPage(resource_root, state_dir, self.l10n, self.theme)
         for p in (self.overview_page, self.accounts_page, self.usage_page, self.settings_page, self.about_page):
             self.stack.addWidget(p)
         root_lay.addWidget(self.stack, 1)
@@ -138,19 +214,39 @@ class MainWindow(QMainWindow):
         # Backend lifecycle
         self.bridge.backend_ready.connect(self._on_backend_ready)
         self.bridge.backend_exited.connect(self._on_backend_exited)
-        try:
-            self.bridge.start()
-        except Exception as exc:
-            self.sidebar_status.setText(str(exc)[:30])
-            self.sidebar_status.apply_tone("red", self.theme)
+        if start_backend:
+            try:
+                self.bridge.start()
+            except Exception:
+                pass
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(5000)
         self._poll_timer.timeout.connect(self._poll_status)
-        self._poll_timer.start()
+        if start_backend:
+            self._poll_timer.start()
 
         if not start_minimized:
             self.show()
+
+    def _ensure_menu_popup(self) -> MenuPanelPopup:
+        if self._menu_popup is None:
+            self._menu_popup = MenuPanelPopup(
+                self.resource_root,
+                self.bridge,
+                self.l10n,
+                self.theme,
+                self.icons,
+                on_open_page=self._open_from_popup,
+                on_refresh_all=self.refresh_all,
+                on_toggle_i18n=self._tray_toggle_i18n,
+                on_quit=self.quit_app,
+            )
+        return self._menu_popup
+
+    def _open_from_popup(self, page_idx: int) -> None:
+        self.bring_to_front()
+        self.select_page(page_idx)
 
     def _setup_tray(self) -> None:
         self.tray: QSystemTrayIcon | None = None
@@ -163,7 +259,9 @@ class MainWindow(QMainWindow):
         menu = QMenu()
         self.act_tray_status = QAction(self.l10n.bi("状态：连接中…", "Status: Connecting…"), menu)
         self.act_tray_status.setEnabled(False)
-        self.act_tray_open = QAction(self.l10n.bi("打开 GravityBox 控制台", "Open GravityBox Console"), menu)
+        self.act_tray_panel = QAction(self.l10n.bi("显示悬浮状态面板", "Show Quick Popover Panel"), menu)
+        self.act_tray_panel.triggered.connect(self.toggle_menu_popup)
+        self.act_tray_open = QAction(self.l10n.bi("打开 GravityBox 主窗口", "Open GravityBox Window"), menu)
         self.act_tray_open.triggered.connect(self.bring_to_front)
         self.act_tray_refresh = QAction(self.l10n.bi("刷新配额", "Refresh Quota"), menu)
         self.act_tray_refresh.triggered.connect(lambda: self.bridge.call_async({"command": "quota_refresh"}, lambda *_: self.refresh_all()))
@@ -176,6 +274,7 @@ class MainWindow(QMainWindow):
 
         menu.addAction(self.act_tray_status)
         menu.addSeparator()
+        menu.addAction(self.act_tray_panel)
         menu.addAction(self.act_tray_open)
         menu.addAction(self.act_tray_refresh)
         menu.addAction(self.act_tray_toggle_i18n)
@@ -187,8 +286,24 @@ class MainWindow(QMainWindow):
         tray.show()
         self.tray = tray
 
+    def toggle_menu_popup(self) -> None:
+        popup = self._ensure_menu_popup()
+        if popup.isVisible():
+            popup.hide()
+            return
+        anchor = None
+        if self.tray is not None:
+            geo = self.tray.geometry()
+            if geo.isValid() and not geo.isNull():
+                anchor = geo.center()
+        if anchor is None:
+            anchor = QCursor.pos()
+        popup.show_near(anchor)
+
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+        if reason == QSystemTrayIcon.Trigger:
+            self.toggle_menu_popup()
+        elif reason == QSystemTrayIcon.DoubleClick:
             self.bring_to_front()
 
     def _tray_toggle_i18n(self) -> None:
@@ -204,24 +319,22 @@ class MainWindow(QMainWindow):
     def select_page(self, idx: int) -> None:
         self.stack.setCurrentIndex(idx)
         for i, (_key, btn) in enumerate(self.nav_buttons):
-            btn.setProperty("active", "true" if i == idx else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+            btn.set_active(i == idx)
+        if not self.bridge.is_running:
+            return
         if idx == 0:
             self._load_dashboard()
         elif idx == 1:
             self.accounts_page.reload()
         elif idx == 2:
             self.usage_page.reload(force=False)
+        elif idx == 3:
+            self.settings_page.reload_async_summaries()
 
     def _on_backend_ready(self) -> None:
-        self.sidebar_status.setText(self.l10n.bi("后端就绪", "Backend Ready"))
-        self.sidebar_status.apply_tone("green", self.theme)
         self.refresh_all()
 
     def _on_backend_exited(self, reason: str) -> None:
-        self.sidebar_status.setText(self.l10n.bi("后端已停止", "Backend Stopped"))
-        self.sidebar_status.apply_tone("red", self.theme)
         if self.tray:
             self.act_tray_status.setText(f"Stopped ({reason})")
 
@@ -234,22 +347,17 @@ class MainWindow(QMainWindow):
             self.overview_page.update_status(st)
             self.settings_page.sync_status(st)
             self.accounts_page.set_oauth_configured(bool(st.get("oauthClientConfigured")))
-            mode = str(st.get("mode") or "")
-            if mode == "connected":
-                self.sidebar_status.setText(self.l10n.bi("已连接 IDE", "IDE Connected"))
-                self.sidebar_status.apply_tone("green", self.theme)
-            elif mode == "paused":
-                self.sidebar_status.setText(self.l10n.bi("已暂停", "Paused"))
-                self.sidebar_status.apply_tone("amber", self.theme)
-            else:
-                self.sidebar_status.setText(self.l10n.bi("等待 IDE", "Waiting IDE"))
-                self.sidebar_status.apply_tone("neutral", self.theme)
+            app_ver = str(st.get("appVersion") or "")
+            if app_ver:
+                self.about_page.update_app_version(app_ver)
 
             if self.tray:
                 acct = str(st.get("activeAccountEmail") or "")
                 q5 = st.get("activeFiveHourQuota")
                 q_str = f" · {int(round(q5))}%" if isinstance(q5, (int, float)) else ""
-                summary = f"{acct}{q_str}" if acct else self.sidebar_status.text()
+                mode = str(st.get("mode") or "")
+                mode_lbl = self.l10n.bi("已连接", "Connected") if mode == "connected" else self.l10n.bi("等待 IDE", "Waiting IDE")
+                summary = f"{acct}{q_str}" if acct else mode_lbl
                 self.act_tray_status.setText(summary)
                 self.tray.setToolTip(f"GravityBox — {summary}")
 
@@ -270,6 +378,26 @@ class MainWindow(QMainWindow):
             self.accounts_page.reload()
         elif idx == 2:
             self.usage_page.reload(force=False)
+        elif idx == 3:
+            self.settings_page.reload_async_summaries()
+
+    def change_theme(self, pref: str) -> None:
+        self.theme_pref = pref
+        save_ui_preferences(self.state_dir, {"theme": pref})
+        app = QApplication.instance()
+        self.theme = resolve_theme(pref, app)
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(self.theme))
+        for _k, btn in self.nav_buttons:
+            btn.set_theme(self.theme)
+        self.btn_open_ag.setIcon(svg_icon("external_box", self.theme.secondary, 15))
+        self.overview_page.apply_theme(self.theme)
+        self.accounts_page.apply_theme(self.theme)
+        self.usage_page.apply_theme(self.theme)
+        self.settings_page.apply_theme(self.theme)
+        self.about_page.apply_theme(self.theme)
+        if self._menu_popup is not None:
+            self._menu_popup.apply_theme(self.theme)
 
     def change_locale(self, pref: str) -> None:
         self.l10n.set_preference(pref)
@@ -287,13 +415,17 @@ class MainWindow(QMainWindow):
         ]
         for (_, btn), lbl in zip(self.nav_buttons, labels):
             btn.setText(lbl)
+        self.btn_open_ag.setText(self.l10n.bi("打开 Antigravity", "Open Antigravity"))
         self.overview_page.retranslate()
         self.accounts_page.retranslate()
         self.usage_page.retranslate()
         self.settings_page.retranslate()
         self.about_page.retranslate()
+        if self._menu_popup is not None:
+            self._menu_popup.retranslate()
         if self.tray:
-            self.act_tray_open.setText(self.l10n.bi("打开 GravityBox 控制台", "Open GravityBox Console"))
+            self.act_tray_panel.setText(self.l10n.bi("显示悬浮状态面板", "Show Quick Popover Panel"))
+            self.act_tray_open.setText(self.l10n.bi("打开 GravityBox 主窗口", "Open GravityBox Window"))
             self.act_tray_refresh.setText(self.l10n.bi("刷新配额", "Refresh Quota"))
             self.act_tray_toggle_i18n.setText(self.l10n.bi("暂停/恢复汉化", "Pause / Resume Localization"))
             self.act_tray_relaunch.setText(self.l10n.bi("安全重启 Antigravity", "Safe Relaunch Antigravity"))
@@ -310,6 +442,8 @@ class MainWindow(QMainWindow):
 
     def quit_app(self) -> None:
         self._quitting = True
+        if self._menu_popup:
+            self._menu_popup.hide()
         if self.tray:
             self.tray.hide()
         self._poll_timer.stop()
@@ -396,7 +530,8 @@ def main(argv: list[str] | None = None) -> int:
     app.setApplicationName("GravityBox")
     app.setQuitOnLastWindowClosed(False)
 
-    theme = DARK if detect_dark_mode(app) else LIGHT
+    prefs = load_ui_preferences(state_dir)
+    theme = resolve_theme(prefs.get("theme", "system"), app)
     app.setStyleSheet(build_stylesheet(theme))
 
     win = MainWindow(resource_root, state_dir, locale_pref=args.locale, start_minimized=args.minimized)

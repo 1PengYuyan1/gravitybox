@@ -39,9 +39,11 @@ async function main() {
     'linux/gravitybox/backend.py',
     'linux/gravitybox/antigravity_ctl.py',
     'linux/gravitybox/theme.py',
+    'linux/gravitybox/icons.py',
     'linux/gravitybox/widgets.py',
     'linux/gravitybox/dialogs.py',
     'linux/gravitybox/pages.py',
+    'linux/gravitybox/menu_panel.py',
     'linux/gravitybox/app.py',
   ]));
   timings.push(await step('单元与集成测试 (--fast)', process.execPath, [join(root, 'tools/run-tests.mjs'), '--fast']));
